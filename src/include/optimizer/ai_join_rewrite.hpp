@@ -45,6 +45,10 @@ private:
 	//! plan root, for the positional maps of operators above the replaced filter. False leaves `op` untouched.
 	bool TryFactorGraph(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> &root);
 	void TryMarkExistential(LogicalOperator &op);
+	//! The duplicate-insensitive consumer of SemiConvertSweep above a FACTOR GRAPH: when everything it reads comes
+	//! from one side of the graph, that side is tagged existential (each of its members stops at its first
+	//! confirmed tuple), as a MARK join tags it. Called on the way up, once the graphs below `consumer` exist.
+	void TryMarkExistentialForConsumer(LogicalOperator &consumer);
 	//! Depth-first sweep for duplicate-insensitive consumers (DISTINCT / min/max/DISTINCT-agg GROUP BY) whose
 	//! whole input derives from ONE side of an INNER join below: converts the join to (RIGHT_)SEMI so the
 	//! fan-out is never produced and the expand disappears (each kept-side row flows exactly once).

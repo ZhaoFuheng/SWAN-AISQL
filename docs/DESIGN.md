@@ -114,7 +114,8 @@ semantic decision**, and semantic placement happens before physical factorisatio
   5  join factorize    a node over a chain of cross products and inner equi-joins becomes a factor graph
                        (pair domains, never the product; a join's equality is an exact edge)
   6  limit / exists    push a LIMIT k or an EXISTS into the region or graph: stop once k survivors are known
-                       (through a plain DISTINCT too: then k *distinct* survivors over the DISTINCT's columns)
+                       (through a plain DISTINCT too: then k *distinct* survivors over the DISTINCT's columns;
+                       a DISTINCT, min or max that reads one side of a join is an EXISTS on that side)
 ```
 
 **Why this order.** 1 and 2 decide *how many distinct inputs exist*; 3 decides *which predicates
@@ -165,6 +166,15 @@ holds as false is dropped before the join; every other row passes through uneval
 predicate, which is complete on its own. The copy makes no model call, no prediction and no
 embedding, so it costs nothing and cannot change the answer. `ai_speculative` switches it off for
 parity runs.
+
+**A consumer that ignores duplicates needs no fan-out.** A plain DISTINCT, or an aggregate whose
+functions are all DISTINCT-qualified, `min`, `max`, `bool_and` or `bool_or`, sees only the *set* of its
+input rows. When everything it reads comes from one side of a join, the other side matters only through
+whether a match exists. An inner equi-join then becomes a semi join, so its fan-out is never produced.
+A factor graph runs that side existentially, as it does under `EXISTS`: each of its rows asks until its
+first surviving tuple (`SELECT DISTINCT a.x FROM a, c WHERE ai_filter(...)` over 10 x 20 distinct
+inputs on the mock: 200 calls -> 41). A consumer that counts rows (`count(*)`, `sum`) or reads both
+sides keeps every pair. The test is `test/sql/factor_join/existential_consumer.test`.
 
 ---
 

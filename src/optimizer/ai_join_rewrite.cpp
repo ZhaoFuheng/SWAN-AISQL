@@ -294,6 +294,7 @@ void AIJoinRewrite::Rewrite(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalO
 		Rewrite(child, root);
 	}
 	TryMarkExistential(*op);
+	TryMarkExistentialForConsumer(*op); // the graphs below `op` exist by now
 	TryPushBelowJoin(op, root);
 }
 
@@ -924,6 +925,69 @@ bool AIJoinRewrite::TrySemiConvertForConsumer(LogicalOperator &consumer) {
 		}
 	}
 	return true;
+}
+
+// The same consumer over a SEMANTIC join. A factor graph cannot become a SEMI join (its sides are compared by the
+// model, not by a key), but it has the same lever: a side consumed existentially completes each member at its
+// first confirmed tuple. A duplicate-insensitive consumer that reads only side S sees the SET of S's rows that
+// have a surviving tuple, which is exactly what the existential graph emits (>= 1 tuple per such row, none for
+// the others); how many partners each row has, and which, reaches nothing above. So the side is tagged, as
+// TryMarkExistential tags it under a MARK join, and `SELECT DISTINCT a.x FROM a, c WHERE ai_filter(a.x, c.y)`
+// asks what `... WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter(a.x, c.y))` asks instead of every pair.
+void AIJoinRewrite::TryMarkExistentialForConsumer(LogicalOperator &consumer) {
+	BindingSet needed;
+	bool saw_ai = false;
+	if (consumer.children.size() != 1 || !ConsumerIsDuplicateInsensitive(consumer, needed, saw_ai) || needed.Empty()) {
+		return;
+	}
+	if (AIOperatorHasVolatileNonAI(consumer)) {
+		return; // DISTINCT id, nextval(): each duplicate draws, so the fan-out is the result
+	}
+	// The walk of TrySemiConvertForConsumer: row-preserving operators only, tracking what each level reads below.
+	LogicalOperator *cur = consumer.children[0].get();
+	while (cur->children.size() == 1) {
+		if (AIOperatorHasVolatileNonAI(*cur)) {
+			return; // a draw on the chain sees every duplicate
+		}
+		if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto &proj = cur->Cast<LogicalProjection>();
+			BindingSet below;
+			for (idx_t i = 0; i < proj.expressions.size(); i++) {
+				if (needed.Contains(ColumnBinding(proj.table_index, ProjectionIndex(i)))) {
+					AddColumnRefs(*proj.expressions[i], below);
+				}
+			}
+			needed = std::move(below);
+		} else if (LogicalAIRegion::TryCast(*cur)) {
+			auto &region = *LogicalAIRegion::TryCast(*cur);
+			needed.Remove(ColumnBinding(region.region_index, ProjectionIndex(0)));
+			for (auto &e : region.expressions) {
+				AddColumnRefs(*e, needed); // the region evaluates its call whoever reads it
+			}
+		} else if (cur->type == LogicalOperatorType::LOGICAL_FILTER) {
+			for (auto &e : cur->expressions) {
+				AddColumnRefs(*e, needed);
+			}
+		} else {
+			return;
+		}
+		cur = cur->children[0].get();
+	}
+	auto *graph = LogicalAIFactorGraph::TryCast(*cur);
+	if (!graph || graph->existential_side != DConstants::INVALID_INDEX || graph->limit >= 0) {
+		return;
+	}
+	needed.Remove(ColumnBinding(graph->result_index, ProjectionIndex(0))); // the graph's constant-true column
+	if (needed.Empty()) {
+		return; // nothing read from any side (DISTINCT over a constant): not this rule's case
+	}
+	for (idx_t s = 0; s < graph->children.size(); s++) {
+		if (AllContainedIn(needed.v, graph->children[s]->GetColumnBindings())) {
+			graph->existential_side = s;
+			return;
+		}
+	}
+	// the consumer reads two sides or more: every surviving pair is part of its input
 }
 
 void AIJoinRewrite::SemiConvertSweep(LogicalOperator &op) {

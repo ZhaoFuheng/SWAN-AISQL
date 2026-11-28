@@ -154,6 +154,11 @@ InsertionOrderPreservingMap<string> PhysicalAIFactorGraph::ParamsToString() cons
 		}
 		result["Join Keys"] = keys;
 	}
+	if (existential_side != DConstants::INVALID_INDEX) {
+		// the consumer needs only whether each member of this side has a surviving tuple (EXISTS / IN, or a
+		// DISTINCT, min or max that reads this side alone)
+		result["Existential Side"] = "S" + std::to_string(existential_side);
+	}
 	result["Mode"] = exact_edges.empty()
 	                     ? "factor graph (member/pair domains, exact backward pruning)"
 	                     : "factor graph over an equi-join (pair domains confined to equal-key buckets)";
