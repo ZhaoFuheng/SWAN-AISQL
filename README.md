@@ -143,7 +143,8 @@ to. TLS, the version string the PyPI wheel requires, packaging and the code-qual
 ## Using it
 
 `ai_filter(prompt) → BOOLEAN`, `ai_classify(input, [labels]) → VARCHAR`, `ai_score(input, rubric[, lo, hi])`,
-`ai_complete(prompt[, json_schema]) → VARCHAR`, `ai_agg(list, instruction)`, `ai_embed(text)`, and `ai_image(path)`
+`ai_complete(prompt[, json_schema]) → VARCHAR`, `ai_agg(list, instruction)` (the list as given, repeats
+included), `ai_embed(text)`, and `ai_image(path)`
 to put an image into a prompt. Prompts are ordinary SQL string expressions, so any column can be concatenated
 in; every answer but `ai_complete`'s is structured output. Keys, the local serving stack (cache proxy, litellm,
 embedding server), a first query from the CLI, how to write a filter prompt and what a `NULL` answer means are in

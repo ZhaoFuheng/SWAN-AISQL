@@ -1,0 +1,220 @@
+# name: test/sql/region/plain_conjunct_below_region.test
+# description: A plain predicate over both tables runs before the model is asked about a pair
+# group: [region]
+
+#              (`WHERE ai_filter(a.x, c.y) AND abs(a.d - c.d) <= 3`: a pair predicate beside a plain one that cannot
+#              be a join condition. Both sat in one filter above the cross product, and the region built for the AI
+#              call folded the filter's whole input: the model was asked about every pair, also the ones the plain
+#              predicate rejects, where the row-by-row plan runs the cheap conjunct first and asks about the rest.
+#              Now the plain conjuncts move into a filter of their own below the region.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+statement ok
+CREATE TABLE a AS SELECT (i % 30) AS k, (i % 30) % 2 AS g, 'item ' || (i % 30) AS x FROM range(60) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || (i % 40) AS y, (i % 40) % 3 AS h, (i % 40) AS w FROM range(80) r(i);
+
+statement ok
+CREATE TABLE d AS SELECT 'tag ' || i AS z, i AS n FROM range(5) r(i);
+
+# ---- (a) the plain conjunct is below the region, and only the pairs it keeps are asked
+query II
+EXPLAIN SELECT count(*), sum(a.k), min(c.y) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Filter.*Cross Product.*
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_a AS SELECT count(*), sum(a.k), min(c.y) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25;
+
+query II
+SELECT (SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage()), (SELECT count(*) FROM (SELECT DISTINCT a.x, c.y FROM a, c WHERE a.k + c.h > 25));
+----
+199	199
+
+# the unoptimized plan asks about the same pairs
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE ref_a AS SELECT count(*), sum(a.k), min(c.y) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25;
+
+query I
+SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+----
+199
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_a EXCEPT SELECT * FROM ref_a) UNION ALL (SELECT * FROM ref_a EXCEPT SELECT * FROM got_a));
+----
+0
+
+# ---- (b) the same rows, whatever is written around it
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort grouped
+SELECT a.g, count(*), sum(c.w) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND abs(a.k - c.w) <= 3 GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort grouped
+SELECT a.g, count(*), sum(c.w) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND abs(a.k - c.w) <= 3 GROUP BY a.g;
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II rowsort rows
+SELECT a.x, c.y FROM a, c WHERE a.k + c.h > 27 AND ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II rowsort rows
+SELECT a.x, c.y FROM a, c WHERE a.k + c.h > 27 AND ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y);
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I nosort or
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND (a.k < 3 OR c.w > 36);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I nosort or
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND (a.k < 3 OR c.w > 36);
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I nosort two_plain
+SELECT count(*) FROM a, c WHERE a.k + c.h > 20 AND ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k * c.h % 2 = 0;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I nosort two_plain
+SELECT count(*) FROM a, c WHERE a.k + c.h > 20 AND ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k * c.h % 2 = 0;
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I nosort two_ai
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 20 AND ai_filter('[p=70] a ok? ' || a.x);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I nosort two_ai
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 20 AND ai_filter('[p=70] a ok? ' || a.x);
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II nosort three
+SELECT count(*), sum(d.n) FROM a, c, d WHERE ai_filter('[p=30] ac? ' || a.x || ' / ' || c.y)
+  AND ai_filter('[p=50] cd? ' || c.y || ' / ' || d.z) AND a.k + d.n > 28;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II nosort three
+SELECT count(*), sum(d.n) FROM a, c, d WHERE ai_filter('[p=30] ac? ' || a.x || ' / ' || c.y)
+  AND ai_filter('[p=50] cd? ' || c.y || ' / ' || d.z) AND a.k + d.n > 28;
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I rowsort distinct
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I rowsort distinct
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25;
+----
+
+# ---- (c) under a LIMIT the region stops early as for any sole predicate: five rows, each a row of the full result
+query II
+SELECT count(*), count(*) FILTER (WHERE (x, y) IN (SELECT (a.x, c.y) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25))
+FROM (SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25 LIMIT 5);
+----
+5	5
+
+# ---- (d) a plain conjunct that draws stays where it is written: where it runs decides how often it draws
+query II
+EXPLAIN SELECT count(*) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25 AND random() >= 0;
+----
+physical_plan	<!REGEX>:(?s).*Ai Region.*Filter.*Cross Product.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I nosort draw
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25 AND random() >= 0;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I nosort draw
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25 AND random() >= 0;
+----
+
+# ---- (e) a join condition was never in that filter: the pairs it keeps are the pairs asked, as before
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) > 0 FROM a JOIN c ON a.k > c.w WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y);
+----
+true
+
+query II
+SELECT (SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage()), (SELECT count(*) FROM (SELECT DISTINCT a.x, c.y FROM a JOIN c ON a.k > c.w));
+----
+435	435
+
+statement ok
+CALL ai_mock_stop();

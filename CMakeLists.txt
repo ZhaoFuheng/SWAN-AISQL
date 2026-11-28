@@ -28,6 +28,7 @@ set(EXTENSION_SOURCES
     src/model/filter_tree_order.cpp
     src/mock/ai_mock_server.cpp
     src/functions/ai_functions.cpp
+    src/functions/ai_weighted_aggregates.cpp
     src/plan/logical_ai_region.cpp
     src/optimizer/aisql_optimizer.cpp
     src/optimizer/ai_cte_demand.cpp

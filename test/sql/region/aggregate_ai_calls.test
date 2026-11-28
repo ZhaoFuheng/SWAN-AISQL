@@ -1,0 +1,235 @@
+# name: test/sql/region/aggregate_ai_calls.test
+# description: an AI call written inside an aggregate (a GROUP BY key, an argument, a FILTER clause) runs in a region
+# group: [region]
+
+#              (the planner keeps such a call inside the aggregate operator and only its physical plan makes a
+#              projection for it, so the call used to stay on the per-row path: asked once per distinct text
+#              through the local cache, but chunk by chunk, and over a join on every joined row)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# d: 6,000 rows (three vectors), 10 distinct texts; a: 10 rows; b: 10 join partners per row of a
+statement ok
+CREATE TABLE d AS SELECT i AS id, i % 3 AS g, 'thing ' || (i % 10) AS x FROM range(6000) r(i);
+
+statement ok
+CREATE TABLE a AS SELECT i AS k, i % 2 AS g, 'item ' || i AS x FROM range(10) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT i % 10 AS bid, i AS id FROM range(100) r(i);
+
+# ---- references: the whole stack off (the mock answers a prompt the same way every time)
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+CREATE TABLE ref_key AS SELECT ai_classify(d.x, {'p':'p things','q':'q things'}) AS cls, count(*) AS n FROM d GROUP BY cls;
+
+statement ok
+CREATE TABLE ref_filter AS SELECT d.g, count(*) FILTER (WHERE ai_filter('[p=50] filter keep? ' || d.x)) AS n FROM d GROUP BY d.g;
+
+statement ok
+CREATE TABLE ref_case AS SELECT d.g, sum(CASE WHEN ai_filter('[p=50] case keep? ' || d.x) THEN 1 ELSE 0 END) AS n FROM d GROUP BY d.g;
+
+statement ok
+CREATE TABLE ref_arg AS SELECT d.g, count(ai_complete('[arg] name ' || d.x)) AS n, min(ai_complete('[arg] name ' || d.x)) AS lo
+FROM d GROUP BY d.g;
+
+statement ok
+CREATE TABLE ref_join AS SELECT ai_classify(a.x, {'p':'p things','q':'q things'}) AS cls, count(*) AS n
+FROM a JOIN b ON a.k = b.bid GROUP BY cls;
+
+statement ok
+CREATE TABLE ref_ungrouped AS SELECT count(*) FILTER (WHERE ai_filter('[p=50] ungrouped keep? ' || d.x)) AS n,
+       sum(CASE WHEN ai_filter('[p=50] ungrouped keep? ' || d.x) THEN d.id ELSE 0 END) AS s FROM d;
+
+statement ok
+CREATE TABLE ref_second_when AS SELECT d.g, sum(CASE WHEN d.id % 2 = 0 THEN 1 WHEN ai_filter('[p=50] second when? ' || d.x) THEN 2 ELSE 0 END) AS n
+FROM d WHERE d.id < 40 GROUP BY d.g;
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I
+SELECT (SELECT count(*) FROM ref_key) >= 1 AND (SELECT sum(n) FROM ref_filter) BETWEEN 1 AND 5999;
+----
+true
+
+# ---- (a) the call is a GROUP BY key
+query II
+EXPLAIN SELECT ai_classify(d.x, {'p':'p things','q':'q things'}) AS cls, count(*) AS n FROM d GROUP BY cls;
+----
+physical_plan	<REGEX>:(?s).*Group By.*Ai Region.*
+
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_key AS SELECT ai_classify(d.x, {'p':'p things','q':'q things'}) AS cls, count(*) AS n FROM d GROUP BY cls;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_key EXCEPT SELECT * FROM ref_key) UNION ALL (SELECT * FROM ref_key EXCEPT SELECT * FROM got_key));
+----
+0
+
+# one call per distinct text, and no row waits on the local cache: the region folds the 6,000 rows first
+query II
+SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
+----
+10	0
+
+# ---- (b) the call is in an aggregate's FILTER clause
+query II
+EXPLAIN SELECT d.g, count(*) FILTER (WHERE ai_filter('[p=50] filter keep? ' || d.x)) AS n FROM d GROUP BY d.g;
+----
+physical_plan	<REGEX>:(?s).*Group By.*Ai Region.*
+
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_filter AS SELECT d.g, count(*) FILTER (WHERE ai_filter('[p=50] filter keep? ' || d.x)) AS n FROM d GROUP BY d.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_filter EXCEPT SELECT * FROM ref_filter) UNION ALL (SELECT * FROM ref_filter EXCEPT SELECT * FROM got_filter));
+----
+0
+
+query II
+SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
+----
+10	0
+
+# ---- (c) the call is the first WHEN of a CASE inside an aggregate's argument (SemBench MOVIE q4's shape)
+query II
+EXPLAIN SELECT d.g, sum(CASE WHEN ai_filter('[p=50] case keep? ' || d.x) THEN 1 ELSE 0 END) AS n FROM d GROUP BY d.g;
+----
+physical_plan	<REGEX>:(?s).*Group By.*Ai Region.*
+
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_case AS SELECT d.g, sum(CASE WHEN ai_filter('[p=50] case keep? ' || d.x) THEN 1 ELSE 0 END) AS n FROM d GROUP BY d.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_case EXCEPT SELECT * FROM ref_case) UNION ALL (SELECT * FROM ref_case EXCEPT SELECT * FROM got_case));
+----
+0
+
+query II
+SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
+----
+10	0
+
+# ---- (d) the same call as the argument of two aggregates: one region, one call per distinct text
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_arg AS SELECT d.g, count(ai_complete('[arg] name ' || d.x)) AS n, min(ai_complete('[arg] name ' || d.x)) AS lo
+FROM d GROUP BY d.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_arg EXCEPT SELECT * FROM ref_arg) UNION ALL (SELECT * FROM ref_arg EXCEPT SELECT * FROM got_arg));
+----
+0
+
+query I
+SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+----
+10
+
+# ---- (e) an ungrouped aggregate
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE ai_filter('[p=50] ungrouped keep? ' || d.x)) AS n,
+       sum(CASE WHEN ai_filter('[p=50] ungrouped keep? ' || d.x) THEN d.id ELSE 0 END) AS s FROM d;
+----
+physical_plan	<REGEX>:(?s).*Aggregate.*Ai Region.*
+
+statement ok
+CREATE TABLE got_ungrouped AS SELECT count(*) FILTER (WHERE ai_filter('[p=50] ungrouped keep? ' || d.x)) AS n,
+       sum(CASE WHEN ai_filter('[p=50] ungrouped keep? ' || d.x) THEN d.id ELSE 0 END) AS s FROM d;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_ungrouped EXCEPT SELECT * FROM ref_ungrouped) UNION ALL (SELECT * FROM ref_ungrouped EXCEPT SELECT * FROM got_ungrouped));
+----
+0
+
+# ---- (f) over a join: the region folds the 100 joined rows into their 10 distinct texts, so the fan-out reaches
+# neither the model nor the local cache
+query II
+EXPLAIN SELECT ai_classify(a.x, {'p':'p things','q':'q things'}) AS cls, count(*) AS n FROM a JOIN b ON a.k = b.bid GROUP BY cls;
+----
+physical_plan	<REGEX>:(?s).*Group By.*Ai Region.*Join Type: INNER.*
+
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_join AS SELECT ai_classify(a.x, {'p':'p things','q':'q things'}) AS cls, count(*) AS n
+FROM a JOIN b ON a.k = b.bid GROUP BY cls;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_join EXCEPT SELECT * FROM ref_join) UNION ALL (SELECT * FROM ref_join EXCEPT SELECT * FROM got_join));
+----
+0
+
+query II
+SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
+----
+10	0
+
+# ---- (g) a call the aggregate evaluates on some rows only stays where it is: a region would ask it for every row
+# (the second WHEN runs on the odd ids alone: 20 rows, 10 distinct texts; none of the even rows' texts is asked
+# on its account, and the answer is the reference's)
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_second_when AS SELECT d.g, sum(CASE WHEN d.id % 2 = 0 THEN 1 WHEN ai_filter('[p=50] second when? ' || d.x) THEN 2 ELSE 0 END) AS n
+FROM d WHERE d.id < 40 GROUP BY d.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_second_when EXCEPT SELECT * FROM ref_second_when) UNION ALL (SELECT * FROM ref_second_when EXCEPT SELECT * FROM got_second_when));
+----
+0
+
+# odd ids below 40 read 'thing 1', 'thing 3', ... 'thing 9': five distinct texts, not ten
+query I
+SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+----
+5
+
+# a draw in the prompt: one call per row, as the query says (no region may fold the rows)
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE ai_filter('[p=50] draw? ' || d.x || random()::VARCHAR)) FROM d WHERE d.id < 5;
+----
+physical_plan	<!REGEX>:(?s).*Ai Region.*
+
+# ---- (h) with regions off the call stays on the per-row path
+statement ok
+SET ai_factorize = 'off';
+
+query II
+EXPLAIN SELECT ai_classify(d.x, {'p':'p things','q':'q things'}) AS cls, count(*) AS n FROM d GROUP BY cls;
+----
+physical_plan	<!REGEX>:(?s).*Ai Region.*
+
+statement ok
+RESET ai_factorize;
+
+statement ok
+CALL ai_mock_stop();

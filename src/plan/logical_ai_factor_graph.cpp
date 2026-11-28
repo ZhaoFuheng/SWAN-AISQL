@@ -42,6 +42,9 @@ vector<ColumnBinding> LogicalAIFactorGraph::GetColumnBindings() {
 		bindings.insert(bindings.end(), child_bindings.begin(), child_bindings.end());
 	}
 	bindings.emplace_back(result_index, ProjectionIndex(0));
+	if (emit_weights) {
+		bindings.emplace_back(result_index, ProjectionIndex(1));
+	}
 	return bindings;
 }
 
@@ -50,6 +53,9 @@ void LogicalAIFactorGraph::ResolveTypes() {
 		types.insert(types.end(), child->types.begin(), child->types.end());
 	}
 	types.push_back(LogicalType::BOOLEAN); // the constant-true survivor column
+	if (emit_weights) {
+		types.push_back(LogicalType::BIGINT); // the tuple's multiplicity
+	}
 }
 
 vector<TableIndex> LogicalAIFactorGraph::GetTableIndex() const {
@@ -106,9 +112,9 @@ PhysicalOperator &LogicalAIFactorGraph::CreatePlan(ClientContext &context, Physi
 		side_widths.push_back(plan.GetTypes().size());
 		plans.push_back(plan);
 	}
-	auto &graph =
-	    planner.Make<PhysicalAIFactorGraph>(std::move(types), std::move(expressions[0]), std::move(side_widths),
-	                                        exact_edges, limit, existential_side, card);
+	auto &graph = planner.Make<PhysicalAIFactorGraph>(std::move(types), std::move(expressions[0]),
+	                                                  std::move(side_widths), exact_edges, limit, limit_distinct_cols,
+	                                                  existential_side, emit_distinct, emit_weights, card);
 	for (auto &plan : plans) {
 		graph.children.push_back(plan);
 	}

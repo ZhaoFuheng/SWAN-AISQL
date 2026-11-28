@@ -7,6 +7,7 @@
 #include "ai_settings.hpp"
 
 #include "duckdb/common/enums/join_type.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -23,6 +24,7 @@
 #include "duckdb/planner/operator/logical_limit.hpp"
 
 #include <cstdlib>
+#include <functional>
 #include <set>
 #include <utility>
 
@@ -187,6 +189,67 @@ bool AIRegionRewrite::HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<Logi
 	return hoisted;
 }
 
+//! Any function of ours in the expression: the calls a region can fold and the ones it leaves alone (ai_agg,
+//! ai_embed, a speculative copy).
+static bool ContainsAnyAICall(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		const auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		if (StringUtil::StartsWith(name, "ai_") || StringUtil::StartsWith(name, "speculative_ai_")) {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!found && ContainsAnyAICall(child)) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+//! A filter over a join whose conjuncts are part AI calls and part plain predicates that could not become join
+//! conditions (`ai_filter(a.x || c.y) AND abs(a.d - c.d) <= 3`): the plain ones move into a filter of their own
+//! below. The region built for the AI calls then folds only the rows they keep, so the model is never asked
+//! about a pair a free predicate rejects (the row-by-row plan would not ask either: DuckDB runs the cheap
+//! conjunct first). Only where a region is about to be built: a filter that holds no call a region folds (a
+//! speculative copy beside a plain predicate) keeps its shape. The filter keeps its positional map; the new one
+//! passes its input's columns on.
+static void SplitPlainConjunctsBelow(LogicalOperator &filter) {
+	// Decide on the conjuncts as they are, an AND taken apart: a filter that keeps them all keeps its shape too.
+	bool has_plain = false;
+	bool has_ai = false;
+	bool has_draw = false;
+	std::function<void(const Expression &)> scan = [&](const Expression &expr) {
+		if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+			ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { scan(child); });
+		} else if (ContainsDedupableAICall(expr)) {
+			has_ai = true; // a call a region will fold: the reason to move the plain conjuncts out of its way
+		} else if (!ContainsAnyAICall(expr)) {
+			has_plain = true;
+			has_draw = has_draw || expr.IsVolatile();
+		}
+	};
+	for (auto &expr : filter.expressions) {
+		scan(*expr);
+	}
+	if (!has_plain || !has_ai || has_draw) {
+		return; // has_draw: where a draw runs decides how often it draws, so the filter stays as written
+	}
+	LogicalFilter::SplitPredicates(filter.expressions);
+	auto lower = make_uniq<LogicalFilter>();
+	for (idx_t i = 0; i < filter.expressions.size();) {
+		if (ContainsAnyAICall(*filter.expressions[i])) {
+			i++;
+			continue;
+		}
+		lower->expressions.push_back(std::move(filter.expressions[i]));
+		filter.expressions.erase(filter.expressions.begin() + NumericCast<int64_t>(i));
+	}
+	lower->children.push_back(std::move(filter.children[0]));
+	lower->ResolveOperatorTypes();
+	filter.children[0] = std::move(lower);
+}
+
 // A plain constant `LIMIT k` with offset 0 -> returns k; -1 otherwise. An ORDER BY ... LIMIT is a TOP_N (not
 // a LOGICAL_LIMIT) and an ORDER_BY between the limit and the node breaks the projection-only descent, so this
 // naturally never fires for ordered limits -- exactly the "ignore ORDER BY ... LIMIT" rule we want.
@@ -223,13 +286,21 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 	// stacked below, so each runs once per distinct input over the whole join output. The predicate / select
 	// list then references the deduplicated result column. (Reorder stays ai_filter-specific; this is the
 	// operator handling AI functions in a WHERE / SELECT above a join.)
+	// An AGGREGATE holds AI calls of its own: a GROUP BY key (GROUP BY ai_classify(x)), an aggregate's argument
+	// (sum(ai_score(x)), sum(CASE WHEN ai_filter(x) ...)) or its FILTER clause. The planner keeps them inside the
+	// operator; only its physical plan makes the projection that computes them, for every input row, after this
+	// pass. So they are hoisted here like a projection's calls -- the same expressions, evaluated on the same rows.
 	const bool is_filter = op->type == LogicalOperatorType::LOGICAL_FILTER;
 	const bool is_projection = op->type == LogicalOperatorType::LOGICAL_PROJECTION;
-	if ((!is_filter && !is_projection) || op->children.size() != 1) {
+	const bool is_aggregate = op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+	if ((!is_filter && !is_projection && !is_aggregate) || op->children.size() != 1) {
 		return;
 	}
 	const bool above_join = HasJoinClusterBelow(*op->children[0], allow_fanout_dedup);
 	bool lazy_guard = false;
+	if (above_join && is_filter && allow_fanout_dedup) {
+		SplitPlainConjunctsBelow(*op);
+	}
 	if (!above_join) {
 		// STAGE 3 (scan-level factorization): the same fold -> evaluate-per-rep -> fan-out applies over ANY
 		// child. A base table can hold many duplicate inputs (the fold collapses them globally, across chunks,
@@ -262,9 +333,18 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 	// stream to the limit's natural early-stop (a blocking scalar dedup would defeat it).
 	bool changed = false;
 	const bool sole_predicate = is_filter && op->expressions.size() == 1;
+	// an aggregate reads its whole input whatever LIMIT sits above it: no early stop reaches below it
+	const int64_t hoist_limit = is_aggregate ? -1 : limit_k;
 	for (auto &expr : op->expressions) {
-		if (HoistAICalls(expr, op->children[0], limit_k, lazy_guard, sole_predicate)) {
+		if (HoistAICalls(expr, op->children[0], hoist_limit, lazy_guard, sole_predicate)) {
 			changed = true;
+		}
+	}
+	if (is_aggregate) {
+		for (auto &group : op->Cast<LogicalAggregate>().groups) {
+			if (HoistAICalls(group, op->children[0], -1, lazy_guard, false)) {
+				changed = true;
+			}
 		}
 	}
 	if (changed) {

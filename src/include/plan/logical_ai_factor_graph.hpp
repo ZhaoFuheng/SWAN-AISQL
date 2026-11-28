@@ -30,10 +30,22 @@ public:
 	//! LIMIT k pushed into the evaluation (AILimitPushdown): stop once k output rows are
 	//! CONFIRMED (count products included); unevaluated tuples are simply not emitted. -1 = none.
 	int64_t limit = -1;
+	//! With a LIMIT that reached the graph through a plain DISTINCT (or a GROUP BY with no aggregate): positions in
+	//! the graph's output of the DISTINCT's key columns. The limit then counts distinct key values among the
+	//! confirmed tuples, not rows: k copies of one value are one row of the DISTINCT. Empty = count rows.
+	vector<idx_t> limit_distinct_cols;
 	//! Side consumed EXISTENTIALLY (a MARK join above needs only a boolean per member of this
 	//! side): each member completes at its FIRST confirmed tuple, and downstream work flows only
 	//! for unsatisfied members. INVALID = none.
 	idx_t existential_side = DConstants::INVALID_INDEX;
+	//! The consumer does not want the copies of a tuple (a plain DISTINCT, or an aggregate that ignores duplicates
+	//! or weighs tuples itself): every distinct surviving tuple is emitted ONCE. The output columns are unchanged.
+	bool emit_distinct = false;
+	//! With emit_distinct, for an aggregate rewritten onto its weighted form (count, sum, avg): the output carries one
+	//! more column after the result column, (result_index, 1), a BIGINT holding the tuple's multiplicity. Only
+	//! ever set together with the rewrite that reads the column: a consumer that passes its child's columns on
+	//! (a DISTINCT) must not see one more.
+	bool emit_weights = false;
 	//! The INNER equi-joins the graph absorbed between its sides (the rewrite accepts a chain of cross
 	//! products AND inner equi-joins): exact, call-free factors that confine pair domains to equal keys.
 	vector<AIExactEdge> exact_edges;

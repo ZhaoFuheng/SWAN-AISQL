@@ -7,6 +7,7 @@
 #include "duckdb/function/function_binder.hpp"
 #include "filter_tree_order.hpp"
 #include "ai_dedup.hpp"
+#include "ai_weighted_aggregates.hpp"
 #include "optimizer/ai_filter_tree_build.hpp"
 #include "plan/logical_ai_factor_graph.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
@@ -295,6 +296,7 @@ void AIJoinRewrite::Rewrite(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalO
 	}
 	TryMarkExistential(*op);
 	TryMarkExistentialForConsumer(*op); // the graphs below `op` exist by now
+	TryWeighConsumer(*op);
 	TryPushBelowJoin(op, root);
 }
 
@@ -798,11 +800,8 @@ static bool ConsumerIsDuplicateInsensitive(LogicalOperator &op, BindingSet &need
 				return false;
 			}
 			auto &ae = e->Cast<BoundAggregateExpression>();
-			const auto name = ae.Function().GetName();
-			const bool insensitive =
-			    ae.IsDistinct() || name == "min" || name == "max" || name == "bool_and" || name == "bool_or";
-			if (!insensitive) {
-				return false; // e.g. count(*)/sum: the fan-out multiplicity IS the answer
+			if (!AIAggregateIgnoresDuplicates(ae)) {
+				return false; // e.g. count(*)/sum, or max(x, n): the fan-out multiplicity IS the answer
 			}
 			for (auto &c : ae.GetChildren()) {
 				AddColumnRefs(*c, needed);
@@ -988,6 +987,127 @@ void AIJoinRewrite::TryMarkExistentialForConsumer(LogicalOperator &consumer) {
 		}
 	}
 	// the consumer reads two sides or more: every surviving pair is part of its input
+}
+
+//===--------------------------------------------------------------------===//
+// Aggregates over a factor graph: weigh each distinct tuple instead of reading every copy of it
+//===--------------------------------------------------------------------===//
+// The graph keeps one representative per distinct row of a side and how often it occurs; its source used to hand
+// every surviving tuple to its consumer once per copy (the product of its members' counts). An aggregate does not
+// need the copies, only how many there are. So for a consumer that can do without them the graph emits each
+// distinct tuple ONCE (LogicalAIFactorGraph::emit_distinct). Where an aggregate counts copies (count, sum, avg),
+// the multiplicity is added as a column (emit_weights), routed up to it, and the aggregate replaced in place by
+// its weighted form (ai_weighted_aggregates.hpp): the same aggregate, state and result type, adding a row `weight`
+// times in one step. One aggregate with no such form (list, string_agg, median ...) keeps the expanded rows for
+// the whole operator.
+
+namespace {
+//! What an aggregate needs from a graph that emits each distinct tuple once.
+enum class AIWeightUse : uint8_t {
+	NONE,     //! the copies of a row cannot change it (DISTINCT, min, max, any_value ...): nothing to do
+	WEIGHTED, //! count, sum, avg: reads the multiplicity
+	EXPANDED  //! anything else: it has to see every copy
+};
+} // namespace
+
+static AIWeightUse ClassifyAggregate(const BoundAggregateExpression &ae) {
+	if (AIAggregateIgnoresCopies(ae)) {
+		return AIWeightUse::NONE;
+	}
+	return AICanWeighAggregate(ae) ? AIWeightUse::WEIGHTED : AIWeightUse::EXPANDED;
+}
+
+void AIJoinRewrite::TryWeighConsumer(LogicalOperator &consumer) {
+	if (consumer.children.size() != 1) {
+		return;
+	}
+	vector<AIWeightUse> uses;
+	bool weighs = false;
+	if (consumer.type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		if (consumer.Cast<LogicalDistinct>().distinct_type != DistinctType::DISTINCT) {
+			return; // DISTINCT ON picks one row per key
+		}
+	} else if (consumer.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		for (auto &e : consumer.expressions) {
+			if (e->GetExpressionType() != ExpressionType::BOUND_AGGREGATE) {
+				return;
+			}
+			const auto use = ClassifyAggregate(e->Cast<BoundAggregateExpression>());
+			if (use == AIWeightUse::EXPANDED) {
+				return;
+			}
+			weighs = weighs || use != AIWeightUse::NONE;
+			uses.push_back(use);
+		}
+	} else {
+		return;
+	}
+	if (AIOperatorHasVolatileNonAI(consumer)) {
+		return; // a draw per row: every copy is a row of its own
+	}
+	// Down to the graph through operators that decide each row from its own values, so that all copies of a tuple
+	// fare alike: projections, filters, regions. Anything else (a LIMIT, a join, a window) wants the rows.
+	vector<LogicalOperator *> chain;
+	LogicalOperator *cur = consumer.children[0].get();
+	while (cur->children.size() == 1) {
+		if (AIOperatorHasVolatileNonAI(*cur)) {
+			return;
+		}
+		if (cur->type != LogicalOperatorType::LOGICAL_PROJECTION && cur->type != LogicalOperatorType::LOGICAL_FILTER &&
+		    !LogicalAIRegion::TryCast(*cur)) {
+			return;
+		}
+		chain.push_back(cur);
+		cur = cur->children[0].get();
+	}
+	auto *graph = LogicalAIFactorGraph::TryCast(*cur);
+	if (!graph || graph->emit_distinct || graph->limit >= 0) {
+		return;
+	}
+	graph->emit_distinct = true;
+	if (!weighs) {
+		// A DISTINCT, or aggregates that ignore copies: one row per distinct tuple is all there is to it. Nothing
+		// may be added to the columns on the way: a DISTINCT passes its child's columns on, so one more column
+		// under it would be one more column in its result (and one more to tell rows apart by).
+		return;
+	}
+	// The weight column joins the graph's output and is routed up. A projection gets a passthrough column; a
+	// region passes its child's columns on; a filter does too unless it selects columns by POSITION, and the
+	// region below it has just moved its own result column one place to the right.
+	vector<vector<ColumnBinding>> child_out_before;
+	for (auto *op : chain) {
+		child_out_before.push_back(op->children[0]->GetColumnBindings());
+	}
+	graph->emit_weights = true;
+	graph->ResolveOperatorTypes();
+	ColumnBinding weight(graph->result_index, ProjectionIndex(1));
+	for (idx_t i = chain.size(); i-- > 0;) {
+		auto &op = *chain[i];
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto &proj = op.Cast<LogicalProjection>();
+			proj.expressions.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, weight));
+			weight = ColumnBinding(proj.table_index, ProjectionIndex(proj.expressions.size() - 1));
+		} else if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+			auto &map = op.Cast<LogicalFilter>().projection_map;
+			if (!map.empty()) {
+				const auto child_out = op.children[0]->GetColumnBindings();
+				PositionalMapSnapshot::RemapByIdentity(map, child_out_before[i], child_out);
+				const auto at = std::find(child_out.begin(), child_out.end(), weight);
+				D_ASSERT(at != child_out.end());
+				map.emplace_back(NumericCast<idx_t>(at - child_out.begin()));
+			}
+		}
+		op.ResolveOperatorTypes();
+	}
+	for (idx_t i = 0; i < consumer.expressions.size(); i++) {
+		if (uses[i] != AIWeightUse::WEIGHTED) {
+			continue;
+		}
+		auto &old = consumer.expressions[i]->Cast<BoundAggregateExpression>();
+		consumer.expressions[i] =
+		    AIWeighAggregate(optimizer.context, old, make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, weight));
+	}
+	consumer.ResolveOperatorTypes();
 }
 
 void AIJoinRewrite::SemiConvertSweep(LogicalOperator &op) {

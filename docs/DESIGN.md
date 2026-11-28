@@ -138,7 +138,21 @@ applied to the answer.
 relational ones, the node is installed in its own filter *above* the relational remainder. DuckDB
 evaluates a conjunction through an adaptive filter that permutes conjunct order, so leaving the two
 side by side could run the LLM node first over every row; a separate filter makes the cheap-first
-order structural.
+order structural. A lone AI call above a join gets the same at the region stage: in
+`WHERE ai_filter(a.x, c.y) AND abs(a.d - c.d) <= 3` the plain predicate cannot be a join condition, so
+it shares the filter above the cross product, and a region built under that filter would fold every
+pair. The plain conjuncts move into a filter of their own below the region, and the model is asked only
+about the pairs they keep (`test/sql/region/plain_conjunct_below_region.test`).
+
+**An AI call inside an aggregate is placed like a projection's.** `GROUP BY ai_classify(x)`,
+`sum(CASE WHEN ai_filter(x) THEN 1 ELSE 0 END)` and `count(*) FILTER (WHERE ai_filter(x))` keep the call
+inside the aggregate operator: the projection that computes it, for every input row, only appears in the
+physical plan. The region stage therefore takes the calls out of the aggregate's keys, arguments and
+FILTER clauses itself, under the same rule as for a projection: only a call the aggregate evaluates on
+every row (the first WHEN of a CASE, never a later branch). The 6,000 rows of a table with 10 distinct
+texts are then folded before anything is asked, and over a join the region folds the joined rows, where
+the call used to meet each of them through the local cache. The test is
+`test/sql/region/aggregate_ai_calls.test`.
 
 **Pull-up is the inverse of push-down.** DuckDB pushes a cheap predicate as low as it legally can;
 an AI predicate costs a call per distinct input, so stage 2 lifts it as high as it legally can. The
@@ -174,7 +188,35 @@ whether a match exists. An inner equi-join then becomes a semi join, so its fan-
 A factor graph runs that side existentially, as it does under `EXISTS`: each of its rows asks until its
 first surviving tuple (`SELECT DISTINCT a.x FROM a, c WHERE ai_filter(...)` over 10 x 20 distinct
 inputs on the mock: 200 calls -> 41). A consumer that counts rows (`count(*)`, `sum`) or reads both
-sides keeps every pair. The test is `test/sql/factor_join/existential_consumer.test`.
+sides keeps every pair, and so does `max(x, n)`: the n largest values come back with their copies, so
+it is `max` in name only (`test/sql/optimizer/topn_aggregates_keep_duplicates.test`). The test is
+`test/sql/factor_join/existential_consumer.test`.
+
+**An aggregate over a factor graph weighs tuples, it does not read copies.** The graph holds one
+representative per distinct row of a side and how often it occurs, so a surviving tuple stands for the
+product of its members' counts. For an aggregate (or a plain DISTINCT) above it, through projections,
+filters and regions, the graph emits each distinct tuple *once*, and where an aggregate counts copies,
+with that multiplicity as a column. The aggregate that reads it is the query's own, with one change:
+each row goes into a fresh state, and that state is combined into the group's `weight` times, the step
+DuckDB's eager aggregation uses for a join's multiplicity. State, arithmetic and result type are
+therefore the plain aggregate's: a DECIMAL sum stays exact, an average divides as it always does, and a
+state DuckDB hands to an operator above (the finest grouping of a ROLLUP, an aggregate it placed below
+a relational join) is still that aggregate's state. `count`, `sum` and `avg` of every type they accept,
+`count_if` and the variance family are weighted; `min`, `max`, DISTINCT aggregates, `any_value`,
+`arg_max`, `bit_or` and their kin read the tuples as they are, since a copy cannot change them. One
+aggregate with no such form (`list`, `string_agg`, `median`, the top-n `max(x, n)`) keeps the expanded
+rows for the whole operator, and so does every consumer that wants rows (a window, DISTINCT ON) or
+reads the join through a copy the planner shares between two groupings (`count(*)` beside
+`count(DISTINCT x)`). Seven aliases of a table of 256 identical rows, chained by six predicates, count
+256^7 rows and sum a column over them from six calls and one emitted tuple; a count past BIGINT is an
+error, not a wrapped number. The tests are `aggregate_multiplicity.test`, `aggregate_weighted_forms.test`
+and, for the answers of every aggregate kind over every plan shape, `aggregate_parity_grid.test`, all
+in `test/sql/factor_join/`.
+
+**`ai_agg` reads the list it is given.** Its argument is a multiset the query built (`list(x)`), so an
+item that occurs twice is sent twice, also when a join made the copies: whether repeats matter is the
+instruction's business, and `list(DISTINCT x)` asks for each item once. No rewrite removes them
+(`test/sql/functions/ai_agg_takes_duplicates.test`).
 
 ---
 
@@ -205,6 +247,10 @@ the data allows.
   so a small k is settled by one wave, not by a hundred. A LIMIT above a plain DISTINCT reaches the
   region as "k distinct passing tuples" over the DISTINCT's columns (mapped down through the
   projections), so `SELECT DISTINCT name ... WHERE ai_filter(...) LIMIT 5` stops after five names.
+  Above a semantic join it reaches the factor graph the same way: the graph counts the distinct values
+  of the DISTINCT's key columns among its confirmed tuples, so `SELECT DISTINCT a.x FROM a, c WHERE
+  ai_filter(...) LIMIT 3` stops a few waves after its third row (1,200 distinct pairs on the mock: 244
+  calls -> 24). A GROUP BY that computes no aggregate is the same set and is treated alike.
 * **Rows leave the region as they are decided.** Without a LIMIT the region does not wait for its
   whole input to be decided: once every input is known it puts every remaining call in flight and
   hands rows out in input order as their verdicts land. A consumer that stops early -- a LIMIT the

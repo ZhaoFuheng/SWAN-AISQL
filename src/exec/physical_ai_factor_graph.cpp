@@ -30,10 +30,12 @@ namespace duckdb {
 PhysicalAIFactorGraph::PhysicalAIFactorGraph(PhysicalPlan &physical_plan, vector<LogicalType> types_p,
                                              unique_ptr<Expression> node_p, vector<idx_t> side_widths_p,
                                              vector<AIExactEdge> exact_edges_p, int64_t limit_p,
-                                             idx_t existential_side_p, idx_t estimated_cardinality)
+                                             const vector<idx_t> &limit_distinct_cols, idx_t existential_side_p,
+                                             bool emit_distinct_p, bool emit_weights_p, idx_t estimated_cardinality)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types_p), estimated_cardinality),
       node(std::move(node_p)), side_widths(std::move(side_widths_p)), exact_edges(std::move(exact_edges_p)),
-      limit(limit_p), existential_side(existential_side_p) {
+      limit(limit_p), existential_side(existential_side_p), emit_distinct(emit_distinct_p || emit_weights_p),
+      emit_weights(emit_weights_p) {
 	side_offsets.resize(side_widths.size());
 	idx_t offset = 0;
 	vector<idx_t> side_of;
@@ -41,6 +43,12 @@ PhysicalAIFactorGraph::PhysicalAIFactorGraph(PhysicalPlan &physical_plan, vector
 		side_offsets[s] = offset;
 		side_of.insert(side_of.end(), side_widths[s], s);
 		offset += side_widths[s];
+	}
+	for (const idx_t col : limit_distinct_cols) {
+		if (col >= side_of.size()) {
+			throw InternalException("AIFactorGraph: a DISTINCT key of the LIMIT is not a column of a side");
+		}
+		limit_keys.emplace_back(side_of[col], col - side_offsets[side_of[col]]);
 	}
 	auto &fn = node->Cast<BoundFunctionExpression>();
 	vector<vector<AIFactor>> term_factors;
@@ -154,10 +162,27 @@ InsertionOrderPreservingMap<string> PhysicalAIFactorGraph::ParamsToString() cons
 		}
 		result["Join Keys"] = keys;
 	}
+	if (limit >= 0) {
+		// the evaluation stops once this many output rows are confirmed; under a DISTINCT, this many distinct rows
+		result["Limit"] = std::to_string(limit);
+		if (!limit_keys.empty()) {
+			string keys;
+			for (auto &side_col : limit_keys) {
+				keys += (keys.empty() ? "" : ", ") +
+				        ("S" + std::to_string(side_col.first) + "#" + std::to_string(side_col.second));
+			}
+			result["Distinct On"] = keys;
+		}
+	}
 	if (existential_side != DConstants::INVALID_INDEX) {
 		// the consumer needs only whether each member of this side has a surviving tuple (EXISTS / IN, or a
 		// DISTINCT, min or max that reads this side alone)
 		result["Existential Side"] = "S" + std::to_string(existential_side);
+	}
+	if (emit_distinct) {
+		// the consumer ignores copies (DISTINCT, min, max) or counts them itself (a weighted count, sum or avg)
+		result["Output"] =
+		    emit_weights ? "one row per distinct tuple, with its multiplicity" : "one row per distinct tuple";
 	}
 	result["Mode"] = exact_edges.empty()
 	                     ? "factor graph (member/pair domains, exact backward pruning)"
@@ -227,6 +252,52 @@ static int64_t TupleMultiplicity(const FactorGraphSinkState &sink, const vector<
 	return product > static_cast<idx_t>(NumericLimits<int64_t>::Maximum()) ? NumericLimits<int64_t>::Maximum()
 	                                                                       : static_cast<int64_t>(product);
 }
+
+//! The same product, exact: false when it does not fit a BIGINT (the weight a consumer adds up as a row count).
+static bool ExactTupleMultiplicity(const FactorGraphSinkState &sink, const vector<idx_t> &assignment, int64_t &result) {
+	idx_t product = 1;
+	for (idx_t s = 0; s < assignment.size(); s++) {
+		if (!TryMultiplyOperator::Operation<idx_t, idx_t, idx_t>(product, sink.sides[s].counts[assignment[s]],
+		                                                         product)) {
+			return false;
+		}
+	}
+	if (product > static_cast<idx_t>(NumericLimits<int64_t>::Maximum())) {
+		return false;
+	}
+	result = static_cast<int64_t>(product);
+	return true;
+}
+
+//! What the confirmed tuples add up to against the LIMIT: their copies, or, when a DISTINCT sits between the LIMIT
+//! and the graph (limit_keys), the distinct values of its key columns.
+class FactorLimitTally {
+public:
+	FactorLimitTally(const PhysicalAIFactorGraph &op, const FactorGraphSinkState &sink) : op(op), sink(sink) {
+	}
+
+	//! Counts the tuple and returns the total so far.
+	int64_t Add(const vector<idx_t> &assignment) {
+		if (op.limit_keys.empty()) {
+			total = SaturatingAdd(total, TupleMultiplicity(sink, assignment));
+			return total;
+		}
+		string key;
+		for (auto &side_col : op.limit_keys) {
+			AIAppendKeyPart(key, sink.sides[side_col.first].reps[assignment[side_col.first]][side_col.second]);
+		}
+		if (seen.insert(std::move(key)).second) {
+			total++;
+		}
+		return total;
+	}
+
+private:
+	const PhysicalAIFactorGraph &op;
+	const FactorGraphSinkState &sink;
+	int64_t total = 0;
+	std::unordered_set<string> seen;
+};
 
 static string FactorRowKey(DataChunk &chunk, idx_t row) {
 	string key; // every column, NULL-flagged and length-prefixed (AIAppendKeyPart): no value makes two members collide
@@ -1281,12 +1352,11 @@ static void LazyFactorGraphEvaluation(ClientContext &context, const PhysicalAIFa
 				}
 			}
 		}
-		int64_t confirmed = 0;
+		FactorLimitTally confirmed(op, sink);
 		vector<idx_t> assignment(k1);
 		std::function<bool(idx_t)> walk = [&](idx_t side) {
 			if (side == k1) {
-				confirmed = SaturatingAdd(confirmed, TupleMultiplicity(sink, assignment));
-				return confirmed >= want;
+				return confirmed.Add(assignment) >= want;
 			}
 			for (idx_t r = 0; r < sink.sides[side].reps.size(); r++) {
 				if (!live[side][r] || (!plan.unary_leaves[side].empty() && uval[side][r] != 1)) {
@@ -2189,12 +2259,11 @@ static void SparseLazyFactorGraphEvaluation(
 	// LIMIT early-stop: confirmed output rows (count products included) with an early bail at k1.
 	auto confirmed_at_least = [&](int64_t want) {
 		auto adj = true_adjacency();
-		int64_t confirmed = 0;
+		FactorLimitTally confirmed(op, sink);
 		vector<idx_t> assignment(k1);
 		std::function<bool(idx_t)> walk = [&](idx_t side) {
 			if (side == k1) {
-				confirmed = SaturatingAdd(confirmed, TupleMultiplicity(sink, assignment));
-				return confirmed >= want;
+				return confirmed.Add(assignment) >= want;
 			}
 			for (idx_t r = 0; r < sink.sides[side].reps.size(); r++) {
 				if (!live[side][r] || (!plan.unary_leaves[side].empty() && uval[side][r] != 1)) {
@@ -3088,14 +3157,13 @@ static void RunTerm(ClientContext &context, const PhysicalAIFactorGraph &op,
 		pos_of[order[i]] = i;
 	}
 	vector<idx_t> assignment(k);
-	int64_t enumerated_rows = 0;
+	FactorLimitTally enumerated(op, sink);
 	bool enough = false;
 	std::function<void(idx_t)> enumerate = [&](idx_t pos) {
 		if (pos == k) {
 			assignments.push_back(assignment);
 			if (term_limit >= 0) {
-				enumerated_rows = SaturatingAdd(enumerated_rows, TupleMultiplicity(sink, assignment));
-				enough = enumerated_rows >= term_limit;
+				enough = enumerated.Add(assignment) >= term_limit;
 			}
 			return;
 		}
@@ -3189,9 +3257,10 @@ void RunFactorGraphEvaluation(ClientContext &context, const PhysicalAIFactorGrap
 		return n;
 	};
 	auto union_rows = [&]() {
+		FactorLimitTally tally(op, sink);
 		int64_t rows = 0;
 		for (auto &t : union_set) {
-			rows = SaturatingAdd(rows, TupleMultiplicity(sink, t));
+			rows = tally.Add(t);
 		}
 		return rows;
 	};
@@ -3300,11 +3369,33 @@ SourceResultType PhysicalAIFactorGraph::GetDataInternal(ExecutionContext &contex
 		state.evaluated = true;
 	}
 	const idx_t k = side_widths.size();
-	const idx_t result_col = types.size() - 1;
+	const idx_t result_col = types.size() - (emit_weights ? 2 : 1);
 	chunk.SetChildCardinality(STANDARD_VECTOR_SIZE);
 	idx_t out = 0;
 	while (state.cur_assignment < state.assignments.size() && out < STANDARD_VECTOR_SIZE) {
 		auto &assignment = state.assignments[state.cur_assignment];
+		if (emit_distinct) {
+			// one row for the tuple, however many copies it stands for
+			for (idx_t s = 0; s < k; s++) {
+				auto &rep = sink.sides[s].reps[assignment[s]];
+				for (idx_t c = 0; c < side_widths[s]; c++) {
+					chunk.data[side_offsets[s] + c].SetValue(out, rep[c]);
+				}
+			}
+			chunk.data[result_col].SetValue(out, Value::BOOLEAN(true));
+			if (emit_weights) {
+				// the copies are the weight; here the number has to be exact, the consumer adds it up as a count
+				int64_t weight;
+				if (!ExactTupleMultiplicity(sink, assignment, weight)) {
+					throw OutOfRangeException(
+					    "the number of rows of a semantic join exceeds BIGINT (9223372036854775807)");
+				}
+				chunk.data[result_col + 1].SetValue(out, Value::BIGINT(weight));
+			}
+			state.cur_assignment++;
+			out++;
+			continue;
+		}
 		// saturated (TupleMultiplicity): a wrap to 0 would emit nothing where a LIMIT expects rows
 		const idx_t dup_total = static_cast<idx_t>(TupleMultiplicity(sink, assignment));
 		if (state.cur_dup >= dup_total) {

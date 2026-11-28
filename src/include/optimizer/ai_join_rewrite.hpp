@@ -49,6 +49,11 @@ private:
 	//! from one side of the graph, that side is tagged existential (each of its members stops at its first
 	//! confirmed tuple), as a MARK join tags it. Called on the way up, once the graphs below `consumer` exist.
 	void TryMarkExistentialForConsumer(LogicalOperator &consumer);
+	//! An aggregate (or a plain DISTINCT) above a factor graph, through projections, filters and regions: the
+	//! graph emits each distinct surviving tuple once, and where count / sum / avg read the copies, with its
+	//! multiplicity as a column that their weighted forms take (ai_weighted_aggregates.hpp). Declined as a whole
+	//! when one aggregate needs every copy and has no weighted form.
+	void TryWeighConsumer(LogicalOperator &consumer);
 	//! Depth-first sweep for duplicate-insensitive consumers (DISTINCT / min/max/DISTINCT-agg GROUP BY) whose
 	//! whole input derives from ONE side of an INNER join below: converts the join to (RIGHT_)SEMI so the
 	//! fan-out is never produced and the expand disappears (each kept-side row flows exactly once).
