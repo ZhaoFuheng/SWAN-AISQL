@@ -2432,10 +2432,13 @@ static void AIFilterEvaluateBatch(ClientContext &context, const AIFilterWithEmbe
 	const char *feat_env = std::getenv("AI_MLP_FEATURE");
 	const bool feature_prompt_mode = feat_env && string(feat_env) == "prompt";
 	// Features (one embed per leaf per row) only matter where a prediction can change behaviour: ordering
-	// the leaves of a tree with more than one, or a speculative gate. A one-leaf plain tree has nothing to
-	// order, so it embeds nothing and records no training example (MOVIE's LIMIT queries spent more time in
-	// these per-row embeds than in the model calls they could never influence).
-	const bool needs_features = n > 1 || bind_data.speculative;
+	// the leaves of a plain tree with more than one. A one-leaf plain tree has nothing to order, so it embeds
+	// nothing and records no training example (MOVIE's LIMIT queries spent more time in these per-row embeds
+	// than in the model calls they could never influence). A speculative node decides from the cache alone
+	// (the worker body below), whatever its leaf count, so it needs none either: with the flag set the
+	// prefetcher embedded its rows for features nothing read (one pulled-up predicate over a 10-row table sent
+	// embedding requests; SemBench ECOMM's single embedding request was q12's pre-filter).
+	const bool needs_features = n > 1 && !bind_data.speculative;
 	// Fixed LLM batch size (default 20, matching Sembench): each round's evaluations are sent in
 	// batches of this many and one MLP training step overlaps each batch, so the training cadence is
 	// ~1 step per `batch_size` calls. Reuses the fixed-concurrency knob so a batch runs in one wave.
