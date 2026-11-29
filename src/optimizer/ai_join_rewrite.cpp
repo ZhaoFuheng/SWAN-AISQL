@@ -29,7 +29,9 @@
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "plan/logical_ai_region.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 
 #include <algorithm>
@@ -297,6 +299,7 @@ void AIJoinRewrite::Rewrite(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalO
 	TryMarkExistential(*op);
 	TryMarkExistentialForConsumer(*op); // the graphs below `op` exist by now
 	TryWeighConsumer(*op);
+	TryWeighCTEReaders(*op);
 	TryPushBelowJoin(op, root);
 }
 
@@ -933,20 +936,14 @@ bool AIJoinRewrite::TrySemiConvertForConsumer(LogicalOperator &consumer) {
 // the others); how many partners each row has, and which, reaches nothing above. So the side is tagged, as
 // TryMarkExistential tags it under a MARK join, and `SELECT DISTINCT a.x FROM a, c WHERE ai_filter(a.x, c.y)`
 // asks what `... WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter(a.x, c.y))` asks instead of every pair.
-void AIJoinRewrite::TryMarkExistentialForConsumer(LogicalOperator &consumer) {
-	BindingSet needed;
-	bool saw_ai = false;
-	if (consumer.children.size() != 1 || !ConsumerIsDuplicateInsensitive(consumer, needed, saw_ai) || needed.Empty()) {
-		return;
-	}
-	if (AIOperatorHasVolatileNonAI(consumer)) {
-		return; // DISTINCT id, nextval(): each duplicate draws, so the fan-out is the result
-	}
-	// The walk of TrySemiConvertForConsumer: row-preserving operators only, tracking what each level reads below.
-	LogicalOperator *cur = consumer.children[0].get();
+//! Follows `needed`, the columns read above `cur`, down a chain of operators that decide each row from its own
+//! values (projections, filters, regions), turning it into what is read below each of them: the walk of
+//! TrySemiConvertForConsumer. Returns the operator the chain ends at (one with no child, or several), or null
+//! where the chain holds another operator or a draw, which sees every duplicate.
+static LogicalOperator *FollowNeededDown(LogicalOperator *cur, BindingSet &needed) {
 	while (cur->children.size() == 1) {
 		if (AIOperatorHasVolatileNonAI(*cur)) {
-			return; // a draw on the chain sees every duplicate
+			return nullptr;
 		}
 		if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION) {
 			auto &proj = cur->Cast<LogicalProjection>();
@@ -968,25 +965,46 @@ void AIJoinRewrite::TryMarkExistentialForConsumer(LogicalOperator &consumer) {
 				AddColumnRefs(*e, needed);
 			}
 		} else {
-			return;
+			return nullptr;
 		}
 		cur = cur->children[0].get();
 	}
-	auto *graph = LogicalAIFactorGraph::TryCast(*cur);
-	if (!graph || graph->existential_side != DConstants::INVALID_INDEX || graph->limit >= 0) {
-		return;
+	return cur;
+}
+
+//! Tags the side of `graph` that holds every column in `needed` existential; false when they come from two
+//! sides or more (every surviving pair is then part of what is read), or from none.
+static bool MarkExistentialSide(LogicalAIFactorGraph &graph, BindingSet &needed) {
+	if (graph.existential_side != DConstants::INVALID_INDEX || graph.limit >= 0) {
+		return false;
 	}
-	needed.Remove(ColumnBinding(graph->result_index, ProjectionIndex(0))); // the graph's constant-true column
+	needed.Remove(ColumnBinding(graph.result_index, ProjectionIndex(0))); // the graph's constant-true column
 	if (needed.Empty()) {
-		return; // nothing read from any side (DISTINCT over a constant): not this rule's case
+		return false; // nothing read from any side (DISTINCT over a constant): not this rule's case
 	}
-	for (idx_t s = 0; s < graph->children.size(); s++) {
-		if (AllContainedIn(needed.v, graph->children[s]->GetColumnBindings())) {
-			graph->existential_side = s;
-			return;
+	for (idx_t s = 0; s < graph.children.size(); s++) {
+		if (AllContainedIn(needed.v, graph.children[s]->GetColumnBindings())) {
+			graph.existential_side = s;
+			return true;
 		}
 	}
-	// the consumer reads two sides or more: every surviving pair is part of its input
+	return false;
+}
+
+void AIJoinRewrite::TryMarkExistentialForConsumer(LogicalOperator &consumer) {
+	BindingSet needed;
+	bool saw_ai = false;
+	if (consumer.children.size() != 1 || !ConsumerIsDuplicateInsensitive(consumer, needed, saw_ai) || needed.Empty()) {
+		return;
+	}
+	if (AIOperatorHasVolatileNonAI(consumer)) {
+		return; // DISTINCT id, nextval(): each duplicate draws, so the fan-out is the result
+	}
+	auto *bottom = FollowNeededDown(consumer.children[0].get(), needed);
+	auto *graph = bottom ? LogicalAIFactorGraph::TryCast(*bottom) : nullptr;
+	if (graph) {
+		MarkExistentialSide(*graph, needed);
+	}
 }
 
 //===--------------------------------------------------------------------===//
@@ -1017,70 +1035,60 @@ static AIWeightUse ClassifyAggregate(const BoundAggregateExpression &ae) {
 	return AICanWeighAggregate(ae) ? AIWeightUse::WEIGHTED : AIWeightUse::EXPANDED;
 }
 
-void AIJoinRewrite::TryWeighConsumer(LogicalOperator &consumer) {
+//! Can `consumer` (a plain DISTINCT or an aggregate) do without the copies of its input rows? `uses` gets one
+//! entry per aggregate, `weighs` whether one of them counts the copies.
+static bool ClassifyConsumer(LogicalOperator &consumer, vector<AIWeightUse> &uses, bool &weighs) {
 	if (consumer.children.size() != 1) {
-		return;
+		return false;
 	}
-	vector<AIWeightUse> uses;
-	bool weighs = false;
 	if (consumer.type == LogicalOperatorType::LOGICAL_DISTINCT) {
 		if (consumer.Cast<LogicalDistinct>().distinct_type != DistinctType::DISTINCT) {
-			return; // DISTINCT ON picks one row per key
+			return false; // DISTINCT ON picks one row per key
 		}
 	} else if (consumer.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		for (auto &e : consumer.expressions) {
 			if (e->GetExpressionType() != ExpressionType::BOUND_AGGREGATE) {
-				return;
+				return false;
 			}
 			const auto use = ClassifyAggregate(e->Cast<BoundAggregateExpression>());
 			if (use == AIWeightUse::EXPANDED) {
-				return;
+				return false;
 			}
 			weighs = weighs || use != AIWeightUse::NONE;
 			uses.push_back(use);
 		}
 	} else {
-		return;
+		return false;
 	}
-	if (AIOperatorHasVolatileNonAI(consumer)) {
-		return; // a draw per row: every copy is a row of its own
-	}
-	// Down to the graph through operators that decide each row from its own values, so that all copies of a tuple
-	// fare alike: projections, filters, regions. Anything else (a LIMIT, a join, a window) wants the rows.
-	vector<LogicalOperator *> chain;
-	LogicalOperator *cur = consumer.children[0].get();
+	return !AIOperatorHasVolatileNonAI(consumer); // a draw per row: every copy is a row of its own
+}
+
+//! The operators between a consumer and what it reads, top down, as long as each decides a row from the row's own
+//! values, so that all copies of a tuple fare alike: projections, filters and, where `regions`, regions. Returns
+//! the operator the chain ends at; null where it holds anything else (a LIMIT, a join, a window want the rows)
+//! or a draw.
+static LogicalOperator *RowWiseChain(LogicalOperator *cur, vector<LogicalOperator *> &chain, bool regions = true) {
 	while (cur->children.size() == 1) {
 		if (AIOperatorHasVolatileNonAI(*cur)) {
-			return;
+			return nullptr;
 		}
 		if (cur->type != LogicalOperatorType::LOGICAL_PROJECTION && cur->type != LogicalOperatorType::LOGICAL_FILTER &&
-		    !LogicalAIRegion::TryCast(*cur)) {
-			return;
+		    !(regions && LogicalAIRegion::TryCast(*cur))) {
+			return nullptr;
 		}
 		chain.push_back(cur);
 		cur = cur->children[0].get();
 	}
-	auto *graph = LogicalAIFactorGraph::TryCast(*cur);
-	if (!graph || graph->emit_distinct || graph->limit >= 0) {
-		return;
-	}
-	graph->emit_distinct = true;
-	if (!weighs) {
-		// A DISTINCT, or aggregates that ignore copies: one row per distinct tuple is all there is to it. Nothing
-		// may be added to the columns on the way: a DISTINCT passes its child's columns on, so one more column
-		// under it would be one more column in its result (and one more to tell rows apart by).
-		return;
-	}
-	// The weight column joins the graph's output and is routed up. A projection gets a passthrough column; a
-	// region passes its child's columns on; a filter does too unless it selects columns by POSITION, and the
-	// region below it has just moved its own result column one place to the right.
-	vector<vector<ColumnBinding>> child_out_before;
-	for (auto *op : chain) {
-		child_out_before.push_back(op->children[0]->GetColumnBindings());
-	}
-	graph->emit_weights = true;
-	graph->ResolveOperatorTypes();
-	ColumnBinding weight(graph->result_index, ProjectionIndex(1));
+	return cur;
+}
+
+//! Routes the weight column up `chain` (top down, as RowWiseChain collects it) from the binding it has below the
+//! chain's last operator, and returns its binding above the first. A projection gets a passthrough column; a
+//! region passes its child's columns on; a filter does too unless it selects columns by POSITION, and the region
+//! below it has just moved its own result column one place to the right. `child_out_before` holds, per operator,
+//! its child's columns before the weight was added below.
+static ColumnBinding RouteWeightUp(const vector<LogicalOperator *> &chain,
+                                   const vector<vector<ColumnBinding>> &child_out_before, ColumnBinding weight) {
 	for (idx_t i = chain.size(); i-- > 0;) {
 		auto &op = *chain[i];
 		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
@@ -1099,15 +1107,235 @@ void AIJoinRewrite::TryWeighConsumer(LogicalOperator &consumer) {
 		}
 		op.ResolveOperatorTypes();
 	}
+	return weight;
+}
+
+static vector<vector<ColumnBinding>> ChildColumns(const vector<LogicalOperator *> &chain) {
+	vector<vector<ColumnBinding>> out;
+	for (auto *op : chain) {
+		out.push_back(op->children[0]->GetColumnBindings());
+	}
+	return out;
+}
+
+//! Replaces the aggregates of `consumer` that count copies by their weighted forms over `weight`.
+static void WeighAggregates(ClientContext &context, LogicalOperator &consumer, const vector<AIWeightUse> &uses,
+                            ColumnBinding weight) {
 	for (idx_t i = 0; i < consumer.expressions.size(); i++) {
 		if (uses[i] != AIWeightUse::WEIGHTED) {
 			continue;
 		}
 		auto &old = consumer.expressions[i]->Cast<BoundAggregateExpression>();
 		consumer.expressions[i] =
-		    AIWeighAggregate(optimizer.context, old, make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, weight));
+		    AIWeighAggregate(context, old, make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, weight));
 	}
 	consumer.ResolveOperatorTypes();
+}
+
+void AIJoinRewrite::TryWeighConsumer(LogicalOperator &consumer) {
+	vector<AIWeightUse> uses;
+	bool weighs = false;
+	if (!ClassifyConsumer(consumer, uses, weighs)) {
+		return;
+	}
+	vector<LogicalOperator *> chain;
+	auto *bottom = RowWiseChain(consumer.children[0].get(), chain);
+	auto *graph = bottom ? LogicalAIFactorGraph::TryCast(*bottom) : nullptr;
+	if (!graph || graph->emit_distinct || graph->limit >= 0) {
+		return;
+	}
+	graph->emit_distinct = true;
+	if (!weighs) {
+		// A DISTINCT, or aggregates that ignore copies: one row per distinct tuple is all there is to it. Nothing
+		// may be added to the columns on the way: a DISTINCT passes its child's columns on, so one more column
+		// under it would be one more column in its result (and one more to tell rows apart by).
+		return;
+	}
+	// the weight column joins the graph's output and is routed up
+	const auto child_out_before = ChildColumns(chain);
+	graph->emit_weights = true;
+	graph->ResolveOperatorTypes();
+	const auto weight = RouteWeightUp(chain, child_out_before, ColumnBinding(graph->result_index, ProjectionIndex(1)));
+	WeighAggregates(optimizer.context, consumer, uses, weight);
+}
+
+//===--------------------------------------------------------------------===//
+// Several consumers of one graph: the readers of a shared join output
+//===--------------------------------------------------------------------===//
+// `count(*), count(DISTINCT a.x)` has two consumers. DuckDB computes the join once, into a materialized CTE (it
+// names it __aggregate_cte_N), and gives each aggregate a reader: a grouping on x for the DISTINCT one, a plain
+// aggregate for the other. A graph under that CTE has no consumer above it that the rules above could read, so it
+// asked every pair and wrote every copy of every surviving tuple into the CTE, whatever the readers did with them.
+// Here the readers are read together, and the graph gets what ALL of them can live with:
+//   - each reads the set of its input rows (DISTINCT, min, max ...) and all of them read one side: that side is
+//     existential, as for one such consumer, and each of its members stops at its first confirmed tuple;
+//   - each ignores copies: one row per distinct tuple;
+//   - one counts copies (count, sum, avg): the multiplicity becomes one more column of the CTE, every reader's
+//     scan gains it, and the counting readers' aggregates take it;
+//   - one wants the rows themselves (list, a window, a join, the query's own output): nothing changes.
+// The same holds for a CTE the query declares MATERIALIZED when AI CTEs are not inlined.
+
+namespace {
+//! One reader of the CTE: its scan, the consumer of the scan's rows and the row-wise operators between them.
+struct AICTEReader {
+	LogicalCTERef *ref = nullptr;
+	LogicalOperator *consumer = nullptr;
+	vector<LogicalOperator *> chain; //! top down: the consumer's child first, the scan's parent last
+	vector<AIWeightUse> uses;
+	bool weighs = false;
+};
+} // namespace
+
+//! Every path from `op` down to a scan of the CTE `cte_index`.
+static void CollectCTEScans(LogicalOperator &op, TableIndex cte_index, vector<LogicalOperator *> &path,
+                            vector<vector<LogicalOperator *>> &found) {
+	path.push_back(&op);
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF && op.Cast<LogicalCTERef>().cte_index == cte_index) {
+		found.push_back(path);
+	}
+	for (auto &child : op.children) {
+		CollectCTEScans(*child, cte_index, path, found);
+	}
+	path.pop_back();
+}
+
+void AIJoinRewrite::TryWeighCTEReaders(LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_MATERIALIZED_CTE || op.children.size() != 2) {
+		return;
+	}
+	auto &cte = op.Cast<LogicalMaterializedCTE>();
+	// the definition: row-wise operators over a graph nothing has claimed yet
+	vector<LogicalOperator *> def_chain;
+	auto *def_bottom = RowWiseChain(op.children[0].get(), def_chain);
+	auto *graph = def_bottom ? LogicalAIFactorGraph::TryCast(*def_bottom) : nullptr;
+	if (!graph || graph->emit_distinct || graph->limit >= 0 || graph->existential_side != DConstants::INVALID_INDEX) {
+		return;
+	}
+	// the readers: each scan's rows must reach an aggregate or a DISTINCT through row-wise operators only
+	vector<LogicalOperator *> path;
+	vector<vector<LogicalOperator *>> scans;
+	CollectCTEScans(*op.children[1], cte.table_index, path, scans);
+	if (scans.empty()) {
+		return;
+	}
+	vector<AICTEReader> readers;
+	bool any_weighs = false;
+	for (auto &scan_path : scans) {
+		AICTEReader reader;
+		reader.ref = &scan_path.back()->Cast<LogicalCTERef>();
+		idx_t at = scan_path.size() - 1;
+		while (at > 0) {
+			auto &parent = *scan_path[at - 1];
+			if (parent.type != LogicalOperatorType::LOGICAL_PROJECTION &&
+			    parent.type != LogicalOperatorType::LOGICAL_FILTER) {
+				break;
+			}
+			if (AIOperatorHasVolatileNonAI(parent)) {
+				return;
+			}
+			reader.chain.insert(reader.chain.begin(), &parent);
+			at--;
+		}
+		if (at == 0) {
+			return; // the scan's rows are the query's own output
+		}
+		reader.consumer = scan_path[at - 1];
+		if (!ClassifyConsumer(*reader.consumer, reader.uses, reader.weighs)) {
+			return;
+		}
+		any_weighs = any_weighs || reader.weighs;
+		readers.push_back(std::move(reader));
+	}
+	// One side for all of them? Each reader has to read the SET of its rows (the stricter test of the SEMI
+	// conversion: an existential side hands over some surviving tuple per member, not each of them once), and what
+	// they read, followed down through the CTE's columns into the definition, has to come from that side alone.
+	{
+		const auto ref_width = readers[0].ref->chunk_types.size();
+		vector<bool> column_read(ref_width, false);
+		bool sets_only = true;
+		for (auto &reader : readers) {
+			BindingSet needed;
+			bool saw_ai = false;
+			if (!ConsumerIsDuplicateInsensitive(*reader.consumer, needed, saw_ai) || needed.Empty()) {
+				sets_only = false;
+				break;
+			}
+			auto *bottom = FollowNeededDown(reader.consumer->children[0].get(), needed);
+			if (bottom != reader.ref) {
+				sets_only = false;
+				break;
+			}
+			for (auto &binding : needed.v) {
+				if (binding.table_index != reader.ref->table_index || binding.column_index.GetIndex() >= ref_width) {
+					sets_only = false;
+					break;
+				}
+				column_read[binding.column_index.GetIndex()] = true;
+			}
+		}
+		const auto def_out = op.children[0]->GetColumnBindings();
+		if (sets_only && def_out.size() == ref_width) {
+			BindingSet needed;
+			for (idx_t i = 0; i < ref_width; i++) {
+				if (column_read[i]) {
+					needed.Add(def_out[i]);
+				}
+			}
+			if (FollowNeededDown(op.children[0].get(), needed) == graph && MarkExistentialSide(*graph, needed)) {
+				return;
+			}
+		}
+	}
+	if (!any_weighs) {
+		graph->emit_distinct = true; // every reader ignores copies: nothing is added to anyone's columns
+		return;
+	}
+	// The multiplicity becomes the CTE's last column. That needs the definition to end in it: a region in the
+	// chain puts its own result column behind its child's, and the readers address the CTE's columns by position.
+	// And no reader may pass the new column on as part of its result: a DISTINCT with no projection below it would.
+	for (auto *def_op : def_chain) {
+		if (LogicalAIRegion::TryCast(*def_op)) {
+			return;
+		}
+	}
+	const auto def_width = op.children[0]->GetColumnBindings().size();
+	for (auto &reader : readers) {
+		if (reader.ref->chunk_types.size() != def_width) {
+			return;
+		}
+		bool projected = false;
+		for (auto *chain_op : reader.chain) {
+			projected = projected || chain_op->type == LogicalOperatorType::LOGICAL_PROJECTION;
+		}
+		if (reader.consumer->type == LogicalOperatorType::LOGICAL_DISTINCT && !projected) {
+			return;
+		}
+	}
+	const auto def_before = ChildColumns(def_chain);
+	graph->emit_distinct = true;
+	graph->emit_weights = true;
+	graph->ResolveOperatorTypes();
+	const auto def_weight =
+	    RouteWeightUp(def_chain, def_before, ColumnBinding(graph->result_index, ProjectionIndex(1)));
+	D_ASSERT(op.children[0]->GetColumnBindings().back() == def_weight);
+	(void)def_weight;
+	cte.column_count++;
+	for (auto &reader : readers) {
+		const auto before = ChildColumns(reader.chain);
+		reader.ref->chunk_types.push_back(LogicalType::BIGINT);
+		reader.ref->bound_columns.push_back(Identifier("__ai_multiplicity"));
+		reader.ref->ResolveOperatorTypes();
+		const ColumnBinding scan_weight(reader.ref->table_index, ProjectionIndex(def_width));
+		if (!reader.weighs) {
+			for (idx_t i = reader.chain.size(); i-- > 0;) {
+				reader.chain[i]->ResolveOperatorTypes(); // a filter passes the new column on; the consumer ignores it
+			}
+			reader.consumer->ResolveOperatorTypes();
+			continue;
+		}
+		const auto weight = RouteWeightUp(reader.chain, before, scan_weight);
+		WeighAggregates(optimizer.context, *reader.consumer, reader.uses, weight);
+	}
 }
 
 void AIJoinRewrite::SemiConvertSweep(LogicalOperator &op) {

@@ -54,6 +54,10 @@ private:
 	//! multiplicity as a column that their weighted forms take (ai_weighted_aggregates.hpp). Declined as a whole
 	//! when one aggregate needs every copy and has no weighted form.
 	void TryWeighConsumer(LogicalOperator &consumer);
+	//! The same for a graph that feeds a materialized CTE, where the consumers are the CTE's readers (DuckDB
+	//! plans `count(*), count(DISTINCT x)` that way): the graph gets what all of them can live with, an
+	//! existential side, one row per distinct tuple, or the multiplicity as one more column of the CTE.
+	void TryWeighCTEReaders(LogicalOperator &op);
 	//! Depth-first sweep for duplicate-insensitive consumers (DISTINCT / min/max/DISTINCT-agg GROUP BY) whose
 	//! whole input derives from ONE side of an INNER join below: converts the join to (RIGHT_)SEMI so the
 	//! fan-out is never produced and the expand disappears (each kept-side row flows exactly once).

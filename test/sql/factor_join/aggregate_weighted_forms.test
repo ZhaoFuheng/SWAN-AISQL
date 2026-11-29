@@ -162,7 +162,7 @@ SELECT c.h, arg_max(a.x, a.k), bit_and(a.k), any_value(c.h) FROM a, c WHERE ai_f
 ----
 
 # ---- (c) aggregates that need every copy keep the expanded rows, and take the whole operator with them
-foreach agg list_sort(list(c.y)) median(a.k) quantile_cont(a.v,0.5) bit_xor(a.k) round(ln(product(a.v+1)),6) round(corr(a.k,c.d),9) round(skewness(a.v),9)
+foreach agg list_sort(list(c.y)) median(a.k) quantile_cont(a.v,0.5) max(a.k,2)
 
 query II
 EXPLAIN SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
@@ -184,6 +184,36 @@ SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x 
 ----
 
 reset label expanded
+
+endloop
+
+# ---- (c2) aggregates whose states merge: the multiplicity is applied by merging a row's state with itself
+#      (covariance, correlation and the regression family keep counts, means and co-moments; skewness and
+#      kurtosis keep power sums; the compensated sums add; a product multiplies; n equal values XOR to the value or
+#      to zero. None has a repeat count in its combine, so DuckDB doubles: log n merges. The results are rounded
+#      because a merged state and a state fed row by row differ in the last bits.)
+foreach agg bit_xor(a.k) round(ln(product(a.v+1)),6) round(corr(a.k,c.d),9) round(covar_pop(a.k,c.d),9) round(covar_samp(a.k,c.d),9) round(regr_slope(c.d,a.k),9) round(regr_intercept(c.d,a.k),9) round(regr_r2(c.d,a.k),9) regr_count(c.d,a.k) round(skewness(a.v),9) round(kurtosis(a.v),9) round(kurtosis_pop(a.v),9) round(sem(a.v),9) round(fsum(a.v),9) round(favg(a.v),9) round(kahan_sum(c.d),9)
+
+query II
+EXPLAIN SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_.*ai_weighted_.*one row per distinct tuple, with its.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort merged
+SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort merged
+SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+reset label merged
 
 endloop
 
@@ -315,6 +345,30 @@ WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2
   AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x);
 ----
 72057594037927936	21617278211378380800	21617278211378380800	72057594037927936	300.0	3.602879701896397e+16
+
+# the aggregates that merge states, at 128^6 copies of each of 64 distinct tuples (2^48 rows): two values, 3 and 5,
+# in equal numbers. Doubling takes 42 merges per tuple. (+ 0.0 turns a negative zero into a zero.)
+statement ok
+CREATE TABLE tw AS SELECT CASE WHEN i % 2 = 0 THEN 'k' ELSE 'm' END AS x, CASE WHEN i % 2 = 0 THEN 3 ELSE 5 END AS v FROM range(256) r(i);
+
+query IIIIIIIIII
+SELECT count(*), bit_xor(t1.v), round(stddev_pop(t1.v), 9), round(covar_pop(t1.v, t2.v), 9) + 0.0, round(corr(t1.v, t1.v), 9),
+       round(skewness(t1.v), 9) + 0.0, round(kurtosis_pop(t1.v), 9), round(regr_slope(t1.v, t1.v), 9), fsum(t1.v), favg(t1.v)
+FROM tw t1, tw t2, tw t3, tw t4, tw t5, tw t6
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x);
+----
+281474976710656	0	1.0	0.0	1.0	0.0	-2.0	1.0	1125899906842624.0	4.0
+
+# regr_count returns a 32-bit count: 2^48 rows do not fit it, with every copy counted or with none written out
+statement error
+SELECT regr_count(t1.v, t2.v) FROM tw t1, tw t2, tw t3, tw t4, tw t5, tw t6
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x);
+----
+<REGEX>:.*does not fit.*
 
 # ---- (f) a sum that does not fit its type fails as the plain sum fails
 statement ok

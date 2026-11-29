@@ -28,8 +28,10 @@ bool AIAggregateIgnoresDuplicates(const BoundAggregateExpression &aggr);
 //! that reorders the rows (a join made SEMI) could, so the consumer rules that do that use the stricter test above.
 bool AIAggregateIgnoresCopies(const BoundAggregateExpression &aggr);
 
-//! Can `aggr` be computed from one row per distinct tuple and the tuple's multiplicity: count(*), count(x), sum
-//! and avg, without DISTINCT or ORDER BY?
+//! Can `aggr` be computed from one row per distinct tuple and the tuple's multiplicity? count(*), count(x), sum
+//! and avg (their combine takes a repeat count), and the aggregates whose states merge exactly, which DuckDB
+//! repeats by doubling: the variance, covariance and regression families, skewness, kurtosis, the compensated
+//! sums, product, bit_xor. Not with DISTINCT or ORDER BY.
 bool AICanWeighAggregate(const BoundAggregateExpression &aggr);
 
 //! `aggr` with `weight` (BIGINT: the number of equal rows a row stands for) as its last argument. Same result

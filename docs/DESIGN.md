@@ -202,16 +202,29 @@ DuckDB's eager aggregation uses for a join's multiplicity. State, arithmetic and
 therefore the plain aggregate's: a DECIMAL sum stays exact, an average divides as it always does, and a
 state DuckDB hands to an operator above (the finest grouping of a ROLLUP, an aggregate it placed below
 a relational join) is still that aggregate's state. `count`, `sum` and `avg` of every type they accept,
-`count_if` and the variance family are weighted; `min`, `max`, DISTINCT aggregates, `any_value`,
-`arg_max`, `bit_or` and their kin read the tuples as they are, since a copy cannot change them. One
-aggregate with no such form (`list`, `string_agg`, `median`, the top-n `max(x, n)`) keeps the expanded
-rows for the whole operator, and so does every consumer that wants rows (a window, DISTINCT ON) or
-reads the join through a copy the planner shares between two groupings (`count(*)` beside
-`count(DISTINCT x)`). Seven aliases of a table of 256 identical rows, chained by six predicates, count
-256^7 rows and sum a column over them from six calls and one emitted tuple; a count past BIGINT is an
-error, not a wrapped number. The tests are `aggregate_multiplicity.test`, `aggregate_weighted_forms.test`
-and, for the answers of every aggregate kind over every plan shape, `aggregate_parity_grid.test`, all
-in `test/sql/factor_join/`.
+`count_if` and the variance family are weighted, and so are the aggregates whose states merge without a
+repeat count of their own (covariance, correlation and the regression family, skewness, kurtosis, the
+compensated sums, `product`, `bit_xor`): DuckDB reaches a count of n by merging a state with itself,
+log n times. `min`, `max`, DISTINCT aggregates, `any_value`, `arg_max`, `bit_or` and their kin read the
+tuples as they are, since a copy cannot change them. One aggregate with no such form (`list`,
+`string_agg`, `median`, the top-n `max(x, n)`) keeps the expanded rows for the whole operator, and so
+does every consumer that wants rows (a window, DISTINCT ON). Seven aliases of a table of 256 identical
+rows, chained by six predicates, count 256^7 rows and sum a column over them from six calls and one
+emitted tuple; a count past BIGINT is an error, not a wrapped number. The tests are
+`aggregate_multiplicity.test`, `aggregate_weighted_forms.test` and, for the answers of every aggregate
+kind over every plan shape, `aggregate_parity_grid.test`, all in `test/sql/factor_join/`.
+
+**Several aggregates may share one join.** For `count(*), count(DISTINCT a.x)` DuckDB computes the join
+once, into a shared intermediate, and gives each aggregate a reader of its own: a grouping on `x` for the
+DISTINCT one, a plain aggregate for the other. A graph under that intermediate has no single consumer,
+so the two rules above read all the readers together and give the graph what every one of them can live
+with. If each reads the set of its rows and all of them read one side, that side is existential
+(`count(DISTINCT a.x), min(a.k)` over 10 x 20 distinct inputs on the mock, one request at a time:
+200 calls -> 12, what `count(DISTINCT a.x)` alone costs). If each ignores copies, one row per distinct
+tuple goes in. If one counts copies, the multiplicity becomes one more column of the intermediate and
+that reader's aggregates take it. If one wants the rows, nothing changes. The same holds for a CTE the
+query declares MATERIALIZED when AI CTEs are not inlined. The test is
+`test/sql/factor_join/aggregates_sharing_a_join.test`.
 
 **`ai_agg` reads the list it is given.** Its argument is a multiset the query built (`list(x)`), so an
 item that occurs twice is sent twice, also when a join made the copies: whether repeats matter is the
@@ -266,6 +279,14 @@ the data allows.
 * **A missing answer is `NULL`, never `false`.** A call that fails after its retries yields a NULL verdict
   on every path — scalar, region and factor graph — so a filter drops the row, `NOT` never passes it, and
   a wrapper such as `IS NULL` is evaluated over the missing answer. `ai_usage()` counts it in `failed_calls`.
+* **A missing input is not a missing prompt, on any path.** A prompt joined from several inputs is asked as
+  long as one of them is there. The prompt's columns also ride along as arguments of the call, and for a
+  function with the default NULL handling DuckDB answers NULL for a whole chunk, without calling it, when
+  an argument arrives as one constant NULL: one side of a nested-loop join does, so
+  `a LEFT JOIN c ON ai_filter(a.x || c.y)` would lose every pair with one input missing. A call whose prompt
+  can outlive a missing input therefore declares that it handles NULLs itself, and so does the folded node,
+  which reads a NULL per leaf. A call whose prompt is NULL whenever a column is (a bare column) keeps the
+  default. `test/sql/functions/null_prompt_constant_inputs.test` pins it per join type and function.
 
 **Selectivity is learned, not assumed.** A tree with one leaf has nothing to order, so it embeds
 nothing and records no training example; the model is consulted and trained only where a prediction

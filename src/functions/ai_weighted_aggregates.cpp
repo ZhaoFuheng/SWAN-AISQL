@@ -158,14 +158,26 @@ bool AICanWeighAggregate(const BoundAggregateExpression &aggr) {
 	if (aggr.GetChildren().empty()) {
 		return NameIsOneOf(aggr, {"count_star"});
 	}
+	// Covariance, correlation and the regression family keep counts, means and co-moments, and merge two states by
+	// them: a state merged with itself is the state of twice the rows. Their combine has no repeat count of its
+	// own, so DuckDB reaches a count of n by doubling (log n merges).
+	if (aggr.GetChildren().size() == 2) {
+		return NameIsOneOf(aggr, {"covar_pop", "covar_samp", "corr", "regr_avgx", "regr_avgy", "regr_count",
+		                          "regr_intercept", "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy"});
+	}
 	if (aggr.GetChildren().size() != 1) {
 		return false;
 	}
-	// count_if is a sum over BOOLEAN under another name; the variance family merges two states by their moments,
-	// and a state merged with itself is the state of twice the rows
-	if (NameIsOneOf(aggr,
-	                {"count", "count_if", "stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"})) {
+	// count_if is a sum over BOOLEAN under another name; the variance family, the standard error, skewness and
+	// kurtosis merge by their moments; the compensated sums add up; a product multiplies
+	if (NameIsOneOf(aggr, {"count", "count_if", "stddev", "stddev_samp", "stddev_pop", "variance", "var_samp",
+	                       "var_pop", "sem", "skewness", "kurtosis", "kurtosis_pop", "product", "fsum", "sumkahan",
+	                       "kahan_sum", "favg"})) {
 		return true;
+	}
+	// n equal values XOR to the value or to zero; the bit-string form keeps another kind of state
+	if (NameIsOneOf(aggr, {"bit_xor"})) {
+		return aggr.GetChildren()[0]->GetReturnType().IsIntegral();
 	}
 	if (!NameIsOneOf(aggr, {"sum", "sum_no_overflow", "avg"})) {
 		return false;
