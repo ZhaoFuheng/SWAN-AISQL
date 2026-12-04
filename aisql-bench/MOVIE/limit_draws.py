@@ -4,9 +4,9 @@
 Four MOVIE queries end in a LIMIT with no ORDER BY (q1, q2: 5 rows; q5, q6: 10 review pairs). BlendSQL, PLOP and
 Palimpzest return the first rows whose answers arrive, so which rows they return, and their score on those
 queries, changes from one replay to the next even though every answer comes from the same recorded store. One
-replay is therefore one draw. The README's MOVIE quality for these three systems is the mean over replays: the
-full pass (<system>_movie_results.json) plus the replays of their order-dependent queries recorded next to it
-(<system>_movie_results_draw<k>.json). Calls, cost and latency are the full pass's.
+replay is therefore one draw. This table is the mean over replays: the full pass (<system>_movie_results.json)
+plus the replays of their order-dependent queries recorded next to it (<system>_movie_results_draw<k>.json).
+Calls, cost and latency are the full pass's. (The README's MOVIE table is the mean of three full replays.)
 
   python3 limit_draws.py            the table from the result files in this folder
   python3 limit_draws.py run 10     first replay those queries ten more times (tags _draw1 .. _draw10, a tag
@@ -64,7 +64,7 @@ def report():
             moved |= {q for q in d if d[q] != full[q]}
         print(f"| {label} | {macros[0]:.3f} | {len(macros)} | {min(macros):.3f}–{max(macros):.3f} | "
               f"**{sum(macros) / len(macros):.3f}** | {', '.join(sorted(moved, key=lambda q: int(q[1:]))) or '-'} |")
-    print("\nreplays = the full pass plus the recorded replays of the order-dependent queries; mean = the README's quality.")
+    print("\nreplays = the full pass plus the recorded replays of the order-dependent queries; mean = the mean over them.")
 
 
 if __name__ == "__main__":
