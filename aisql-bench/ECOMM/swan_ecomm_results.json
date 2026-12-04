@@ -1,7 +1,7 @@
 {
  "model": "gpt-5.6-luna",
  "concurrency": "20",
- "updated": "2026-11-22 04:53:24 MST",
+ "updated": "2026-12-03 07:13:45 MST",
  "per_query": {
   "q1": {
    "latency_s": 40.0,
@@ -18,7 +18,7 @@
    "metric": "f1",
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q2": {
    "latency_s": 43.1,
@@ -35,7 +35,7 @@
    "metric": "f1",
    "quality": 0.526,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q3": {
    "latency_s": 23.6,
@@ -52,10 +52,10 @@
    "metric": "ari",
    "quality": 0.937,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q4": {
-   "latency_s": 18.3,
+   "latency_s": 18.2,
    "llm_calls_fresh": 0,
    "llm_calls": 294,
    "cache_hits": 0,
@@ -69,7 +69,7 @@
    "metric": "ari",
    "quality": 0.69,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q5": {
    "latency_s": 11.0,
@@ -86,7 +86,7 @@
    "metric": "ari",
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q6": {
    "latency_s": 14.9,
@@ -103,16 +103,16 @@
    "metric": "ari",
    "quality": 0.753,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q7": {
-   "latency_s": 550.3,
+   "latency_s": 550.4,
    "llm_calls_fresh": 0,
    "llm_calls": 7921,
    "cache_hits": 0,
-   "tokens": 3612432,
-   "reasoning_tokens": 38813,
-   "cost_usd": 1.09344,
+   "tokens": 3612425,
+   "reasoning_tokens": 38812,
+   "cost_usd": 1.09345,
    "n_out": 187,
    "n_gold": 173,
    "precision": 0.904,
@@ -120,7 +120,7 @@
    "metric": "f1",
    "quality": 0.939,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q8": {
    "latency_s": 43.1,
@@ -137,7 +137,7 @@
    "metric": "f1",
    "quality": 0.667,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q9": {
    "latency_s": 76.4,
@@ -154,10 +154,10 @@
    "metric": "f1",
    "quality": 0.884,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q10": {
-   "latency_s": 86.0,
+   "latency_s": 85.8,
    "llm_calls_fresh": 0,
    "llm_calls": 804,
    "cache_hits": 14,
@@ -171,10 +171,10 @@
    "metric": "f1",
    "quality": 0.889,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q11": {
-   "latency_s": 168.5,
+   "latency_s": 168.4,
    "llm_calls_fresh": 0,
    "llm_calls": 1862,
    "cache_hits": 0,
@@ -188,14 +188,14 @@
    "metric": "f1",
    "quality": 0.667,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q12": {
-   "latency_s": 48.7,
+   "latency_s": 48.6,
    "llm_calls_fresh": 0,
    "llm_calls": 617,
    "cache_hits": 0,
-   "tokens": 748827,
+   "tokens": 748825,
    "reasoning_tokens": 4903,
    "cost_usd": 0.17307,
    "n_out": 70,
@@ -205,7 +205,7 @@
    "metric": "f1",
    "quality": 0.859,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q13": {
    "latency_s": 45.8,
@@ -222,7 +222,7 @@
    "metric": "f1",
    "quality": 0.833,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   },
   "q14": {
    "latency_s": 51.0,
@@ -239,15 +239,15 @@
    "metric": "f1",
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-11-22 04:53:24 MST"
+   "ran_at": "2026-12-03 07:13:45 MST"
   }
  },
  "total": {
   "n_queries": 14,
-  "latency_s": 1220.7,
-  "sweep_wall_s": 1220.8,
+  "latency_s": 1220.3,
+  "sweep_wall_s": 1220.5,
   "cost_usd": 6.7375,
-  "tokens": 32300680,
+  "tokens": 32300671,
   "llm_calls_fresh": 0,
   "macro_quality": 0.832
  }
