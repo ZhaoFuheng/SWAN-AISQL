@@ -1,0 +1,307 @@
+# name: test/sql/limit/limit_pushed_by_row.test
+# description: A LIMIT pushed into a region of several predicates is served row by row: it returns the first k passing rows and asks for no more rows than it can be expected to need
+# group: [limit]
+
+#              (the region knows k. It used to ask in waves, one predicate at a time: a row that had passed its
+#              first predicate waited until max(k, ai_concurrency) such rows had piled up, while the first
+#              predicate went on with new rows. Now a free slot goes to the earliest waiting row, whichever
+#              predicate it needs, and the region stops at the k-th passer. On one slot that is the fewest
+#              calls a row-by-row evaluation can make, which is computed below from every row's answers: 137
+#              for the LIMIT 5, where the waves made 230. With more slots than rows are needed, a call also
+#              waits while the calls in flight are expected to bring the passers still missing, with a margin:
+#              LIMIT 1 on 20 slots makes about 26 calls, not 40. The rows returned are the first k that pass in
+#              input order, as on one slot (limit_first_rows.test). A region above a join with a predicate on each
+#              of two tables keeps the waves: there they ask fewer. One predicate: limit_one_predicate.test.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE school AS SELECT i AS id, 'school '||lpad(i::VARCHAR, 5, '0') AS name FROM range(2000) r(i);
+
+# what every row answers, asked without a LIMIT
+statement ok
+CREATE TABLE ref AS SELECT s.id, s.name,
+       ai_filter('[p=10] continuation? '||s.name) AS rare, ai_filter('[p=80] in the county? '||s.name) AS common,
+       ai_filter('[p=90] open? '||s.name) AS open, ai_filter('[p=90] public? '||s.name) AS pub
+FROM school s;
+
+# the fewest calls for `rare AND common LIMIT k`, row by row: every row up to the k-th passer asks the predicate
+# that fails more often, and the rows that pass it ask the other
+statement ok
+CREATE TABLE floors AS
+SELECT k, (SELECT count(*) + count(*) FILTER (WHERE rare) FROM ref
+           WHERE id <= (SELECT id FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM ref WHERE rare AND common)
+                        WHERE rn = k)) AS calls
+FROM (VALUES (5), (20)) t(k);
+
+statement ok
+CREATE TABLE calls (run VARCHAR, n BIGINT);
+
+# ---------------------------------------------------------------------------------------------------------
+# the plan: the LIMIT is in the region, and the region serves it by row
+# ---------------------------------------------------------------------------------------------------------
+query II
+EXPLAIN SELECT s.name FROM school s
+WHERE ai_filter('[p=10] continuation? '||s.name) AND ai_filter('[p=80] in the county? '||s.name) LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Limit Served: by row.*
+
+# one predicate is served the same way (limit_one_predicate.test)
+query II
+EXPLAIN SELECT s.name FROM school s WHERE ai_filter('[p=10] continuation? '||s.name) LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Limit Served: by row.*
+
+# ---------------------------------------------------------------------------------------------------------
+# one slot: the fewest calls a row-by-row evaluation makes
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE lim5 AS SELECT s.name FROM school s
+WHERE ai_filter('[p=10] continuation? '||s.name) AND ai_filter('[p=80] in the county? '||s.name) LIMIT 5;
+
+statement ok
+INSERT INTO calls SELECT 'by row, 5', sum(llm_calls) FROM ai_usage();
+
+# five rows: the first five of the full answer
+query II
+SELECT count(*), count(*) FILTER (WHERE name IN (SELECT name FROM ref WHERE rare AND common ORDER BY id LIMIT 5)) FROM lim5;
+----
+5	5
+
+query I
+SELECT (SELECT n FROM calls WHERE run = 'by row, 5') <= (SELECT calls FROM floors WHERE k = 5) + 3;
+----
+true
+
+# written with the predicate that passes four rows in five first: the region finds the order from the first answers
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE lim20 AS SELECT s.name FROM school s
+WHERE ai_filter('[p=80] in the county? '||s.name) AND ai_filter('[p=10] continuation? '||s.name) LIMIT 20;
+
+statement ok
+INSERT INTO calls SELECT 'by row, 20', sum(llm_calls) FROM ai_usage();
+
+query II
+SELECT count(*), count(*) FILTER (WHERE name IN (SELECT name FROM ref WHERE rare AND common ORDER BY id LIMIT 20)) FROM lim20;
+----
+20	20
+
+query I
+SELECT (SELECT n FROM calls WHERE run = 'by row, 20') <= (SELECT calls FROM floors WHERE k = 20) + 10;
+----
+true
+
+# the waves (ai_leaf_lookahead = 0) return five rows of the answer as well, for more calls
+statement ok
+SET ai_leaf_lookahead = 0;
+
+query II
+EXPLAIN SELECT s.name FROM school s
+WHERE ai_filter('[p=10] continuation? '||s.name) AND ai_filter('[p=80] in the county? '||s.name) LIMIT 5;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE waves5 AS SELECT s.name FROM school s
+WHERE ai_filter('[p=10] continuation? '||s.name) AND ai_filter('[p=80] in the county? '||s.name) LIMIT 5;
+
+statement ok
+INSERT INTO calls SELECT 'waves, 5', sum(llm_calls) FROM ai_usage();
+
+query II
+SELECT count(*), count(*) FILTER (WHERE name IN (SELECT name FROM ref WHERE rare AND common)) FROM waves5;
+----
+5	5
+
+query I
+SELECT (SELECT n FROM calls WHERE run = 'by row, 5') < (SELECT n FROM calls WHERE run = 'waves, 5');
+----
+true
+
+statement ok
+RESET ai_leaf_lookahead;
+
+# ---------------------------------------------------------------------------------------------------------
+# twenty slots, one row wanted: the region does not ask every row its second question
+# ---------------------------------------------------------------------------------------------------------
+#              (nine rows in ten pass each predicate, and an answer takes 20 ms, so the calls go out in rounds.
+#              Before the first answer nothing is known about the predicates, and the pool is filled with first
+#              questions: twenty. Some eighteen pass. The row wanted is the first that passes both, so row 0
+#              asks its second question whatever the others answer; the next three rows ask theirs because the
+#              calls in flight for the rows before them are not yet expected to bring one passer with a margin
+#              of two; the rows after them wait, and the answer for row 0 ends the query: 25 to 27 calls. Kept
+#              busy, the pool makes 40.)
+statement ok
+SET ai_concurrency = 20;
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE one AS SELECT s.name FROM school s
+WHERE ai_filter('[sleep=20] [p=90] open? '||s.name) AND ai_filter('[sleep=20] [p=90] public? '||s.name) LIMIT 1;
+
+query I
+SELECT count(*) FROM one;
+----
+1
+
+query I
+SELECT sum(llm_calls) BETWEEN 21 AND 32 FROM ai_usage();
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# the first rows, also when later rows answer sooner
+# ---------------------------------------------------------------------------------------------------------
+#              (every row passes both predicates, and the estimate is pinned at 95 in 100. LIMIT 4 on eight slots
+#              opens rows 0 to 7. Rows 0, 1 and 7 answer at once and pass; rows 2 to 6 take 150 ms for each
+#              answer. The answer of the query is the first four rows that pass, rows 0 to 3: the region waits
+#              for the slow rows before row 7 and does not hand out row 7 in their place. Stopping at the fourth
+#              answer to land returned rows 0, 1, 7 and whichever slow row came in first.)
+statement ok
+CREATE TABLE q AS SELECT i AS id, 'q ' || i AS name FROM range(40) r(i);
+
+statement ok
+SET ai_concurrency = 8;
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE first_four AS SELECT q.id FROM q
+WHERE ai_filter('[sleep=' || (CASE WHEN q.id BETWEEN 2 AND 6 THEN 150 ELSE 0 END)::VARCHAR || '] [p=100][sel=95] first? ' || q.name)
+  AND ai_filter('[sleep=' || (CASE WHEN q.id BETWEEN 2 AND 6 THEN 150 ELSE 0 END)::VARCHAR || '] [p=100][sel=95] second? ' || q.name)
+LIMIT 4;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE id BETWEEN 0 AND 3) FROM first_four;
+----
+4	4
+
+# no row after the fourth passer was needed: at most the eight rows opened at the start were asked
+query I
+SELECT sum(llm_calls) <= 16 FROM ai_usage();
+----
+true
+
+statement ok
+SET ai_concurrency = 1;
+
+# ---------------------------------------------------------------------------------------------------------
+# other trees and consumers: the rows are rows of the answer
+# ---------------------------------------------------------------------------------------------------------
+# an OR under the AND
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query II
+SELECT count(*), count(*) FILTER (WHERE name IN (SELECT name FROM ref WHERE common AND (rare OR NOT open)))
+FROM (SELECT s.name FROM school s
+      WHERE ai_filter('[p=80] in the county? '||s.name)
+        AND (ai_filter('[p=10] continuation? '||s.name) OR NOT ai_filter('[p=90] open? '||s.name)) LIMIT 7);
+----
+7	7
+
+# more rows wanted than pass: every passer, and the region ends with its input
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query II
+SELECT count(*) = (SELECT count(*) FROM ref WHERE rare AND NOT common AND id < 500), count(*) BETWEEN 2 AND 499
+FROM (SELECT s.name FROM school s
+      WHERE s.id < 500 AND ai_filter('[p=10] continuation? '||s.name)
+        AND NOT ai_filter('[p=80] in the county? '||s.name) LIMIT 500);
+----
+true	true
+
+# a LIMIT that reached the region through a DISTINCT counts distinct passers
+statement ok
+CREATE TABLE twice AS SELECT name FROM school UNION ALL SELECT name FROM school;
+
+query II
+EXPLAIN SELECT DISTINCT t.name FROM twice t
+WHERE ai_filter('[p=10] continuation? '||t.name) AND ai_filter('[p=80] in the county? '||t.name) LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Distinct On.*Limit Served: by row.*
+
+query II
+SELECT count(*), count(*) FILTER (WHERE name IN (SELECT name FROM ref WHERE rare AND common))
+FROM (SELECT DISTINCT t.name FROM twice t
+      WHERE ai_filter('[p=10] continuation? '||t.name) AND ai_filter('[p=80] in the county? '||t.name) LIMIT 5);
+----
+5	5
+
+# ---------------------------------------------------------------------------------------------------------
+# above a join
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE a AS SELECT 'item ' || i AS x FROM range(30) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || i AS y FROM range(30) r(i);
+
+statement ok
+CREATE TABLE pairs AS SELECT a.x, c.y, ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AS m,
+       ai_filter('[p=50] a ok? ' || a.x) AS a_ok, ai_filter('[p=50] c ok? ' || c.y) AS c_ok FROM a, c;
+
+# a predicate on the pair and one on one table: by row
+query II
+EXPLAIN SELECT a.x, c.y FROM a, c
+WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] a ok? ' || a.x) LIMIT 6;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 6.*Limit Served: by row.*
+
+query II
+SELECT count(*), count(*) FILTER (WHERE (x, y) IN (SELECT (x, y) FROM pairs WHERE m AND a_ok))
+FROM (SELECT a.x, c.y FROM a, c
+      WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] a ok? ' || a.x) LIMIT 6);
+----
+6	6
+
+# a predicate on each table as well: the waves stay
+query II
+EXPLAIN SELECT a.x, c.y FROM a, c
+WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] a ok? ' || a.x)
+  AND ai_filter('[p=50] c ok? ' || c.y) LIMIT 6;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 6.*
+
+query II
+EXPLAIN SELECT a.x, c.y FROM a, c
+WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] a ok? ' || a.x)
+  AND ai_filter('[p=50] c ok? ' || c.y) LIMIT 6;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+query II
+SELECT count(*), count(*) FILTER (WHERE (x, y) IN (SELECT (x, y) FROM pairs WHERE m AND a_ok AND c_ok))
+FROM (SELECT a.x, c.y FROM a, c
+      WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] a ok? ' || a.x)
+        AND ai_filter('[p=50] c ok? ' || c.y) LIMIT 6);
+----
+6	6
+
+statement ok
+RESET ai_concurrency;
+
+statement ok
+CALL ai_mock_stop();

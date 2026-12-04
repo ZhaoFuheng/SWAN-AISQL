@@ -51,6 +51,8 @@ public:
 	vector<idx_t> limit_distinct_cols;
 	//! An un-pushed LIMIT above (see LogicalAIRegion::under_limit).
 	bool under_limit = false;
+	//! The region's rows are a join's rows (see LogicalAIRegion::above_join).
+	bool above_join = false;
 
 public:
 	string GetName() const override {

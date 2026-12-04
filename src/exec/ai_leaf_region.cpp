@@ -10,6 +10,7 @@
 #include "optimizer/ai_filter_tree_build.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <chrono>
 
@@ -343,6 +344,21 @@ void AILeafRegionState::DecideRow(uint32_t row) {
 			acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 		}
 	} timer {t_decide, t0};
+	if (limit >= 0 && !distinct_cols.empty()) {
+		// LIMIT through a DISTINCT: an EARLIER row has brought this row's tuple into the answer already, so its
+		// own verdict can add nothing -- neither to the k distinct tuples wanted nor to the DISTINCT's output.
+		// (A tuple that passed on a later row leaves this one to be asked: its answer decides where in the
+		// input order the tuple first passes, and with that which k tuples are the first.)
+		const auto first = key_first_pass.find(row_dkey[row]);
+		if (first != key_first_pass.end() && first->second < row) {
+			row_result[row] = 0;
+			row_decisions++;
+			if (LimitByRow()) {
+				AdvanceLimitFrontier();
+			}
+			return;
+		}
+	}
 	vector<AITriState> values(n, AITriState::TRI_UNKNOWN);
 	vector<double> p(n), cost(n);
 	bool any_open = false;
@@ -373,11 +389,25 @@ void AILeafRegionState::DecideRow(uint32_t row) {
 	const AITriState v = AIFilterTreeEval(*tree, values);
 	if (v != AITriState::TRI_UNKNOWN || !any_open) {
 		row_result[row] = static_cast<int8_t>(v == AITriState::TRI_TRUE ? 1 : (v == AITriState::TRI_FALSE ? 0 : -1));
+		row_decisions++;
 		if (v == AITriState::TRI_TRUE) {
 			passed++;
 			if (!distinct_cols.empty()) {
 				passed_keys.insert(row_dkey[row]);
+				const auto first = key_first_pass.find(row_dkey[row]);
+				if (first == key_first_pass.end()) {
+					key_first_pass.emplace(row_dkey[row], row);
+				} else if (row < first->second) {
+					first->second = row;
+				}
 			}
+			if (LimitByRow() && LimitTrace()) {
+				fprintf(stderr, "[limit] %.3fs row %u passes: %lld of %lld\n", TraceSeconds(), row, (long long)passed,
+				        (long long)limit);
+			}
+		}
+		if (LimitByRow()) {
+			AdvanceLimitFrontier();
 		}
 		return;
 	}
@@ -402,7 +432,7 @@ void AILeafRegionState::DecideRow(uint32_t row) {
 	if (rep.state == 0) {
 		rep.state = 1;
 		leaf.pending.push_back(rep_id);
-		if (RowOrder()) {
+		if (ServeByRow()) {
 			row_queue.emplace(row, NumericCast<uint32_t>(next), rep_id);
 		}
 	}
@@ -433,8 +463,27 @@ uint32_t AILeafRegionState::DistinctKeyOf(DataChunk &chunk, idx_t row) {
 }
 
 void AILeafRegionState::MergePassedKeys(std::unordered_set<string> &out) const {
-	for (const uint32_t id : passed_keys) {
+	// served by row and met: the tuples of the answer (the rows before the cut), as Results hands them on
+	for (const uint32_t id : limit_cut != DConstants::INVALID_INDEX ? prefix_keys : passed_keys) {
 		out.insert(dkeys[id]);
+	}
+}
+
+void AILeafRegionState::AdvanceLimitFrontier() {
+	while (limit_cut == DConstants::INVALID_INDEX && limit_frontier < row_result.size() &&
+	       row_result[limit_frontier] != -2) {
+		if (row_result[limit_frontier] == 1 &&
+		    (distinct_cols.empty() || prefix_keys.insert(row_dkey[limit_frontier]).second)) {
+			limit_counted++;
+		}
+		limit_frontier++;
+		if (limit_counted >= limit) {
+			limit_cut = limit_frontier;
+			if (LimitTrace()) {
+				fprintf(stderr, "[limit] %.3fs met: rows 0 to %llu are decided and hold the %lld wanted\n",
+				        TraceSeconds(), (unsigned long long)(limit_cut - 1), (long long)limit);
+			}
+		}
 	}
 }
 
@@ -452,6 +501,14 @@ void AILeafRegionState::ApplyVerdict(idx_t l, uint32_t rep_id, bool value, bool 
 		rep.async_inflight = false;
 		async_inflight[l]--;
 	}
+	rep.expect = 0.0;
+	for (idx_t i = 0; i < inflight_reps.size(); i++) {
+		if (inflight_reps[i].first == l && inflight_reps[i].second == rep_id) {
+			inflight_reps[i] = inflight_reps.back();
+			inflight_reps.pop_back();
+			break;
+		}
+	}
 	if (valid) {
 		observed_n[l]++;
 		observed_true[l] += value ? 1 : 0;
@@ -461,6 +518,137 @@ void AILeafRegionState::ApplyVerdict(idx_t l, uint32_t rep_id, bool value, bool 
 
 bool AILeafRegionState::RowOrder() const {
 	return under_limit && n >= 2 && limit < 0 && AIConfig::Get().leaf_lookahead > 0;
+}
+
+//! LimitByRow's gate: a row that may not be needed waits while the calls in flight for the rows before it are
+//! expected to bring `margin` times the passers still missing. A margin of 1 waits as soon as the expectation
+//! covers the need, which is the fewest calls, and then an unlucky draw costs one more round trip. Three things
+//! call for more than 1, and the margin is the largest:
+//!   - before the region's first answer nothing is known about the pass rates, and the estimate of one pass in
+//!     two per predicate is a placeholder: LIMIT_MARGIN_COLD (10). For one predicate that opens 20 rows per row
+//!     wanted, which leaves about one chance in twenty of a second round trip if every pass rate were equally
+//!     likely (the passers among m rows are then uniform on 0..m: fewer than k with probability k / (m + 1));
+//!   - once answers are in, the estimates still rest on few of them: LIMIT_MARGIN_START (2), falling to 1 over
+//!     the region's first LIMIT_MARGIN_ANSWERS (10) answers;
+//!   - luck, which weighs most when few rows are missing: 1 + 1 / sqrt(rows missing), so 2 for the last row,
+//!     1.5 with four missing, 1.2 with twenty-five. This one never fades: every query ends with one row missing,
+//!     and the gate only acts once the need is small against the pool.
+//! Measured on the mock (aisql-bench/_limit_20261202/cold_start.py: one predicate at 5 / 20 / 50 / 90 % and six
+//! pairs of predicates, LIMIT 1 / 2 / 5 / 20, 20 slots, answers of 30 to 90 ms, 20 draws each, runs paired by
+//! draw). One predicate, calls / statement ms / share of runs more than half an answer slower than the scalar
+//! call in the filter this replaces: that filter 68.2 / 272; no gate 68.2 / 269 / 0 %; a cold margin of 2
+//! 60.0 / 271 / 22 %; of 5 62.2 / 258 / 9 %; of 10 63.7 / 252 / 4 %. On 64 slots the cold margin of 10 is as
+//! fast as filling the pool and asks half the calls at LIMIT 1 and 2. Two predicates: no gate 86.9 calls / 335 ms,
+//! this rule 77.5 / 325.
+//! The statement time counts, not the time the k-th row is known: the region waits for every call in flight
+//! when it stops, so a call sent just before the last answer costs a round trip of its own.
+//! AI_LIMIT_NEED = m overrides the rule with a fixed margin for experiments (0 = no gate, every slot stays busy).
+static constexpr double LIMIT_MARGIN_COLD = 10.0;
+static constexpr double LIMIT_MARGIN_START = 2.0;
+static constexpr double LIMIT_MARGIN_ANSWERS = 10.0;
+static double LimitNeedMargin(double missing, double answers) {
+	static const double fixed = [] {
+		const char *env = std::getenv("AI_LIMIT_NEED");
+		return env ? std::atof(env) : -1.0;
+	}();
+	if (fixed >= 0.0) {
+		return fixed;
+	}
+	const double learning =
+	    answers == 0.0
+	        ? LIMIT_MARGIN_COLD
+	        : MaxValue<double>(1.0, LIMIT_MARGIN_START - (LIMIT_MARGIN_START - 1.0) * answers / LIMIT_MARGIN_ANSWERS);
+	const double luck = 1.0 + 1.0 / std::sqrt(MaxValue<double>(missing, 1.0));
+	return MaxValue<double>(learning, luck);
+}
+
+double AILeafRegionState::ExpectBefore(uint32_t row) const {
+	double expect = 0.0;
+	for (auto &entry : inflight_reps) {
+		auto &rep = leaves[entry.first].reps[entry.second];
+		if (rep.first_row < row) {
+			expect += rep.expect;
+		}
+	}
+	return expect;
+}
+
+bool AILeafRegionState::ServesLimitByRow(const BoundFunctionExpression &eval_call, bool above_join) {
+	const idx_t leaf_count = AILeafCount(eval_call);
+	if (AIConfig::Get().leaf_lookahead == 0) {
+		return false; // ai_leaf_lookahead = 0 keeps the waves
+	}
+	if (!above_join) {
+		return true; // one table: by row, for one predicate as for several
+	}
+	// Above a join with a predicate on each of two tables the waves stay. Asked leaf by leaf over a window of
+	// rows, the one-table predicates are answered for several rows of BOTH tables before any pair is, so each of
+	// their answers serves many pairs; row by row the region walks one row of the first table through the whole
+	// second one (200 x 200 with a predicate on each table and one on the pair, LIMIT 20, one slot: 120 calls in
+	// waves, 172 by row). With predicates on the pair only, or on one table and the pair, the row order wins.
+	vector<vector<idx_t>> keys;
+	for (idx_t l = 0; l < leaf_count; l++) {
+		keys.push_back(AILeafKeyCols(eval_call, l));
+	}
+	auto holds = [&](idx_t big, idx_t small) {
+		for (const idx_t col : keys[small]) {
+			if (std::find(keys[big].begin(), keys[big].end(), col) == keys[big].end()) {
+				return false;
+			}
+		}
+		return true;
+	};
+	for (idx_t a = 0; a < leaf_count; a++) {
+		for (idx_t b = a + 1; b < leaf_count; b++) {
+			if (!holds(a, b) && !holds(b, a)) {
+				return false; // two leaves read column sets neither of which holds the other
+			}
+		}
+	}
+	return true;
+}
+
+bool AILeafRegionState::LimitByRow() const {
+	if (limit < 0) {
+		return false;
+	}
+	if (limit_by_row < 0) {
+		limit_by_row = ServesLimitByRow(call, above_join) ? 1 : 0;
+	}
+	return limit_by_row == 1;
+}
+
+bool AILeafRegionState::LimitTrace() const {
+	return AIConfig::Get().debug_log.find("limit") != string::npos;
+}
+
+double AILeafRegionState::RowPassEstimate(uint32_t row) const {
+	vector<double> p_true(n);
+	for (idx_t l = 0; l < n; l++) {
+		auto &rep = leaves[l].reps[row_reps[row * n + l]];
+		if (rep.state == 3) {
+			p_true[l] = rep.valid && rep.verdict ? 1.0 : 0.0;
+		} else if (!rep.valid) {
+			p_true[l] = 0.0;
+		} else {
+			// Where the model has something to say about the row (a feature and a training step behind it), its
+			// estimate, set to this query's level. Otherwise -- a region of one leaf carries no features, and
+			// no model is trained before the first answers -- the leaf's own pass rate so far, with one pass
+			// and one fail added (one pass in two before any answer, which LimitNeedMargin treats as the
+			// placeholder it is): the count of passers the gate expects rests on rates, not on which row is which.
+			double pinned = 0.0;
+			const uint32_t rep_id = row_reps[row * n + l];
+			if (rep_id < leaves[l].texts.prompt.size() &&
+			    AIDebugSelectivityKnob(leaves[l].texts.prompt[rep_id], pinned)) {
+				p_true[l] = pinned; // test knob
+			} else if (rep.feat.empty() || AISelectivityTrainSteps() == 0) {
+				p_true[l] = (static_cast<double>(observed_true[l]) + 1.0) / (static_cast<double>(observed_n[l]) + 2.0);
+			} else {
+				p_true[l] = OrderingP(l, rep.p);
+			}
+		}
+	}
+	return AIFilterTreeEstimateSelectivity(*tree, p_true);
 }
 
 bool AILeafRegionState::Warm() const {
@@ -500,6 +688,29 @@ void AILeafRegionState::SubmitRep(idx_t l, uint32_t rep_id) {
 	dispatched++;
 	rep.async_inflight = true;
 	async_inflight[l]++;
+	if (LimitByRow()) {
+		rep.expect = 0.0;
+		rep.first_row = rep.waiters.empty() ? 0 : *std::min_element(rep.waiters.begin(), rep.waiters.end());
+		if (distinct_cols.empty()) {
+			for (const auto row : rep.waiters) {
+				rep.expect += RowPassEstimate(row);
+			}
+		} else {
+			// distinct tuples are what is counted: each tuple behind this call once, at its best row's chance
+			std::unordered_map<uint32_t, double> best;
+			for (const auto row : rep.waiters) {
+				if (passed_keys.count(row_dkey[row])) {
+					continue;
+				}
+				auto &chance = best[row_dkey[row]];
+				chance = MaxValue<double>(chance, RowPassEstimate(row));
+			}
+			for (auto &entry : best) {
+				rep.expect += entry.second;
+			}
+		}
+		inflight_reps.emplace_back(l, rep_id);
+	}
 	if (rep.has_hint_row) {
 		rep.reuse_hint = ReuseHintFor(rep.hint_row, l); // on the verdicts observed by now
 	}
@@ -534,10 +745,45 @@ void AILeafRegionState::DispatchBounded(idx_t cap) {
 	// Row order (an un-pushed LIMIT above): the earliest pending row of all leaves takes the slot. Every pending
 	// rep is in row_queue, so the leaf-by-leaf loop below finds nothing left to submit except what a hint cap
 	// holds back.
-	const bool row_order = RowOrder();
+	const bool row_order = ServeByRow();
+	const bool by_limit = LimitByRow();
+	need_gated = false;
+	double answers = 0.0; // valid answers this region has seen: what its estimates rest on
+	for (idx_t k = 0; k < n; k++) {
+		answers += static_cast<double>(observed_n[k]);
+	}
+	// LimitByRow: the rows before `scan`, counted on from the decided prefix: `known` of them pass (distinct
+	// tuples under a DISTINCT, the prefix's included) and `open_rows` are undecided.
+	idx_t scan = limit_frontier;
+	int64_t known = limit_counted;
+	idx_t open_rows = 0;
+	idx_t scan_decisions = row_decisions;
+	std::unordered_set<uint32_t> scan_keys;
+	auto count_to = [&](idx_t row) {
+		if (row < scan || scan_decisions != row_decisions) {
+			// an earlier row than the last one looked at, or a row was decided meanwhile: count again
+			scan = limit_frontier;
+			known = limit_counted;
+			open_rows = 0;
+			scan_decisions = row_decisions;
+			scan_keys.clear();
+		}
+		for (; scan < row; scan++) {
+			const int8_t res = row_result[scan];
+			if (res == -2) {
+				open_rows++;
+			} else if (res == 1 && (distinct_cols.empty() || (prefix_keys.count(row_dkey[scan]) == 0 &&
+			                                                  scan_keys.insert(row_dkey[scan]).second))) {
+				known++;
+			}
+		}
+	};
 	if (row_order) {
 		vector<RowPending> capped; // of a leaf that may not submit now (hint_capped): put back afterwards
 		while (outstanding() < cap && !row_queue.empty()) {
+			if (by_limit && LimitMet()) {
+				break; // a row re-decided below just completed the answer: nothing more is needed
+			}
 			const RowPending top = row_queue.top();
 			row_queue.pop();
 			const idx_t l = std::get<1>(top);
@@ -563,12 +809,80 @@ void AILeafRegionState::DispatchBounded(idx_t cap) {
 				if (rep.state != 1) {
 					continue; // nobody chose it now
 				}
+				if (by_limit && LimitMet()) {
+					break;
+				}
+			}
+			if (by_limit) {
+				// The answer is the first k passers in input order, so what counts for a call is the rows BEFORE
+				// its earliest row: `known` of them pass, `open_rows` are undecided.
+				//   - k are known to pass: this row and every later one is no part of the answer, and is not
+				//     asked. What is still needed is the answers in flight for the rows before the k-th.
+				//   - fewer than k could pass even if every undecided one did: the row is needed whatever those
+				//     answers are, and is asked now.
+				//   - otherwise the row is needed only if the undecided rows before it bring too few passers,
+				//     and it waits while the calls in flight for them are expected to bring the ones missing,
+				//     times the margin (LimitNeedMargin).
+				// Each test that holds a row holds every later row too (`known` and the expectation only grow
+				// with the row), so the loop ends there. A held rep was re-decided in this pass and chosen
+				// again, which queued it afresh: `top` is not put back.
+				const uint32_t first = *std::min_element(rep.waiters.begin(), rep.waiters.end());
+				count_to(first);
+				if (known >= limit) {
+					if (LimitTrace()) {
+						fprintf(stderr,
+						        "[limit] %.3fs hold   row %u leaf %llu and the rows after it: %lld passers are "
+						        "known before it\n",
+						        TraceSeconds(), first, (unsigned long long)l, (long long)known);
+					}
+					need_gated = true;
+					break;
+				}
+				const double need = static_cast<double>(limit - known);
+				if (static_cast<double>(open_rows) >= need) {
+					const double before = ExpectBefore(first);
+					const double margin = LimitNeedMargin(need, answers);
+					if (margin > 0.0 && before >= need * margin) {
+						if (LimitTrace()) {
+							fprintf(stderr,
+							        "[limit] %.3fs hold   row %u leaf %llu and the rows after it: %.2f expected in "
+							        "flight >= %.2f (%.0f missing x %.2f)\n",
+							        TraceSeconds(), first, (unsigned long long)l, before, need * margin, need, margin);
+						}
+						need_gated = true;
+						break;
+					}
+				}
 			}
 			SubmitRep(l, rep_id);
+			if (by_limit && LimitTrace()) {
+				fprintf(stderr,
+				        "[limit] %.3fs send   row %u leaf %llu, expected to bring %.2f (%lld known, %llu open "
+				        "before it)\n",
+				        TraceSeconds(), rep.first_row, (unsigned long long)l, rep.expect, (long long)known,
+				        (unsigned long long)open_rows);
+			}
 		}
 		for (const auto &entry : capped) {
 			row_queue.push(entry);
 		}
+	}
+	if (by_limit) {
+		// every pending rep is in row_queue; what stayed there is held back on purpose
+		for (idx_t l = 0; l < n; l++) {
+			auto &pending = leaves[l].pending;
+			vector<uint32_t> keep;
+			for (const auto rep_id : pending) {
+				auto &rep = leaves[l].reps[rep_id];
+				if (rep.state != 1 || rep.kept == gen) {
+					continue;
+				}
+				rep.kept = gen;
+				keep.push_back(rep_id);
+			}
+			pending.swap(keep);
+		}
+		return;
 	}
 	for (;;) {
 		bool any = false;
@@ -713,6 +1027,11 @@ void AILeafRegionState::ReapLanded() {
 		const bool valid = !g.value.IsNull();
 		ApplyVerdict(l, rep_id, valid && BooleanValue::Get(g.value), valid);
 		auto &rep = leaves[l].reps[rep_id];
+		if (LimitByRow() && LimitTrace()) {
+			fprintf(stderr, "[limit] %.3fs answer leaf %llu for row %u%s: %s\n", TraceSeconds(), (unsigned long long)l,
+			        rep.waiters.empty() ? 0 : rep.waiters[0], rep.waiters.size() > 1 ? " and others" : "",
+			        !valid ? "none" : (BooleanValue::Get(g.value) ? "true" : "false"));
+		}
 		waiters.insert(waiters.end(), rep.waiters.begin(), rep.waiters.end());
 		rep.waiters.clear();
 		rep.waiters.shrink_to_fit();
@@ -783,6 +1102,9 @@ bool AILeafRegionState::Pump(idx_t limit_floor) {
 		DispatchPending();
 		return false;
 	}
+	if (LimitByRow()) {
+		return PumpLimit(false);
+	}
 	// Under a LIMIT the floor's job is to stop early: evaluate inline and re-check after every wave.
 	for (;;) {
 		idx_t ready = n;
@@ -802,6 +1124,33 @@ bool AILeafRegionState::Pump(idx_t limit_floor) {
 	}
 }
 
+bool AILeafRegionState::PumpLimit(bool final) {
+	const idx_t cap =
+	    MaxValue<idx_t>(AIConfig::Get().leaf_lookahead, 1) * MaxValue<idx_t>(AIConfig::Get().max_concurrency, 1);
+	for (;;) {
+		ReapLanded();
+		if (LimitMet()) {
+			return true;
+		}
+		DispatchBounded(cap);
+		if (LimitMet()) {
+			return true;
+		}
+		const idx_t out = dispatcher ? dispatcher->Outstanding() : 0;
+		idx_t waiting = 0; // calls known and not yet asked (DispatchBounded leaves the lists exact)
+		for (idx_t l = 0; l < n; l++) {
+			waiting += leaves[l].pending.size();
+		}
+		if (out == 0) {
+			return false; // nothing in flight and nothing that may go: more input, or every row is decided
+		}
+		if (!final && !need_gated && waiting < cap) {
+			return false; // less than a pool's worth of calls is ready behind the ones in flight: take more input
+		}
+		WaitAndReap(); // the pool is full, or the rows that wait are held back: the next answer decides
+	}
+}
+
 void AILeafRegionState::Drain() {
 	while (dispatcher && dispatcher->Outstanding() > 0) {
 		WaitAndReap();
@@ -813,7 +1162,11 @@ void AILeafRegionState::Finish() {
 		return;
 	}
 	if (limit >= 0) {
-		Pump(1);
+		if (LimitByRow()) {
+			PumpLimit(true);
+		} else {
+			Pump(1);
+		}
 		return;
 	}
 	// Invariant: every undecided row waits on a rep that is pending or outstanding, so when both are empty
@@ -857,6 +1210,9 @@ idx_t AILeafRegionState::DecidedPrefix(idx_t from, idx_t to) const {
 }
 
 Value AILeafRegionState::RowValue(idx_t row) const {
+	if (row >= limit_cut) {
+		return Value::BOOLEAN(false); // beyond the row that completed the LIMIT: no part of the answer
+	}
 	const int8_t r = row_result[row];
 	if (r == 1) {
 		return Value::BOOLEAN(true);
@@ -875,14 +1231,8 @@ string AILeafRegionState::TimingSummary() const {
 }
 
 void AILeafRegionState::Results(vector<Value> &out) const {
-	for (const int8_t r : row_result) {
-		if (r == 1) {
-			out.push_back(Value::BOOLEAN(true));
-		} else if (r == -1) {
-			out.push_back(Value(LogicalType::BOOLEAN));
-		} else {
-			out.push_back(Value::BOOLEAN(false)); // decided false, or left undecided by an early stop
-		}
+	for (idx_t row = 0; row < row_result.size(); row++) {
+		out.push_back(RowValue(row)); // FALSE as well for rows an early stop left undecided or cut off
 	}
 }
 

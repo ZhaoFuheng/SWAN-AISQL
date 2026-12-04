@@ -139,26 +139,46 @@ bool AIRegionRewrite::HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<Logi
 	unique_ptr<Expression> unit; // what the region evaluates once per distinct input: `expr` itself, or a node
 	bool hoist_expr = false;
 	bool is_node = false;
+	// Under a LIMIT only a NODE can stop early while deduping: its region counts the rows that pass and stops
+	// at the k-th (AILeafRegionState::LimitByRow). A filter's sole predicate that can be a node of one leaf
+	// becomes one here, so that a LIMIT over a single predicate is served like one over several; where it
+	// cannot (or with ai_limit off) the scalar stays in place and streams to the limit, since a region that
+	// deduped it without the limit would ask for rows the query never reads.
+	const bool limit_leaf = limit_k >= 0 && sole_predicate && AIBoolSetting(optimizer.context, "ai_limit", true);
 	if (IsDedupableAICall(*expr)) {
-		// Under a LIMIT, only an ai_function_with_embed NODE can early-stop while deduping (the count-weighted
-		// stop in AIFilterEvaluateBatch). A scalar AI call can't, and a blocking dedup would
-		// defeat the limit's streaming early-stop -- so leave the scalar in place to stream to the limit.
 		const auto &name = expr->Cast<BoundFunctionExpression>().Function().GetName();
 		is_node = name == "ai_function_with_embed" || name == "speculative_ai_function_with_embed";
 		if (limit_k >= 0 && !is_node) {
-			return false;
+			AIMixedLeaf leaf;
+			if (limit_leaf && AIDetectMixedLeaf(*expr, leaf)) {
+				vector<AIMixedLeaf> leaves {leaf};
+				unit = AIBuildMixedNode(optimizer.context, *AIFilterTreeNode::Leaf(0), leaves);
+			}
+			if (!unit) {
+				return false;
+			}
+			is_node = true;
+		} else {
+			hoist_expr = true;
 		}
-		hoist_expr = true;
-	} else if (!lazy_guard) {
+	} else if (!lazy_guard || limit_leaf) {
 		// On the join path a wrapped predicate (`lower(ai_complete(x)) IN (...)`) is hoisted whole, as a
 		// single-leaf node: the region answers the call once per distinct input and applies the wrapper, and
 		// the join cluster below sees a node the factor graph can take. Not bakeable -> fall through and hoist
 		// the call inside it. (On the scan path the call alone is hoisted, as for a bare scalar call: a lone
-		// predicate has nothing to order, so the node's per-row features would be pure overhead.)
+		// predicate has nothing to order, so the node's per-row features would be pure overhead. Under a LIMIT
+		// the node is what makes the early stop possible, on either path and for any predicate of one call.)
 		AIMixedLeaf leaf;
-		if (AIDetectMixedLeaf(*expr, leaf) && leaf.op == 'w') {
+		if (AIDetectMixedLeaf(*expr, leaf) && (leaf.op == 'w' || limit_leaf)) {
 			vector<AIMixedLeaf> leaves {leaf};
 			unit = AIBuildMixedNode(optimizer.context, *AIFilterTreeNode::Leaf(0), leaves);
+			is_node = unit != nullptr;
+		} else if (limit_leaf && AIIsMixedBoolean(*expr) && AICountMixedLeaves(*expr) > 0) {
+			// a boolean tree the fold left alone because it holds one call (`NOT ai_filter(x)`): the same node
+			// AILimitPushdown would build inside the filter, built here so that the region serves it by row
+			vector<AIMixedLeaf> leaves;
+			const auto tree = AIBuildMixedTree(*expr, leaves);
+			unit = AIBuildMixedNode(optimizer.context, *tree, leaves);
 			is_node = unit != nullptr;
 		}
 	}
@@ -176,6 +196,7 @@ bool AIRegionRewrite::HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<Logi
 		auto dedup = make_uniq<LogicalAIRegion>(dedup_index, hoist_expr ? std::move(expr) : std::move(unit));
 		dedup->limit =
 		    is_node && sole_predicate ? limit_k : -1; // count-weighted early-stop: node AND sole filter predicate
+		dedup->above_join = !lazy_guard; // the caller's scan path (no join below) is the one that sets lazy_guard
 		dedup->children.push_back(std::move(child_slot));
 		dedup->ResolveOperatorTypes();
 		child_slot = std::move(dedup);
@@ -329,8 +350,9 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 		// call-safe: (a) a FILTER is factorized only when EVERY conjunct carries a dedupable AI call -- a mixed
 		// relational+AI filter keeps native adaptive short-circuit order (base-column predicates were already
 		// pushed into the scan; hoisting the AI part would evaluate rows a remaining relational conjunct
-		// discards); (b) lazily-evaluated positions never hoist (lazy_guard in HoistAICalls); (c) the LIMIT
-		// deferral applies unchanged (scalars under a constant LIMIT stream to the limit's early-stop).
+		// discards); (b) lazily-evaluated positions never hoist (lazy_guard in HoistAICalls); (c) under a constant
+		// LIMIT a scalar call is hoisted only where its region can take the LIMIT (the filter's sole predicate,
+		// as a node of one leaf); elsewhere it stays in place and streams to the limit's early stop.
 		if (!allow_fanout_dedup || !scan_regions) {
 			return;
 		}
@@ -346,11 +368,12 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 		}
 		lazy_guard = true;
 	}
-	// Under a constant LIMIT k, push k INTO the dedup so it early-stops the distinct-input evaluation once the
-	// PASSING inputs' fan-out counts sum to >= k (count-weighted) -- this is the one shape where dedup and LIMIT
-	// COMPOSE: the dedup already keeps the per-input count for its broadcast. HoistAICalls only does this for an
-	// ai_function_with_embed node (which supports the count-weighted stop); a scalar AI call is left in place to
-	// stream to the limit's natural early-stop (a blocking scalar dedup would defeat it).
+	// Under a constant LIMIT k, push k INTO the dedup so it stops the distinct-input evaluation once the first k
+	// rows that pass are known -- this is the one shape where dedup and LIMIT COMPOSE: the dedup already keeps
+	// the rows of each input for its broadcast. HoistAICalls does this for an ai_function_with_embed node (the
+	// region that counts passers evaluates nodes), and turns a filter's sole scalar predicate into a node of one
+	// leaf for it; any other scalar AI call is left in place to stream to the limit's natural early stop (a
+	// blocking scalar dedup would defeat it).
 	bool changed = false;
 	const bool sole_predicate = is_filter && op->expressions.size() == 1;
 	// an aggregate reads its whole input whatever LIMIT sits above it: no early stop reaches below it

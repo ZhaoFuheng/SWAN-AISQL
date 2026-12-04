@@ -166,7 +166,13 @@ bool AILimitPushdown::ApplyLimitToRegion(LogicalOperator &filter_op, int64_t k) 
 		return false;
 	}
 	auto &region = *region_ptr;
-	if (region.limit >= 0 || region.expressions.empty()) {
+	if (region.expressions.empty()) {
+		return false;
+	}
+	if (region.limit >= 0) {
+		// the region took the LIMIT when it was built (AIRegionRewrite): the speculative leaves below it stand
+		// down as they do under a node that takes it here
+		StandDownSpeculativeBelow(*region.children[0]);
 		return false;
 	}
 	// The filter's sole predicate must be exactly the region's appended result column.
@@ -482,7 +488,9 @@ void AILimitPushdown::Visit(unique_ptr<LogicalOperator> &op) {
 			graph->limit = k;
 		}
 	} else if (cur.get().type == LogicalOperatorType::LOGICAL_FILTER) {
-		ApplyLimit(cur.get(), k);
+		if (!ApplyLimit(cur.get(), k)) {
+			ApplyLimitToRegion(cur.get(), k); // Filter[colref] over a region: see there
+		}
 	} else if (cur.get().type == LogicalOperatorType::LOGICAL_DISTINCT ||
 	           cur.get().type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		// LIMIT k over a plain DISTINCT (or a GROUP BY without aggregates): k distinct passing tuples are enough,

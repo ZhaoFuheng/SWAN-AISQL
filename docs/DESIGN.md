@@ -47,8 +47,8 @@ Three consequences follow.
 * **Calls are dispatched per distinct input, not per row or per batch.** The region hands each new
   distinct input to a request pool the moment it is known, and applies each answer the moment it
   lands (asynchronous iteration), so no call waits for a batch to fill or to finish. It never
-  speculates on a call the query would not have made. Under a pushed LIMIT it evaluates inline
-  batches instead, so it can stop as soon as k rows are confirmed.
+  speculates on a call the query would not have made. Under a pushed LIMIT it counts the rows that
+  pass and stops at the k-th (§4).
 * **Dictionaries are kept per leaf.** A node with several leaves keeps one dictionary per leaf on
   that leaf's own columns. Where the leaves read different join sides the dictionary is the *sum*
   of the sides, not their *product*. A later leaf is asked exactly for the inputs that still need
@@ -283,8 +283,8 @@ the data allows.
   false answer. Selection costs O(members) per batch, so the domain's size never shows in the scheduler.
 * **A LIMIT stops the operator, not the scan.** Once the region or graph has confirmed enough
   passing rows for the pushed `LIMIT k` (counted by fan-out, so k *output* rows), it stops asking.
-  Under a LIMIT the region asks in waves of max(k, `ai_concurrency`) inputs and re-checks after each,
-  so a small k is settled by one wave, not by a hundred. A LIMIT above a plain DISTINCT reaches the
+  The region serves the LIMIT row by row (below) and hands on the first k rows that pass in input order;
+  a filter's only predicate becomes a region of one predicate for it. A LIMIT above a plain DISTINCT reaches the
   region as "k distinct passing tuples" over the DISTINCT's columns (mapped down through the
   projections), so `SELECT DISTINCT name ... WHERE ai_filter(...) LIMIT 5` stops after five names.
   Above a semantic join it reaches the factor graph the same way: the graph counts the distinct values
@@ -397,6 +397,59 @@ there is no slot to hand out, and the region keeps its cold gate under such a LI
 there is no cold gate: a cold slice that waited for the calls out would ask a round of rows before the consumer
 read any (an unbounded cold phase: about 400 calls for that LIMIT 5). Like the ordering above, none of these
 settings changes a result.
+
+A LIMIT that IS in the region (EXPLAIN: `Limit: k`, `Limit Served: by row`) is served the same way, and there the
+region counts the passers itself. In waves, one predicate at a time, a row that had passed its first predicate
+waited until max(k, `ai_concurrency`) such rows had piled up, while the first predicate went on with new rows:
+`rare AND common LIMIT 50` (one row in ten, four in five) made 1,200 calls where going through the rows in order
+makes 663, on one slot as on twenty. By row, a free slot goes to the earliest waiting row whichever predicate it
+needs, so on one slot the region makes exactly the calls of a row-by-row evaluation in the order the model finds.
+
+*Which rows.* The region stops when the decided prefix of its input holds k passers, and hands on those: the first
+k rows that pass in input order. These are the rows one slot returns and the rows DuckDB's LIMIT takes from the plan
+as written, whichever answers land first and whatever `ai_concurrency` is. (Stopping at the k-th answer to land
+returned another k rows from run to run: a CTE read twice gave two different samples; the waves returned rows that
+depended on the wave size.) Three rules follow. A row before which k passers are known is no part of the answer and
+is never asked. A row that is needed whatever the open answers before it turn out to be -- fewer than k could pass
+even if every undecided row did -- is asked at once. Any other row is asked only if the gate below lets it. Through
+a DISTINCT the count is of distinct tuples, each at its first passing row, and a row whose tuple has passed on an
+earlier row is not asked. `test/sql/limit/limit_first_rows.test` compares every shape with the first k rows of the
+full answer, with answers that land out of order.
+
+*The gate.* With more slots than the LIMIT needs, a row that may not be needed waits while the calls in flight for
+the rows before it are expected to bring the passers still missing (each waiting row's chance from its answers so
+far and the predicates' estimates), with a margin: expecting exactly what is missing is the fewest calls, and one
+query in five then needs another round trip. The margin is the largest of three. Before the region's first answer
+nothing is known about the pass rates and the estimate of one pass in two is a placeholder: 10, which for one
+predicate opens twenty rows per row wanted and leaves about one chance in twenty of a second round trip if every
+pass rate were equally likely. Once answers are in: 2, falling to 1 over the region's first ten answers. And luck,
+which weighs most when few rows are missing: 1 + 1/sqrt(rows missing), so 2 for the last row and 1.2 with
+twenty-five missing; this one does not fade, because every query ends with one row missing and the gate acts only
+once the need is small against the pool. What counts is the time of the statement, not the moment the k-th row is
+known: the region waits for every call in flight when it stops, so a call sent just before the last answer costs a
+round trip of its own, and holding it back saves time as well as a call.
+
+*One predicate.* `WHERE ai_filter(x) LIMIT k` used to keep the scalar call in the filter, which stopped at the k-th
+passer with every slot busy until then; through a DISTINCT it was a region in waves of max(k, `ai_concurrency`)
+inputs. It is now a region of one predicate served like the others (a negated call and a comparison of one call
+included). On one slot it asks the rows up to the k-th passer and nothing else. Measured on the mock (twenty slots,
+answers of 30 to 90 ms, pass rates of 5, 20, 50 and 90 %, LIMIT 1, 2, 5 and 20, twenty draws each, runs paired by
+draw): the scalar call in the filter 68.2 calls and 272 ms a query; the region 63.7 and 252 ms, more than half an
+answer slower in 4 % of the runs and faster in 38 %. A cold margin of 2 instead of 10 asks 60.0 calls and is slower
+than the filter in 22 % of the runs (39 % at LIMIT 1 and 2): four rows opened for one wanted are too few when one
+row in twenty passes. On 64 slots the cold margin of 10 is as fast as filling the pool and asks half the calls at
+LIMIT 1 and 2.
+
+*Several predicates.* Same grid over six pairs of predicates: 86.9 calls and 335 ms a query with every slot kept
+busy, 77.5 and 325 ms with the gate. Against the waves, ten workloads of two and three predicates, five draws,
+mean calls per query at twenty slots: LIMIT 1 101 -> 41, LIMIT 5 107 -> 69, LIMIT 20 226 -> 181, LIMIT 50 565 -> 410
+(one slot: 20 -> 10, 56 -> 44, 226 -> 163, 565 -> 401). With one answer in ten ten times slower a LIMIT 20 takes
+2.3 s instead of 8.3 s; handing on the first k rows to answer instead of the first k rows took 1.7 s there, and the
+0.6 s is the wait for a slow answer that precedes the k-th passer. One shape keeps the waves: above a join
+with a predicate on each of two tables, asking leaf by leaf answers the one-table predicates for several rows of
+both tables before any pair, so each answer serves many pairs (200 x 200, LIMIT 20: 120 calls in waves, 172 by
+row). `ai_leaf_lookahead = 0` keeps the waves everywhere (`test/sql/limit/limit_pushed_by_row.test`,
+`test/sql/limit/limit_one_predicate.test`).
 
 Measured on SWAN 2.0 against 100-row slices with an unbounded cold phase and lookahead 2, the defaults (20-row
 slices, one cold slice, lookahead 1) cut calls by 4.0% and wall time by 6.0% at identical quality; on the hybrid

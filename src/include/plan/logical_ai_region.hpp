@@ -33,6 +33,9 @@ public:
 	//! early, so a region of several leaves serves its pending calls in row order instead of leaf by leaf
 	//! (AILeafRegionState::RowOrder) and does not run ahead of it.
 	bool under_limit = false;
+	//! The region stands above a join (its rows are the join's rows): a leaf that reads one table's columns is
+	//! then asked once for many rows. Tells the leaf region how to serve a pushed LIMIT (LimitByRow).
+	bool above_join = false;
 
 public:
 	//! Downcast helper replacing the fork's enum check: matches on the verification identifier,

@@ -47,6 +47,10 @@ InsertionOrderPreservingMap<string> PhysicalAIRegion::ParamsToString() const {
 			}
 			result["Distinct On"] = cols;
 		}
+		auto &fn = eval_call->Cast<BoundFunctionExpression>();
+		if (AIDedupIsFilterNode(fn) && AILeafRegionState::ServesLimitByRow(fn, above_join)) {
+			result["Limit Served"] = "by row";
+		}
 	} else if (under_limit) {
 		result["Unpushed Limit Above"] = "true";
 	}
@@ -54,9 +58,11 @@ InsertionOrderPreservingMap<string> PhysicalAIRegion::ParamsToString() const {
 	return result;
 }
 
-// Under a pushed LIMIT k the region evaluates inline waves of max(k, ai_concurrency) new distinct reps,
-// re-checking the LIMIT after each: a wave fills the request pool once, and the next wave is asked only if
-// the passers so far are fewer than k (a 5 x concurrency wave would evaluate 100 reps to find 5 passers).
+// Under a pushed LIMIT k a node region serves its calls by row (AILeafRegionState::LimitByRow). Where the waves
+// stay (ai_leaf_lookahead = 0, a join with a predicate on each of two tables) it evaluates inline waves of
+// max(k, ai_concurrency) new distinct reps, re-checking the LIMIT after each: a wave fills the request pool once,
+// and the next wave is asked only if the passers so far are fewer than k (a 5 x concurrency wave would evaluate
+// 100 reps to find 5 passers).
 // Without a LIMIT the scalar path folds 5 x concurrency reps per wave and the node path has no floor:
 // every distinct input is dispatched as soon as it is known.
 static idx_t AIRegionWaveSize(int64_t limit) {
@@ -120,6 +126,7 @@ public:
 		if (stream.is_node) {
 			stream.leaf = make_uniq<AILeafRegionState>(context, fn, child_types, op.limit, op.limit_distinct_cols);
 			stream.leaf->under_limit = op.under_limit;
+			stream.leaf->above_join = op.above_join;
 		} else {
 			stream.map = make_uniq<AISQLMapChunk>(context, child_types, AIDedupKeyCols(fn));
 		}
@@ -278,7 +285,7 @@ SinkCombineResultType PhysicalAIRegion::Combine(ExecutionContext &context, Opera
 	auto &lstate = input.local_state.Cast<AIRegionLocalSinkState>();
 	// Calls in flight keep running across the change of owner: the pool is held by pointer and its units
 	// touch only their own copies, and the state itself is next touched by Finalize / the source, strictly
-	// after every Combine. (Under a LIMIT the waves are inline, so nothing is in flight anyway.)
+	// after every Combine.
 	lock_guard<mutex> guard(gstate.lock);
 	const idx_t start = gstate.buffer.Count();
 	gstate.buffer.Combine(lstate.buffer);

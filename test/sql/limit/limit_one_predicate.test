@@ -1,0 +1,463 @@
+# name: test/sql/limit/limit_one_predicate.test
+# description: A LIMIT over a single AI predicate is served by row: on one slot it asks exactly the rows up to the k-th passer, and with more slots it does not keep the pool busy with rows it is not expected to need
+# group: [limit]
+
+#              (a filter's only predicate under a LIMIT becomes a region of one leaf that takes the LIMIT. It
+#              used to stay a scalar call in the filter, which stopped at the k-th passer but kept every slot
+#              busy until then; through a DISTINCT it was a region asked in waves of max(k, ai_concurrency)
+#              inputs, and a row of a tuple that had already passed was asked all the same. Served by row, one
+#              slot asks the rows in input order up to the k-th passer and nothing else -- the fewest calls
+#              there are, computed below from every row's answer -- and a row whose tuple has passed on an
+#              earlier row is not asked. With more slots than rows are needed the region opens the rows it is
+#              expected to need, with a margin, and not the whole pool. The rows returned are the first k that
+#              pass in input order whatever the number of slots (limit_first_rows.test).)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE t AS SELECT i AS id, 'row ' || lpad(i::VARCHAR, 4, '0') AS x, 'g' || (i % 23) AS g FROM range(2000) r(i);
+
+# every text five times, and every fifth text NULL
+statement ok
+CREATE TABLE td AS SELECT i AS id, 'row ' || lpad((i % 400)::VARCHAR, 4, '0') AS x FROM range(2000) r(i);
+
+statement ok
+CREATE TABLE tn AS SELECT i AS id, CASE WHEN i % 5 = 0 THEN NULL ELSE 'row ' || lpad(i::VARCHAR, 4, '0') END AS x
+FROM range(2000) r(i);
+
+# what every row answers
+statement ok
+CREATE TABLE ref AS SELECT id, x, g, ai_filter('[p=10] rare? ' || x) AS rare, ai_filter('[p=90] common? ' || x) AS common FROM t;
+
+statement ok
+CREATE TABLE ref_d AS SELECT id, x, ai_filter('[p=10] rare? ' || x) AS rare FROM td;
+
+statement ok
+CREATE TABLE ref_n AS SELECT id, x, ai_filter('[p=10] rare? ' || x) AS rare FROM tn;
+
+statement ok
+CREATE TABLE calls (run VARCHAR, n BIGINT);
+
+# ---------------------------------------------------------------------------------------------------------
+# the plans
+# ---------------------------------------------------------------------------------------------------------
+query II
+EXPLAIN SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Limit Served: by row.*
+
+# a predicate wrapped around one call, and a comparison of a classification
+query II
+EXPLAIN SELECT x FROM t WHERE NOT ai_filter('[p=10] rare? ' || x) LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Limit Served: by row.*
+
+query II
+EXPLAIN SELECT x FROM t WHERE ai_classify('kind of ' || x, ['red', 'blue', 'green']) = 'red' LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Limit Served: by row.*
+
+# through a DISTINCT
+query II
+EXPLAIN SELECT DISTINCT g FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Distinct On.*Limit Served: by row.*
+
+# above a join, for a predicate on the pair
+statement ok
+CREATE TABLE a AS SELECT i AS k, 'item ' || i AS x FROM range(30) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT i AS h, i % 30 AS k, 'note ' || i AS y FROM range(90) r(i);
+
+query II
+EXPLAIN SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Limit Served: by row.*Cross Product.*
+
+# the parameter of a prepared statement is a constant when the statement is planned
+statement ok
+PREPARE limited AS SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT ?;
+
+query II
+EXPLAIN EXECUTE limited(5);
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Limit Served: by row.*
+
+# ai_leaf_lookahead = 0 keeps the waves, ai_limit = false the scalar call in the filter
+statement ok
+SET ai_leaf_lookahead = 0;
+
+query II
+EXPLAIN SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*
+
+query II
+EXPLAIN SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 5;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+statement ok
+RESET ai_leaf_lookahead;
+
+statement ok
+SET ai_limit = false;
+
+query II
+EXPLAIN SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 5;
+----
+physical_plan	<!REGEX>:(?s).*Ai Region.*
+
+statement ok
+RESET ai_limit;
+
+# ---------------------------------------------------------------------------------------------------------
+# one slot: the rows up to the k-th passer, and no other
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SET ai_concurrency = 1;
+
+foreach k 1 5 20
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort plain
+SELECT x FROM ref WHERE rare ORDER BY id LIMIT {k};
+----
+
+query I nosort plain
+SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT {k};
+----
+
+reset label plain
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT count(*) FROM ref WHERE id <= (SELECT max(id) FROM (SELECT id FROM ref WHERE rare ORDER BY id LIMIT {k})));
+----
+true
+
+endloop
+
+# texts that repeat are asked once: the distinct texts of the rows up to the k-th passing ROW
+foreach k 1 5 20
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort dups
+SELECT x FROM ref_d WHERE rare ORDER BY id LIMIT {k};
+----
+
+query I nosort dups
+SELECT x FROM td WHERE ai_filter('[p=10] rare? ' || x) LIMIT {k};
+----
+
+reset label dups
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT count(DISTINCT x) FROM ref_d WHERE id <= (SELECT max(id) FROM (SELECT id FROM ref_d WHERE rare ORDER BY id LIMIT {k})));
+----
+true
+
+endloop
+
+# a NULL text is no passer and no call
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort nulls
+SELECT id FROM ref_n WHERE rare ORDER BY id LIMIT 5;
+----
+
+query I nosort nulls
+SELECT id FROM tn WHERE ai_filter('[p=10] rare? ' || x) LIMIT 5;
+----
+
+reset label nulls
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT count(x) FROM ref_n WHERE id <= (SELECT max(id) FROM (SELECT id FROM ref_n WHERE rare ORDER BY id LIMIT 5)));
+----
+true
+
+# through a DISTINCT on another column: k groups, and a row of a group that has passed on an earlier row is
+# not asked. Asked are the rows up to the one that brings the k-th group, less those.
+foreach k 1 5 20
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I rowsort groups
+SELECT g FROM (SELECT g, min(id) AS first FROM ref WHERE rare GROUP BY g) ORDER BY first LIMIT {k};
+----
+
+query I rowsort groups
+SELECT DISTINCT g FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT {k};
+----
+
+reset label groups
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT count(*) FROM ref r
+        WHERE r.id <= (SELECT max(first) FROM (SELECT min(id) AS first FROM ref WHERE rare GROUP BY g ORDER BY first LIMIT {k}))
+          AND NOT EXISTS (SELECT 1 FROM ref e WHERE e.g = r.g AND e.rare AND e.id < r.id));
+----
+true
+
+endloop
+
+# more rows wanted than pass: every passer, every row asked
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query II
+SELECT count(*) = (SELECT count(*) FROM ref WHERE rare), count(*) BETWEEN 100 AND 400
+FROM (SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 1900);
+----
+true	true
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+2000
+
+# no row wanted: no call
+statement ok
+SELECT ai_usage_reset(), ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 0);
+----
+0
+
+query I
+SELECT coalesce(sum(llm_calls), 0) FROM ai_usage();
+----
+0
+
+# the waves and the scalar call return the same rows on one slot, for more calls
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE by_row AS SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 5;
+
+statement ok
+INSERT INTO calls SELECT 'by row', sum(llm_calls) FROM ai_usage();
+
+statement ok
+SET ai_leaf_lookahead = 0;
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE in_waves AS SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 5;
+
+statement ok
+INSERT INTO calls SELECT 'waves', sum(llm_calls) FROM ai_usage();
+
+statement ok
+RESET ai_leaf_lookahead;
+
+statement ok
+SET ai_limit = false;
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE as_written AS SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 5;
+
+statement ok
+INSERT INTO calls SELECT 'as written', sum(llm_calls) FROM ai_usage();
+
+statement ok
+RESET ai_limit;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM by_row EXCEPT ALL SELECT * FROM in_waves)),
+       (SELECT count(*) FROM (SELECT * FROM by_row EXCEPT ALL SELECT * FROM as_written));
+----
+0	0
+
+query II
+SELECT (SELECT n FROM calls WHERE run = 'by row') <= (SELECT n FROM calls WHERE run = 'waves'),
+       (SELECT n FROM calls WHERE run = 'by row') < (SELECT n FROM calls WHERE run = 'as written');
+----
+true	true
+
+# ---------------------------------------------------------------------------------------------------------
+# above a join: the pairs in the join's order up to the k-th passer
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE pair_rows AS SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) LIMIT 6;
+
+statement ok
+INSERT INTO calls SELECT 'pair, by row', sum(llm_calls) FROM ai_usage();
+
+statement ok
+CREATE TABLE pairs AS SELECT a.x, c.y, ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AS m FROM a, c;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE (x, y) IN (SELECT (x, y) FROM pairs WHERE m)) FROM pair_rows;
+----
+6	6
+
+# six passers at three in ten: some twenty pairs, far from the 2,700 there are
+query I
+SELECT (SELECT n FROM calls WHERE run = 'pair, by row') BETWEEN 6 AND 60;
+----
+true
+
+# a predicate on one table of an equi-join: the region is above the join and one answer decides every pair of
+# its row. Asked are the rows of that table up to the third that passes (17 here); the speculative copy of the
+# predicate below the join stands down under the LIMIT (it would ask all 30).
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE side_rows AS SELECT a.x, c.y FROM a JOIN c ON a.k = c.k WHERE ai_filter('[p=30] a ok? ' || a.x) LIMIT 3;
+
+statement ok
+INSERT INTO calls SELECT 'side, by row', sum(llm_calls) FROM ai_usage();
+
+statement ok
+CREATE TABLE sides AS SELECT a.x, ai_filter('[p=30] a ok? ' || a.x) AS ok FROM a;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE x IN (SELECT x FROM sides WHERE ok)) FROM side_rows;
+----
+3	3
+
+query I
+SELECT (SELECT n FROM calls WHERE run = 'side, by row') <= 22;
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# the region stops reading its input when the LIMIT is met
+# ---------------------------------------------------------------------------------------------------------
+#              (a sequence counts the rows the scan hands on: one vector of 2,048 of the 100,000, not the table)
+statement ok
+CREATE TABLE big AS SELECT i AS id, 'big row ' || i AS x FROM range(100000) r(i);
+
+statement ok
+CREATE SEQUENCE seen;
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+statement ok
+CREATE TABLE few AS SELECT x, n FROM (SELECT x, nextval('seen') AS n FROM big) WHERE ai_filter('[p=30] ok? ' || x) LIMIT 5;
+
+query I
+SELECT count(*) FROM few;
+----
+5
+
+query I
+SELECT currval('seen') <= 10000;
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# more slots than rows are needed
+# ---------------------------------------------------------------------------------------------------------
+#              (before the first answer nothing is known about the pass rate, and the region opens twenty rows
+#              for each row wanted: were every pass rate equally likely, that leaves one chance in twenty of a
+#              second round trip. The answers take 200 ms, so the first round is out before any of them lands:
+#              LIMIT 1 on 64 slots asks 20 rows and LIMIT 2 asks 40, where the pool kept busy asks 64. Nine rows
+#              in ten pass, the first rows are among those asked, and nothing follows.)
+statement ok
+SET ai_concurrency = 64;
+
+statement ok
+CREATE TABLE ts AS SELECT i AS id, 'slow row ' || i AS x FROM range(200) r(i);
+
+statement ok
+CREATE TABLE ref_s AS SELECT id, x, ai_filter('[sleep=200] [p=90] common? ' || x) AS common FROM ts;
+
+foreach k 1 2
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort slow_rows
+SELECT x FROM ref_s WHERE common ORDER BY id LIMIT {k};
+----
+
+query I nosort slow_rows
+SELECT x FROM ts WHERE ai_filter('[sleep=200] [p=90] common? ' || x) LIMIT {k};
+----
+
+reset label slow_rows
+
+# (not an equality: a machine that stalls while the round goes out sends the rest with the first answers in hand)
+query I
+SELECT sum(llm_calls) BETWEEN 10 * {k} AND 20 * {k} FROM ai_usage();
+----
+true
+
+endloop
+
+# twenty slots: one row in ten passes and five are wanted. The pool stays busy, and what was asked beyond the
+# rows up to the fifth passer is about a pool (0 to 24 in 150 runs under load: while one answer lags, the slots
+# that free up go to later rows; the bound leaves three pools)
+statement ok
+SET ai_concurrency = 20;
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort rare_five
+SELECT x FROM ref WHERE rare ORDER BY id LIMIT 5;
+----
+
+query I nosort rare_five
+SELECT x FROM t WHERE ai_filter('[p=10] rare? ' || x) LIMIT 5;
+----
+
+reset label rare_five
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) BETWEEN
+       (SELECT count(*) FROM ref WHERE id <= (SELECT max(id) FROM (SELECT id FROM ref WHERE rare ORDER BY id LIMIT 5)))
+   AND (SELECT count(*) FROM ref WHERE id <= (SELECT max(id) FROM (SELECT id FROM ref WHERE rare ORDER BY id LIMIT 5))) + 60;
+----
+true
+
+# a prepared LIMIT
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort prepared
+SELECT x FROM ref WHERE rare ORDER BY id LIMIT 7;
+----
+
+query I nosort prepared
+EXECUTE limited(7);
+----
+
+reset label prepared
+
+statement ok
+RESET ai_concurrency;
+
+statement ok
+CALL ai_mock_stop();
