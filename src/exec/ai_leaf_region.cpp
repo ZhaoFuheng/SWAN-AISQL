@@ -10,6 +10,7 @@
 #include "optimizer/ai_filter_tree_build.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <cmath>
 #include <cstdlib>
 #include <chrono>
@@ -530,22 +531,34 @@ bool AILeafRegionState::RowOrder() const {
 //!     likely (the passers among m rows are then uniform on 0..m: fewer than k with probability k / (m + 1));
 //!   - once answers are in, the estimates still rest on few of them: LIMIT_MARGIN_START (2), falling to 1 over
 //!     the region's first LIMIT_MARGIN_ANSWERS (10) answers;
-//!   - luck, which weighs most when few rows are missing: 1 + 1 / sqrt(rows missing), so 2 for the last row,
-//!     1.5 with four missing, 1.2 with twenty-five. This one never fades: every query ends with one row missing,
-//!     and the gate only acts once the need is small against the pool.
+//!   - luck, which weighs most when few rows are missing: 1 + 0.5 / sqrt(rows missing), so 1.5 for the last
+//!     row, 1.25 with four missing, 1.1 with twenty-five. This one never fades: every query ends with one row
+//!     missing, and the gate only acts once the need is small against the pool. The weight was 1 until
+//!     2026-12-03 (2 for the last row): measured then on the recorded answers of 64 predicates of the five
+//!     benchmarks, each in six row orders under LIMIT 1, 3, 5, 10 and 20 (the 1,758 of those 1,920 queries
+//!     whose predicate has that many passers; aisql-bench/_distlimit_20261203/policy_grid.py, a model that asks
+//!     the engine's calls), half the weight asks 1.3 % fewer calls and none 3.2 % fewer at the same mean statement
+//!     time; with none, 6 % of the queries end more than a tenth later (and 8 % a tenth sooner), with half 3 %.
+//!     Under ten other conditions (response times unrelated to the answer, a cache answering most calls at
+//!     once, long inputs, stalled calls, even response times, passers early or late in the input, 4 and 64
+//!     slots: stress_grid.py) half the weight costs 0.9 % of the time at worst. Where the margin starts
+//!     (2, 1.5 or 1) changes nothing: the first round fills the pool before any answer.
 //! Measured on the mock (aisql-bench/_limit_20261202/cold_start.py: one predicate at 5 / 20 / 50 / 90 % and six
 //! pairs of predicates, LIMIT 1 / 2 / 5 / 20, 20 slots, answers of 30 to 90 ms, 20 draws each, runs paired by
 //! draw). One predicate, calls / statement ms / share of runs more than half an answer slower than the scalar
 //! call in the filter this replaces: that filter 68.2 / 272; no gate 68.2 / 269 / 0 %; a cold margin of 2
 //! 60.0 / 271 / 22 %; of 5 62.2 / 258 / 9 %; of 10 63.7 / 252 / 4 %. On 64 slots the cold margin of 10 is as
 //! fast as filling the pool and asks half the calls at LIMIT 1 and 2. Two predicates: no gate 86.9 calls / 335 ms,
-//! this rule 77.5 / 325.
+//! this rule 77.5 / 325. (All of that with the luck term at weight 1, as it was when the cold margin was chosen.
+//! With the present weight the same grid reads: one predicate 63.1 calls / 243 ms against that filter's 68.2 /
+//! 261 in the same run; two predicates 75.2 / 309 against 87.0 / 321 with no gate.)
 //! The statement time counts, not the time the k-th row is known: the region waits for every call in flight
 //! when it stops, so a call sent just before the last answer costs a round trip of its own.
 //! AI_LIMIT_NEED = m overrides the rule with a fixed margin for experiments (0 = no gate, every slot stays busy).
 static constexpr double LIMIT_MARGIN_COLD = 10.0;
 static constexpr double LIMIT_MARGIN_START = 2.0;
 static constexpr double LIMIT_MARGIN_ANSWERS = 10.0;
+static constexpr double LIMIT_MARGIN_LUCK = 0.5;
 static double LimitNeedMargin(double missing, double answers) {
 	static const double fixed = [] {
 		const char *env = std::getenv("AI_LIMIT_NEED");
@@ -554,12 +567,159 @@ static double LimitNeedMargin(double missing, double answers) {
 	if (fixed >= 0.0) {
 		return fixed;
 	}
-	const double learning =
-	    answers == 0.0
-	        ? LIMIT_MARGIN_COLD
-	        : MaxValue<double>(1.0, LIMIT_MARGIN_START - (LIMIT_MARGIN_START - 1.0) * answers / LIMIT_MARGIN_ANSWERS);
-	const double luck = 1.0 + 1.0 / std::sqrt(MaxValue<double>(missing, 1.0));
+	// For experiments: AI_LIMIT_START = the margin after the first answer, falling to 1 over the next ones
+	// (default 2); AI_LIMIT_LUCK = the weight of luck, c in 1 + c / sqrt(missing) (default 0.5, 0 = none).
+	static const double start = [] {
+		const char *env = std::getenv("AI_LIMIT_START");
+		return env ? MaxValue<double>(std::atof(env), 1.0) : LIMIT_MARGIN_START;
+	}();
+	static const double floor_c = [] {
+		const char *env = std::getenv("AI_LIMIT_LUCK");
+		return env ? MaxValue<double>(std::atof(env), 0.0) : LIMIT_MARGIN_LUCK;
+	}();
+	const double learning = answers == 0.0
+	                            ? LIMIT_MARGIN_COLD
+	                            : MaxValue<double>(1.0, start - (start - 1.0) * answers / LIMIT_MARGIN_ANSWERS);
+	const double luck = 1.0 + floor_c / std::sqrt(MaxValue<double>(missing, 1.0));
 	return MaxValue<double>(learning, luck);
+}
+
+//! A slow call counts as a passer (a region of one plain ai_filter): a call that has been running for more than
+//! LIMIT_SLOW_FROM and at most LIMIT_SLOW_UPTO times the median response time of the latest answers (five at
+//! least) has its rows taken off the count of rows missing, and with nothing missing beyond such calls the rows
+//! after them wait.
+//! Why: a model that reasons before it answers reasons longer before it affirms. In the recorded answers of
+//! the benchmarks the response time follows the completion tokens (correlation 0.85 to 0.93), the slowest
+//! tenth of the answers is true twice as often as the rest, and where few rows pass the true ones take twice
+//! as long (SWAN 2.0 superhero-18: 200 completion tokens against 55). The row that completes a LIMIT is
+//! therefore often the slow call in flight, and every row sent while it is out is asked for nothing. Measured
+//! on the engine, SWAN 2.0's eight DISTINCT + LIMIT questions at the recorded pace: this rule alone 468 calls
+//! in 50.3 s where the gate without it asked 494 in 52.9 s (superhero-27 75 for 90, superhero-18 109 for 121);
+//! with the luck term halved as well, 453 in 50.8 s.
+//! Why bounded: without the upper factor a call counts for as long as it is out, and wherever slow answers are
+//! common for reasons of their own -- a cache that answers most calls at once (the median is then the
+//! cache's), long inputs, stalled calls -- the pool shrinks to the rows missing: 30 %, 16 % and 12 % more
+//! statement time in a model of those three (aisql-bench/_distlimit_20261203/stress_grid.py). So a call counts
+//! for one median at most (from 1.5 to 2.5), and rows are held back on slow calls for LIMIT_SLOW_HOLD medians
+//! at a stretch at most: after that the calls behind the hold count no more, so that slow calls following one
+//! another cannot keep the pool shut. When either time runs out the region looks at the held rows again,
+//! answer or no answer (late_until). With both bounds the model's worst case is 3 % (long inputs), and the
+//! benchmark's questions ask the same calls, their slow passers landing inside 2.5 medians.
+//! Three more limits keep the rule to what it was measured for. It applies to a region of one plain ai_filter
+//! (SlowRule): a negated or wrapped call, or a comparison of a classification or a score, passes on another
+//! answer than "true". The rows a slow call would bring are what counts -- several where one text serves
+//! several rows, distinct tuples not yet in the answer under a DISTINCT. And the response time is the worker's
+//! (AIAsyncDispatcher::Landed::seconds, Running): the wait for a free worker is no part of it; the wait for
+//! the process-wide chat gate still is, when several operators share the gate.
+//! For experiments: AI_LIMIT_SLOW = the lower factor (0 = the rule off), AI_LIMIT_SLOW_UPTO = the upper one
+//! (0 = no upper bound; below the lower factor it is taken as the lower factor, an empty window).
+static constexpr double LIMIT_SLOW_FROM = 1.5;
+static constexpr double LIMIT_SLOW_UPTO = 2.5;
+static constexpr double LIMIT_SLOW_HOLD = 1.5;
+static constexpr idx_t LIMIT_SLOW_ANSWERS = 5;   //! answers before a median is believed
+static constexpr idx_t LIMIT_SLOW_HISTORY = 255; //! the latest answers the median is taken over
+static double LimitSlowFactor() {
+	static const double factor = [] {
+		const char *env = std::getenv("AI_LIMIT_SLOW");
+		return env ? std::atof(env) : LIMIT_SLOW_FROM;
+	}();
+	return factor;
+}
+static double LimitSlowUpto() {
+	static const double factor = [] {
+		const char *env = std::getenv("AI_LIMIT_SLOW_UPTO");
+		return env ? std::atof(env) : LIMIT_SLOW_UPTO;
+	}();
+	return factor;
+}
+
+bool AILeafRegionState::SlowRule() const {
+	if (slow_rule < 0) {
+		slow_rule = n == 1 && tree && tree->type == AIFilterTreeType::LEAF && evaluator->PlainFilter(0) ? 1 : 0;
+	}
+	return slow_rule == 1;
+}
+
+void AILeafRegionState::RecordAnswerTime(double seconds) {
+	if (answer_times.size() < LIMIT_SLOW_HISTORY) {
+		answer_times.push_back(seconds);
+	} else {
+		answer_times[answer_count % LIMIT_SLOW_HISTORY] = seconds;
+	}
+	answer_count++;
+}
+
+void AILeafRegionState::LateBefore(uint32_t row, const std::unordered_map<idx_t, double> &ages, double &late,
+                                   double &late_expect, double &until) {
+	late = 0.0;
+	late_expect = 0.0;
+	until = -1.0;
+	const double factor = LimitSlowFactor();
+	if (factor <= 0.0 || ages.empty() || answer_count < LIMIT_SLOW_ANSWERS || !SlowRule()) {
+		return;
+	}
+	if (answer_median_of != answer_count) {
+		vector<double> times = answer_times; // LIMIT_SLOW_HISTORY values at most
+		const auto mid = times.begin() + NumericCast<int64_t>(times.size() / 2);
+		std::nth_element(times.begin(), mid, times.end());
+		answer_median = *mid;
+		answer_median_of = answer_count;
+	}
+	const double limit_age = factor * answer_median;
+	const double upto = LimitSlowUpto();
+	const double top_age =
+	    upto > 0.0 ? MaxValue<double>(upto, factor) * answer_median : std::numeric_limits<double>::infinity();
+	const double now = TraceSeconds();
+	// A hold on slow calls has lasted its median: the calls behind it have had their time and count no more.
+	const double hold_end = late_hold_since < 0.0 ? -1.0 : late_hold_since + LIMIT_SLOW_HOLD * answer_median;
+	const bool spent = hold_end >= 0.0 && now > hold_end;
+	std::unordered_set<uint32_t> tuples; // under a DISTINCT: the tuples the slow calls would add
+	for (auto &entry : inflight_reps) {
+		auto &rep = leaves[entry.first].reps[entry.second];
+		if (rep.first_row >= row || rep.late_spent) {
+			continue;
+		}
+		const auto running = ages.find((static_cast<idx_t>(entry.first) << 32) | entry.second);
+		if (running == ages.end()) {
+			continue; // not picked up by a worker yet: no response time to speak of
+		}
+		const double age = running->second;
+		if (age <= limit_age || age > top_age) {
+			continue;
+		}
+		if (spent) {
+			rep.late_spent = true;
+			continue;
+		}
+		// the rows before `row` that pass if this call answers true
+		double brings = 0.0;
+		for (const auto waiter : rep.waiters) {
+			if (waiter >= row) {
+				continue;
+			}
+			if (distinct_cols.empty()) {
+				brings += 1.0;
+			} else if (passed_keys.count(row_dkey[waiter]) == 0 && tuples.insert(row_dkey[waiter]).second) {
+				brings += 1.0;
+			}
+		}
+		if (brings <= 0.0) {
+			continue; // nothing it could add: its tuples are in the answer already
+		}
+		late += brings;
+		late_expect += rep.expect;
+		const double ends = now + (top_age - age);
+		if (upto > 0.0 && (until < 0.0 || ends < until)) {
+			until = ends;
+		}
+	}
+	if (late > 0.0) {
+		// the hold itself ends a median after it began (it begins now if nothing is held yet)
+		const double cap = (late_hold_since < 0.0 ? now : late_hold_since) + LIMIT_SLOW_HOLD * answer_median;
+		if (until < 0.0 || cap < until) {
+			until = cap;
+		}
+	}
 }
 
 double AILeafRegionState::ExpectBefore(uint32_t row) const {
@@ -690,6 +850,8 @@ void AILeafRegionState::SubmitRep(idx_t l, uint32_t rep_id) {
 	async_inflight[l]++;
 	if (LimitByRow()) {
 		rep.expect = 0.0;
+		rep.late_spent = false;
+		late_hold_since = -1.0; // a call goes out: whatever was held back on slow calls is no longer
 		rep.first_row = rep.waiters.empty() ? 0 : *std::min_element(rep.waiters.begin(), rep.waiters.end());
 		if (distinct_cols.empty()) {
 			for (const auto row : rep.waiters) {
@@ -748,6 +910,16 @@ void AILeafRegionState::DispatchBounded(idx_t cap) {
 	const bool row_order = ServeByRow();
 	const bool by_limit = LimitByRow();
 	need_gated = false;
+	late_until = -1.0;
+	// the calls a worker is running, and for how long (LateBefore): once per pass
+	std::unordered_map<idx_t, double> ages;
+	if (by_limit && dispatcher && SlowRule() && LimitSlowFactor() > 0.0) {
+		vector<std::pair<idx_t, double>> running;
+		dispatcher->Running(running);
+		for (auto &entry : running) {
+			ages.emplace(entry.first, entry.second);
+		}
+	}
 	double answers = 0.0; // valid answers this region has seen: what its estimates rest on
 	for (idx_t k = 0; k < n; k++) {
 		answers += static_cast<double>(observed_n[k]);
@@ -839,17 +1011,43 @@ void AILeafRegionState::DispatchBounded(idx_t cap) {
 					break;
 				}
 				const double need = static_cast<double>(limit - known);
+				// The calls out for long count as passers (LateBefore); with nothing missing beyond them the
+				// row waits for their answers, for LIMIT_SLOW_HOLD medians at a stretch at most.
+				double late = 0.0, late_expect = 0.0, until = -1.0;
+				LateBefore(first, ages, late, late_expect, until);
+				const double need_left = need - late;
+				if (late > 0.0 && need_left <= 0.0) {
+					late_until = until;
+					if (late_hold_since < 0.0) {
+						late_hold_since = TraceSeconds();
+					}
+					if (LimitTrace()) {
+						fprintf(stderr,
+						        "[limit] %.3fs hold   row %u leaf %llu and the rows after it: %.0f missing, %.0f "
+						        "row(s) behind calls out for long count as passers\n",
+						        TraceSeconds(), first, (unsigned long long)l, need, late);
+					}
+					need_gated = true;
+					break;
+				}
 				if (static_cast<double>(open_rows) >= need) {
-					const double before = ExpectBefore(first);
-					const double margin = LimitNeedMargin(need, answers);
-					if (margin > 0.0 && before >= need * margin) {
+					const double before = ExpectBefore(first) - late_expect;
+					const double margin = LimitNeedMargin(need_left, answers);
+					if (margin > 0.0 && before >= need_left * margin) {
 						if (LimitTrace()) {
 							fprintf(stderr,
 							        "[limit] %.3fs hold   row %u leaf %llu and the rows after it: %.2f expected in "
 							        "flight >= %.2f (%.0f missing x %.2f)\n",
-							        TraceSeconds(), first, (unsigned long long)l, before, need * margin, need, margin);
+							        TraceSeconds(), first, (unsigned long long)l, before, need_left * margin, need_left,
+							        margin);
 						}
 						need_gated = true;
+						if (late > 0.0) {
+							late_until = until; // slow calls counted: look again when the first stops counting
+							if (late_hold_since < 0.0) {
+								late_hold_since = TraceSeconds();
+							}
+						}
 						break;
 					}
 				}
@@ -868,6 +1066,9 @@ void AILeafRegionState::DispatchBounded(idx_t cap) {
 		}
 	}
 	if (by_limit) {
+		if (late_until < 0.0) {
+			late_hold_since = -1.0; // nothing is held back on a slow call (any more)
+		}
 		// every pending rep is in row_queue; what stayed there is held back on purpose
 		for (idx_t l = 0; l < n; l++) {
 			auto &pending = leaves[l].pending;
@@ -1026,6 +1227,9 @@ void AILeafRegionState::ReapLanded() {
 		// wave path records it, so the row's tree evaluates with an unknown there.
 		const bool valid = !g.value.IsNull();
 		ApplyVerdict(l, rep_id, valid && BooleanValue::Get(g.value), valid);
+		if (limit >= 0) {
+			RecordAnswerTime(g.seconds); // as its worker measured it (LateBefore)
+		}
 		auto &rep = leaves[l].reps[rep_id];
 		if (LimitByRow() && LimitTrace()) {
 			fprintf(stderr, "[limit] %.3fs answer leaf %llu for row %u%s: %s\n", TraceSeconds(), (unsigned long long)l,
@@ -1146,6 +1350,17 @@ bool AILeafRegionState::PumpLimit(bool final) {
 		}
 		if (!final && !need_gated && waiting < cap) {
 			return false; // less than a pool's worth of calls is ready behind the ones in flight: take more input
+		}
+		if (need_gated && late_until >= 0.0) {
+			// The rows that wait are held back by a slow call counted as a passer: it counts for a bounded
+			// time, so they are looked at again then, whether or not an answer has landed (without this a
+			// drained pool would wait for the slow call itself, however long it takes).
+			const double left = late_until - TraceSeconds();
+			if (left > 0.0) {
+				t_wait += dispatcher->WaitAny(left + 0.001);
+				waits++;
+			}
+			continue;
 		}
 		WaitAndReap(); // the pool is full, or the rows that wait are held back: the next answer decides
 	}

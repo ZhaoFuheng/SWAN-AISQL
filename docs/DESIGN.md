@@ -423,26 +423,55 @@ query in five then needs another round trip. The margin is the largest of three.
 nothing is known about the pass rates and the estimate of one pass in two is a placeholder: 10, which for one
 predicate opens twenty rows per row wanted and leaves about one chance in twenty of a second round trip if every
 pass rate were equally likely. Once answers are in: 2, falling to 1 over the region's first ten answers. And luck,
-which weighs most when few rows are missing: 1 + 1/sqrt(rows missing), so 2 for the last row and 1.2 with
+which weighs most when few rows are missing: 1 + 0.5/sqrt(rows missing), so 1.5 for the last row and 1.1 with
 twenty-five missing; this one does not fade, because every query ends with one row missing and the gate acts only
 once the need is small against the pool. What counts is the time of the statement, not the moment the k-th row is
 known: the region waits for every call in flight when it stops, so a call sent just before the last answer costs a
 round trip of its own, and holding it back saves time as well as a call.
+
+The weight of luck was 1 at first (a margin of 2 for the last row). It was halved after a replay of recorded
+answers: 64 predicates of the five benchmarks with their recorded verdicts and response times, each in six random
+row orders under LIMIT 1, 3, 5, 10 and 20, in a model of the dispatch that asks exactly the engine's calls on the
+benchmark's own LIMIT queries. Half the weight asks 1.3 % fewer calls at the same mean statement time, and no luck
+term at all 3.2 % fewer, with twice as many queries ending a tenth later. Where the margin starts after the first
+answer (2, 1.5 or 1) changes nothing at any pool size, because the first round has filled the pool by then. Against
+a pool that is always full the gate saves 6.7 % of the calls and 5 % of the time; main's waves ask 5.6 % fewer
+calls than the gate and take 29 % longer.
+
+*A slow call counts as a passer* (a region of one plain `ai_filter`). A model that reasons before it answers
+reasons longer before it affirms: in the recorded answers the response time follows the completion tokens
+(correlation 0.85 to 0.93), the slowest tenth of the answers is true twice as often as the rest, and where few
+rows pass, the true answers take twice as long. The row that completes a LIMIT is therefore often the slow call in
+flight, and every row sent while it is out is asked for nothing. So a call that has been running for more than 1.5
+and at most 2.5 times the median response time of the latest answers has its rows taken off the count of rows
+missing (several rows where one text serves several, distinct tuples not yet in the answer under a DISTINCT), and
+with nothing missing beyond such calls the rows after them wait. Two bounds keep the rule safe where slow answers
+are common for reasons of their own -- a cache that answers most calls at once (the median is then the cache's),
+long inputs, stalled calls: a call counts for one median at most, and rows are held back on slow calls for 1.5
+medians at a stretch at most, after which the calls behind the hold count no more; when either time runs out the
+region looks at the held rows again whether or not an answer has landed. Without the bounds the rule shrinks the
+pool to the rows missing and costs 30 %, 16 % and 12 % of the statement time in a model of those three; with them
+the worst of eleven modelled conditions is 3 %. The rule keeps to a plain `ai_filter` that is not negated: a
+negated or wrapped call, or a comparison of a classification or a score, passes on another answer than "true". On
+SWAN 2.0's eight DISTINCT + LIMIT questions the rule alone asks 468 calls in 50.3 s where the gate without it asked
+494 in 52.9 s; with the luck term halved as well, 453 in 50.8 s (main's waves: 440 in 57.9 s); the rows are the
+same. `test/sql/limit/limit_slow_call.test` pins both rules with answer times set per row.
 
 *One predicate.* `WHERE ai_filter(x) LIMIT k` used to keep the scalar call in the filter, which stopped at the k-th
 passer with every slot busy until then; through a DISTINCT it was a region in waves of max(k, `ai_concurrency`)
 inputs. It is now a region of one predicate served like the others (a negated call and a comparison of one call
 included). On one slot it asks the rows up to the k-th passer and nothing else. Measured on the mock (twenty slots,
 answers of 30 to 90 ms, pass rates of 5, 20, 50 and 90 %, LIMIT 1, 2, 5 and 20, twenty draws each, runs paired by
-draw): the scalar call in the filter 68.2 calls and 272 ms a query; the region 63.7 and 252 ms, more than half an
-answer slower in 4 % of the runs and faster in 38 %. A cold margin of 2 instead of 10 asks 60.0 calls and is slower
-than the filter in 22 % of the runs (39 % at LIMIT 1 and 2): four rows opened for one wanted are too few when one
-row in twenty passes. On 64 slots the cold margin of 10 is as fast as filling the pool and asks half the calls at
-LIMIT 1 and 2.
+draw): the scalar call in the filter 68.2 calls and 261 ms a query; the region 63.1 and 243 ms, more than half an
+answer slower in 5 % of the runs and faster in 36 %. The cold margin was chosen on the same grid with the luck term
+still at full weight: a cold margin of 2 instead of 10 asked 60.0 calls where 10 asked 63.7, and was slower than
+the filter in 22 % of the runs (39 % at LIMIT 1 and 2) where 10 was in 4 %: four rows opened for one wanted are too
+few when one row in twenty passes. On 64 slots the cold margin of 10 was as fast as filling the pool and asked half
+the calls at LIMIT 1 and 2.
 
-*Several predicates.* Same grid over six pairs of predicates: 86.9 calls and 335 ms a query with every slot kept
-busy, 77.5 and 325 ms with the gate. Against the waves, ten workloads of two and three predicates, five draws,
-mean calls per query at twenty slots: LIMIT 1 101 -> 41, LIMIT 5 107 -> 69, LIMIT 20 226 -> 181, LIMIT 50 565 -> 410
+*Several predicates.* Same grid over six pairs of predicates: 87.0 calls and 321 ms a query with every slot kept
+busy, 75.2 and 309 ms with the gate. Against the waves, ten workloads of two and three predicates, five draws,
+mean calls per query at twenty slots: LIMIT 1 101 -> 38, LIMIT 5 107 -> 66, LIMIT 20 226 -> 180, LIMIT 50 565 -> 407
 (one slot: 20 -> 10, 56 -> 44, 226 -> 163, 565 -> 401). With one answer in ten ten times slower a LIMIT 20 takes
 2.3 s instead of 8.3 s; handing on the first k rows to answer instead of the first k rows took 1.7 s there, and the
 0.6 s is the wait for a slow answer that precedes the k-th passer. One shape keeps the waves: above a join

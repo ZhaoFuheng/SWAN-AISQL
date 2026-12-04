@@ -3610,6 +3610,14 @@ char AILeafUnitEvaluator::LeafKind(idx_t leaf) const {
 	return leaf < impl->metas.size() ? impl->metas[leaf].kind : 'F';
 }
 
+bool AILeafUnitEvaluator::PlainFilter(idx_t leaf) const {
+	if (leaf >= impl->metas.size()) {
+		return true; // no meta: every leaf is an ai_filter
+	}
+	auto &m = impl->metas[leaf];
+	return m.kind == 'F' && m.op == 0 && !m.wrapper;
+}
+
 AITriState AILeafUnitEvaluator::NullOutcome(ClientContext &context, idx_t leaf) const {
 	if (leaf >= impl->metas.size()) {
 		return AITriState::TRI_NULL;

@@ -142,10 +142,11 @@ private:
 		uint32_t hint_row = 0;
 		bool has_hint_row = false;
 		bool async_inflight = false; //! submitted to the async dispatcher and not yet landed
-		double expect = 0.0;    //! LIMIT by row: the passers expected of the rows that waited when it was submitted
-		uint32_t first_row = 0; //! LIMIT by row: the earliest of those rows
-		uint32_t redecided = 0; //! the DispatchBounded call that last re-decided its waiters
-		uint32_t kept = 0;      //! row order: the DispatchBounded call that last kept it in its pending list
+		double expect = 0.0;     //! LIMIT by row: the passers expected of the rows that waited when it was submitted
+		uint32_t first_row = 0;  //! LIMIT by row: the earliest of those rows
+		bool late_spent = false; //! LIMIT by row: it has counted as a passer for as long as a slow call may
+		uint32_t redecided = 0;  //! the DispatchBounded call that last re-decided its waiters
+		uint32_t kept = 0;       //! row order: the DispatchBounded call that last kept it in its pending list
 	};
 	struct Leaf {
 		vector<idx_t> key_cols;
@@ -229,6 +230,34 @@ private:
 	double ExpectBefore(uint32_t row) const;
 	//! LimitByRow: the calls in flight, as (leaf, rep).
 	vector<std::pair<idx_t, uint32_t>> inflight_reps;
+	//! LimitByRow, a region of one plain ai_filter (SlowRule): the calls in flight for rows before `row` that
+	//! have been running for more than 1.5 and at most 2.5 times the median response time of the latest
+	//! answers. The rows such a call would bring if it answers true count as passers (`late`; distinct tuples
+	//! not yet in the answer under a DISTINCT), and what it was expected to bring leaves the sum
+	//! (`late_expect`): a slow answer is the model reasoning longer, which it does before it affirms. `ages`
+	//! is the dispatcher's list of running calls; `until` is when the first of them stops counting
+	//! (TraceSeconds; negative if none). See LimitSlowFactor.
+	void LateBefore(uint32_t row, const std::unordered_map<idx_t, double> &ages, double &late, double &late_expect,
+	                double &until);
+	//! The slow-call rule applies: one leaf, a plain ai_filter, not negated. A negated or wrapped call, a
+	//! comparison of a classification or a score passes on another answer than "true", and a slow answer says
+	//! nothing about it (-1 = not worked out yet).
+	bool SlowRule() const;
+	mutable int8_t slow_rule = -1;
+	//! The response times of the latest answers (a ring), as the workers measured them, and their median.
+	vector<double> answer_times;
+	idx_t answer_count = 0;
+	double answer_median = 0.0;
+	idx_t answer_median_of = 0;
+	void RecordAnswerTime(double seconds);
+	//! The last DispatchBounded held a call back with slow calls counted as passers: the moment (TraceSeconds)
+	//! the first of them stops counting, when the held rows are looked at again even if no answer has landed.
+	//! Negative: no such moment.
+	double late_until = -1.0;
+	//! Since when (TraceSeconds) calls have been held back on slow calls without one being sent; negative:
+	//! not held. Such a hold lasts one median response time at most, after which the slow calls that caused it
+	//! no longer count (Rep::late_spent).
+	double late_hold_since = -1.0;
 	//! LimitByRow: the last DispatchBounded held a call back: the calls in flight for the rows before it are
 	//! expected to bring the passers still missing (the gate), or k passers are already known before it.
 	bool need_gated = false;
