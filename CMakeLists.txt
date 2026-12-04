@@ -53,6 +53,15 @@ set(EXTENSION_SOURCES
 # (src/include/ai_httplib.hpp). Without it the build is http-only and https
 # endpoints go through the local proxies in serve/.
 set(OPENSSL_USE_STATIC_LIBS TRUE)
+# An OpenSSL the build was pointed at (OPENSSL_ROOT_DIR, vcpkg) is taken as
+# given. One that is only found is linked once before it is used, see below.
+set(AISQL_OPENSSL_GIVEN FALSE)
+if(DEFINED OPENSSL_ROOT_DIR
+   OR DEFINED ENV{OPENSSL_ROOT_DIR}
+   OR VCPKG_TOOLCHAIN
+   OR VCPKG_BUILD)
+  set(AISQL_OPENSSL_GIVEN TRUE)
+endif()
 if(EMSCRIPTEN)
   set(OPENSSL_FOUND FALSE) # no sockets in WebAssembly anyway
 elseif(
@@ -69,6 +78,37 @@ endif()
 if(NOT EMSCRIPTEN)
   find_package(OpenSSL)
 endif()
+# On a Mac a Homebrew built for the other architecture (an Intel Homebrew under
+# /usr/local on Apple silicon, or the reverse when cross-compiling) is found
+# like any other, and the build then fails at the very end, when the extension
+# is linked, with every SSL symbol undefined. Link a two-line program first and
+# build the http-only client if that fails.
+if(OPENSSL_FOUND
+   AND APPLE
+   AND NOT AISQL_OPENSSL_GIVEN)
+  include(CheckCXXSourceCompiles)
+  find_library(COREFOUNDATION_FRAMEWORK CoreFoundation)
+  find_library(SECURITY_FRAMEWORK Security)
+  set(CMAKE_REQUIRED_INCLUDES ${OPENSSL_INCLUDE_DIR})
+  set(CMAKE_REQUIRED_LIBRARIES ${OPENSSL_LIBRARIES} ${COREFOUNDATION_FRAMEWORK}
+                               ${SECURITY_FRAMEWORK})
+  # the answer is cached: one per library and target architecture
+  string(MD5 AISQL_OPENSSL_KEY
+             "${OPENSSL_LIBRARIES};${CMAKE_OSX_ARCHITECTURES}")
+  check_cxx_source_compiles(
+    "#include <openssl/ssl.h>
+int main() { return OPENSSL_init_ssl(0, nullptr) == 1 ? 0 : 1; }"
+    AISQL_OPENSSL_LINKS_${AISQL_OPENSSL_KEY})
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_LIBRARIES)
+  if(NOT AISQL_OPENSSL_LINKS_${AISQL_OPENSSL_KEY})
+    message(
+      STATUS
+        "aisql: the OpenSSL in ${OPENSSL_INCLUDE_DIR} does not link into this build (built for another architecture?); OPENSSL_ROOT_DIR selects another one"
+    )
+    set(OPENSSL_FOUND FALSE)
+  endif()
+endif()
 if(OPENSSL_FOUND)
   message(STATUS "aisql: TLS client enabled (OpenSSL ${OPENSSL_VERSION})")
   add_compile_definitions(AISQL_TLS=1)
@@ -76,7 +116,7 @@ if(OPENSSL_FOUND)
 else()
   message(
     STATUS
-      "aisql: OpenSSL not found, http-only client (https endpoints need the local proxy)"
+      "aisql: no usable OpenSSL, http-only client (https endpoints need the local proxy)"
   )
 endif()
 
