@@ -103,7 +103,7 @@ def measure(sql, extra=None):
     script = (f"{SETUP}CREATE TEMP TABLE r AS {sql};\n"
               "SELECT coalesce(string_agg(s, '|' ORDER BY s), '') FROM (SELECT r::VARCHAR AS s FROM r) q;\n"
               "SELECT count(*) FROM r;\n"
-              "SELECT coalesce(sum(llm_calls),0)-coalesce(sum(embed_calls),0) FROM ai_usage();\n")
+              "SELECT coalesce(sum(llm_calls),0) FROM ai_usage();\n")
     rows, err = duck(script, extra)
     regbuf = sum(int(m.group(2)) for m in DBG.finditer(err))
     return {"sig": rows[0], "n": int(rows[1]), "calls": int(rows[2]), "regbuf": regbuf}

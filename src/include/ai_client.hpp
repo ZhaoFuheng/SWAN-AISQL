@@ -183,9 +183,10 @@ struct AIQueryUsage {
 	string query_text;          // the SQL text (from ClientContext::GetCurrentQuery)
 	string cache_scope;         // the local cache's per-query scope: a hash of the text (same text = same scope,
 	                            // across ai_usage_reset(); a different text never sees this query's entries)
-	uint64_t llm_calls = 0;     // actual requests sent to a model (chat + embed)
-	uint64_t embed_calls = 0;   // subset of llm_calls that were ai_embed requests (chat = llm_calls - embed_calls)
-	uint64_t embed_tokens = 0;  // subset of input_tokens/total_tokens from ai_embed requests
+	uint64_t llm_calls = 0;     // requests answered by the chat model (embedding requests are not in here)
+	uint64_t embed_calls = 0;   // requests answered by the embedding endpoint
+	uint64_t embed_tokens = 0;  // usage the embedding endpoint reported (the local server reports its input count);
+	                            // not part of input_tokens / total_tokens, which are the chat model's
 	uint64_t cache_hits = 0;    // inputs served from response cache / in-batch de-dup (no call)
 	uint64_t hedged_calls = 0;  // duplicate attempts fired past the p99 hedge deadline
 	uint64_t failed_calls = 0;  // requests that got no usable answer (transport error / non-2xx after retries): the AI

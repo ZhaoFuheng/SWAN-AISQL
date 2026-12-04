@@ -101,7 +101,7 @@ CREATE TABLE ref100 AS SELECT k FROM t
 WHERE ai_filter('[sleep=5] [p=70] is it a? '||k::VARCHAR) AND ai_filter('[sleep=5] [p=30] is it b? '||k::VARCHAR);
 
 statement ok
-CREATE TABLE calls100 AS SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT AS n FROM ai_usage();
+CREATE TABLE calls100 AS SELECT sum(llm_calls)::BIGINT AS n FROM ai_usage();
 
 statement ok
 SET ai_leaf_slice_rows = 20;
@@ -117,7 +117,7 @@ CREATE TABLE res20 AS SELECT k FROM t
 WHERE ai_filter('[sleep=5] [p=70] is it a? '||k::VARCHAR) AND ai_filter('[sleep=5] [p=30] is it b? '||k::VARCHAR);
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT + 20 < (SELECT n FROM calls100) FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT + 20 < (SELECT n FROM calls100) FROM ai_usage();
 ----
 true
 

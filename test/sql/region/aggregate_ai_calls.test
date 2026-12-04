@@ -81,7 +81,7 @@ SELECT count(*) FROM ((SELECT * FROM got_key EXCEPT SELECT * FROM ref_key) UNION
 
 # one call per distinct text, and no row waits on the local cache: the region folds the 6,000 rows first
 query II
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
 ----
 10	0
 
@@ -104,7 +104,7 @@ SELECT count(*) FROM ((SELECT * FROM got_filter EXCEPT SELECT * FROM ref_filter)
 0
 
 query II
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
 ----
 10	0
 
@@ -127,7 +127,7 @@ SELECT count(*) FROM ((SELECT * FROM got_case EXCEPT SELECT * FROM ref_case) UNI
 0
 
 query II
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
 ----
 10	0
 
@@ -146,7 +146,7 @@ SELECT count(*) FROM ((SELECT * FROM got_arg EXCEPT SELECT * FROM ref_arg) UNION
 0
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 
@@ -187,7 +187,7 @@ SELECT count(*) FROM ((SELECT * FROM got_join EXCEPT SELECT * FROM ref_join) UNI
 0
 
 query II
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
 ----
 10	0
 
@@ -209,7 +209,7 @@ SELECT count(*) FROM ((SELECT * FROM got_second_when EXCEPT SELECT * FROM ref_se
 
 # odd ids below 40 read 'thing 1', 'thing 3', ... 'thing 9': five distinct texts, not ten
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 5
 

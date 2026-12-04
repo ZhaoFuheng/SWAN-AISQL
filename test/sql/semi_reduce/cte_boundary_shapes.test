@@ -57,7 +57,7 @@ CREATE TABLE a_on AS WITH c AS (SELECT id, body FROM doc WHERE ai_filter('[p=60]
 SELECT c.id FROM c JOIN hot h ON h.id = c.id;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 
@@ -76,7 +76,7 @@ CREATE TABLE b_on AS WITH c AS (SELECT 'k_'||id::VARCHAR AS k, body FROM doc WHE
 SELECT c.k FROM c JOIN tag t ON t.key = c.k;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 
@@ -97,7 +97,7 @@ SELECT x.id FROM (SELECT c.id FROM c JOIN hot h ON h.id = c.id
                   UNION ALL SELECT c.id FROM c JOIN warm w ON w.id = c.id) x;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 16
 
@@ -117,7 +117,7 @@ SELECT x.id FROM (SELECT c.id FROM c JOIN hot h ON h.id = c.id
                   UNION ALL SELECT c.id FROM c) x;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 200
 
@@ -137,7 +137,7 @@ CREATE TABLE e_on AS WITH c AS (SELECT d.id, d.body FROM doc d JOIN hot h ON h.i
 SELECT c.id FROM c;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 
@@ -156,7 +156,7 @@ CREATE TABLE f_on AS WITH c AS (SELECT id, body FROM doc WHERE bucket = 3 AND ai
 SELECT a.id FROM c a JOIN c b ON b.id = a.id;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 20
 
@@ -175,7 +175,7 @@ CREATE TABLE g_on AS WITH c AS (SELECT id, body FROM doc WHERE ai_filter('[p=60]
 SELECT a.id FROM c a JOIN c b ON b.id = a.id;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 200
 

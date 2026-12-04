@@ -74,9 +74,9 @@ def measure_overhead():
 
 def run(where, reorder, overhead):
     # Metrics come from ai_usage() INSIDE the duckdb process (process-isolated), so a stray/orphaned
-    # process hitting the shared cache proxy can never contaminate the counts. Chat calls = total
-    # llm_calls minus embed_calls (embeddings are internal to ai_filter_with_embed); prompt tokens
-    # likewise subtract embed tokens. cost_usd is chat-only (CPU embeddings are $0).
+    # process hitting the shared cache proxy can never contaminate the counts. Chat calls = llm_calls and
+    # prompt tokens = input_tokens: the embedding requests ai_filter_with_embed makes are counted apart, in
+    # embed_calls / embed_tokens. cost_usd is chat-only (CPU embeddings are $0).
     q = f"SELECT id FROM {TABLE} WHERE {where}"
     script = (
         f"{LOAD}\n"
@@ -93,8 +93,8 @@ def run(where, reorder, overhead):
     u = next(r for r in rows if "llm_calls" in r)
     return {
         "n": int(res["n"]), "checksum": res["checksum"],
-        "chat_calls": int(u["llm_calls"]) - int(u["embed_calls"]),
-        "prompt_tokens": int(u["input_tokens"]) - int(u["embed_tokens"]),
+        "chat_calls": int(u["llm_calls"]),
+        "prompt_tokens": int(u["input_tokens"]),
         "completion_tokens": int(u["output_tokens"]),
         "cost_usd": float(u["cost_usd"]),
         "latency_s": max(0.0, wall - overhead),

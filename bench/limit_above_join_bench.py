@@ -26,7 +26,7 @@ condition, and two controls (k>=passing, top-K ORDER BY) that must early-stop no
 
 Correctness (per config): COMPLETENESS -- returned n == min(k, #full-join-output rows that qualify); and
 res is a subset of the un-limited output. A too-eager push shows up as n < min(k, full). Metrics via
-ai_usage(): chat_calls = llm_calls - embed_calls. Env: LAJ_DOCS (default 100)  BENCH_PROXY  BENCH_CONCURRENCY.
+ai_usage(): chat_calls = llm_calls. Env: LAJ_DOCS (default 100)  BENCH_PROXY  BENCH_CONCURRENCY.
 """
 import json
 import os
@@ -157,7 +157,7 @@ def run(body, k, env_extra, full_n, oh):
     n = int(next(r for r in rows if "n" in r)["n"])
     u = next(r for r in rows if "llm" in r)
     unsound = int(next(r for r in rows if "unsound" in r)["unsound"])
-    return {"n": n, "calls": int(u["llm"]) - int(u["emb"]), "cost": float(u["cost"]),
+    return {"n": n, "calls": int(u["llm"]), "cost": float(u["cost"]),
             "lat": max(0.0, wall - oh), "ok": unsound == 0 and n == min(k, full_n)}
 
 

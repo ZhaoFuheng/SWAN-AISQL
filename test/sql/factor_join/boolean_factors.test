@@ -304,7 +304,7 @@ true
 # 200 (c) + 200 (first leaf) + the second leaf on the cold units' 5%-failures and on the 5% of the rest: well under
 # the flat order's ~590
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT BETWEEN 400 AND 520 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT BETWEEN 400 AND 520 FROM ai_usage();
 ----
 true
 
@@ -323,7 +323,7 @@ WHERE (ai_filter('[p=5] a ' || x) OR ai_filter('[p=95] b (the longer prompt) ' |
 true
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT BETWEEN 560 AND 600 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT BETWEEN 560 AND 600 FROM ai_usage();
 ----
 true
 

@@ -36,7 +36,7 @@ CREATE TABLE got_one AS SELECT a.k, b.id FROM a JOIN b ON a.k = b.bid WHERE ai_f
 # ten distinct inputs, ten model calls, and nothing sent to the embedding endpoint (a lone predicate has
 # no order to plan, so the region embeds nothing either)
 query II
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(embed_calls)::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT, sum(embed_calls)::BIGINT FROM ai_usage();
 ----
 10	0
 
@@ -52,7 +52,7 @@ statement ok
 CREATE TABLE ref_one AS SELECT a.k, b.id FROM a JOIN b ON a.k = b.bid WHERE ai_filter('[p=50] keep? ' || a.x);
 
 query II
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(embed_calls)::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT, sum(embed_calls)::BIGINT FROM ai_usage();
 ----
 10	0
 

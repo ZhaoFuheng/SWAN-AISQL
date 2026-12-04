@@ -52,7 +52,7 @@ CREATE TABLE ref AS SELECT k FROM t
 WHERE ai_filter('[sleep=5] [p=70] is it a? '||k::VARCHAR) AND ai_filter('[sleep=5] [p=30] is it b? '||k::VARCHAR);
 
 statement ok
-CREATE TABLE calls_mlp AS SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT AS n FROM ai_usage();
+CREATE TABLE calls_mlp AS SELECT sum(llm_calls)::BIGINT AS n FROM ai_usage();
 
 # calibrated alone: the selective leaf is asked first once its pass rate shows
 statement ok
@@ -66,7 +66,7 @@ CREATE TABLE res_calibrated AS SELECT k FROM t
 WHERE ai_filter('[sleep=5] [p=70] is it a? '||k::VARCHAR) AND ai_filter('[sleep=5] [p=30] is it b? '||k::VARCHAR);
 
 query II
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT < 2700, (sum(llm_calls)-sum(embed_calls))::BIGINT < (SELECT n FROM calls_mlp) FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 2700, sum(llm_calls)::BIGINT < (SELECT n FROM calls_mlp) FROM ai_usage();
 ----
 true	true
 
@@ -91,7 +91,7 @@ CREATE TABLE res_lookahead AS SELECT k FROM t
 WHERE ai_filter('[sleep=5] [p=70] is it a? '||k::VARCHAR) AND ai_filter('[sleep=5] [p=30] is it b? '||k::VARCHAR);
 
 query II
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT < 2740, (sum(llm_calls)-sum(embed_calls))::BIGINT < (SELECT n FROM calls_mlp) FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 2740, sum(llm_calls)::BIGINT < (SELECT n FROM calls_mlp) FROM ai_usage();
 ----
 true	true
 

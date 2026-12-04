@@ -2301,11 +2301,10 @@ static bool DoEmbedBatchRequest(const AIConfig &config, const vector<string> &in
 	if (ok) {
 		std::lock_guard<std::mutex> lock(UsageMutex());
 		auto &record = UsageRecord(query_index);
-		record.llm_calls += 1;
-		record.embed_calls += 1; // so chat calls == llm_calls - embed_calls (process-isolated count)
-		record.input_tokens += total_tokens;
+		// an embedding request is counted in its own columns only: llm_calls and the token columns are the chat
+		// model's (until 0.3.2 they held both, and every reader subtracted embed_calls to get the model's calls)
+		record.embed_calls += 1;
 		record.embed_tokens += total_tokens;
-		record.total_tokens += total_tokens;
 	}
 	return ok;
 }

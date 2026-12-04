@@ -69,7 +69,7 @@ def run_sql(query):
         if os.path.exists(stale):
             os.remove(stale)
     script = ".bail on\n" + os.environ.get("SWAN_EXTRA_SET", "") + "\n" + (".mode json\n.once %s\n%s\n.once %s\n"
-              "SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT AS llm_calls, sum(cache_hits)::BIGINT AS cache_hits, "
+              "SELECT sum(llm_calls)::BIGINT AS llm_calls, sum(cache_hits)::BIGINT AS cache_hits, "
               "sum(input_tokens)::BIGINT AS input_tokens, sum(output_tokens)::BIGINT AS output_tokens, "
               "sum(reasoning_tokens)::BIGINT AS reasoning_tokens, sum(total_tokens)::BIGINT AS total_tokens, "
               "sum(cost_usd) AS cost_usd FROM ai_usage();\n" % (OUTF, query, USEF))

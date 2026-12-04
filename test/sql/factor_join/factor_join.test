@@ -28,7 +28,7 @@ SELECT count(*) FROM docs d, qs q WHERE ai_filter('does '||d.body||' answer '||q
 150
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 40
 
@@ -67,7 +67,7 @@ SELECT ai_usage_reset();
 
 # 3 x 2 = 6 distinct pairs evaluated; output rows = passing pairs x (3 dup left) x (5 dup right)
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT <= 6 FROM (
+SELECT sum(llm_calls)::BIGINT <= 6 FROM (
   SELECT count(*) FROM l2, r2 WHERE ai_filter('pair '||a||' '||b||'?')), ai_usage();
 ----
 true

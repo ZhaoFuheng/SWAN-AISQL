@@ -39,7 +39,7 @@ SELECT count(*) FROM t WHERE id IN ('m1','m2') AND ai_filter('[p=60] positive? '
 
 # only the 10 surviving rows reach the LLM leaves (was 3,218)
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 35
 
@@ -56,7 +56,7 @@ SELECT count(*) FROM t WHERE id IN ('m1','m2') AND ai_classify(txt, ['pos','neg'
 6
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 33
 
@@ -76,7 +76,7 @@ SELECT count(*) FROM t WHERE id IN ('m1','m2') AND ai_filter('[p=60] positive? '
 10
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 35
 

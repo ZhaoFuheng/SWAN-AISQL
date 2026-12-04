@@ -73,7 +73,7 @@ SELECT count(*), count(*) FILTER (WHERE (x, y) IN (SELECT (x, y) FROM full_both)
 # without the limit this DISTINCT asks every one of the 1,200 pairs; with it the evaluation stops a few waves
 # after the fifth row (some 25 calls here)
 query I
-SELECT (SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage()) < 600;
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()) < 600;
 ----
 true
 
@@ -179,7 +179,7 @@ SELECT count(*) FROM (SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] lm? 
 30
 
 statement ok
-CREATE TABLE full_calls AS SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT AS n FROM ai_usage();
+CREATE TABLE full_calls AS SELECT sum(llm_calls)::BIGINT AS n FROM ai_usage();
 
 statement ok
 SELECT ai_local_cache_clear();
@@ -193,7 +193,7 @@ SELECT count(*) FROM (SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] lm? 
 3
 
 query I
-SELECT (SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage()) * 2 < (SELECT n FROM full_calls);
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()) * 2 < (SELECT n FROM full_calls);
 ----
 true
 
@@ -209,7 +209,7 @@ SELECT count(*) FROM (SELECT DISTINCT a.g FROM a, c WHERE ai_filter('[p=50] lm? 
 2
 
 query I
-SELECT (SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage()) * 2 < (SELECT n FROM full_calls);
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()) * 2 < (SELECT n FROM full_calls);
 ----
 true
 

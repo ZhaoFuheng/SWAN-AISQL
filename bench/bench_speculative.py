@@ -192,7 +192,7 @@ def run(load, query, env_extra, oh):
     wall = time.perf_counter() - t0
     res = next(r for r in rows if "n" in r)
     u = next(r for r in rows if "llm" in r)
-    return {"n": int(res["n"]), "ck": res["ck"], "calls": int(u["llm"]) - int(u["emb"]),
+    return {"n": int(res["n"]), "ck": res["ck"], "calls": int(u["llm"]),
             "cost": float(u["cost"]), "lat": max(0.0, wall - oh)}
 
 

@@ -77,7 +77,7 @@ SELECT count(*) FROM ((SELECT * FROM out_a EXCEPT ALL SELECT * FROM ref_a) UNION
 # never more calls than one unary call per distinct member (60 + 60); a bucket whose members all failed on one
 # side spares the other side's members their call, so usually fewer
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT BETWEEN 60 AND 120 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT BETWEEN 60 AND 120 FROM ai_usage();
 ----
 true
 
@@ -104,7 +104,7 @@ SELECT count(*) FROM ((SELECT * FROM out_b EXCEPT ALL SELECT * FROM ref_b) UNION
 
 # at most 120 unary calls + the 120 equal-key pairs (30 buckets x 2 x 2); the 3,600 cross pairs are never asked
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT <= 240 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 240 FROM ai_usage();
 ----
 true
 
@@ -286,7 +286,7 @@ WHERE ai_filter('[p=50] is r fine? ' || r.d) AND ai_filter('[p=5] is s fine? ' |
 true
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT BETWEEN 100 AND 135 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT BETWEEN 100 AND 135 FROM ai_usage();
 ----
 true
 
@@ -300,7 +300,7 @@ WHERE ai_filter('[p=5] is r fine? ' || r.d) AND ai_filter('[p=50] is s fine? ' |
 true
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT BETWEEN 100 AND 135 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT BETWEEN 100 AND 135 FROM ai_usage();
 ----
 true
 
@@ -320,7 +320,7 @@ WHERE ai_filter('[p=90] r ok? ' || r.d) AND ai_filter('[p=10] is this r item rea
 true
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT BETWEEN 100 AND 160 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT BETWEEN 100 AND 160 FROM ai_usage();
 ----
 true
 
@@ -348,7 +348,7 @@ WHERE ai_filter('[p=0] is a fine? ' || a.d) AND ai_filter('[p=50] is b fine? ' |
 0
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT BETWEEN 12 AND 60 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT BETWEEN 12 AND 60 FROM ai_usage();
 ----
 true
 

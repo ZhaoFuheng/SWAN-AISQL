@@ -49,7 +49,7 @@ SELECT x.id FROM (SELECT c.id FROM c JOIN hot h ON h.id = c.id
                   UNION ALL SELECT c.id FROM c JOIN warm w ON w.id = c.id) x;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 16
 
@@ -71,7 +71,7 @@ SELECT x.id FROM (SELECT c.id FROM c JOIN hot h ON h.id = c.id
                   UNION ALL SELECT c.id FROM c JOIN warm w ON w.id = c.id) x;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 16
 
@@ -103,7 +103,7 @@ SELECT x.id FROM (SELECT c.id FROM c JOIN hot h ON h.id = c.id
                   UNION ALL SELECT c.id FROM c) x;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 200
 
@@ -146,7 +146,7 @@ WITH keys1 AS (SELECT id FROM hot WHERE id >= 0),
 SELECT id FROM bridge UNION ALL SELECT a2.id FROM a a2 JOIN keys1 k2 ON k2.id = a2.id;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 

@@ -56,7 +56,7 @@ SELECT x.id FROM (SELECT c.id FROM c JOIN hot h ON h.id = c.id
                   UNION ALL SELECT c.id FROM c JOIN warm w ON w.id = c.id) x;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 16
 
@@ -78,7 +78,7 @@ SELECT x.id FROM (SELECT c.id FROM c JOIN hot h ON h.id = c.id
 
 # same number of prompts as inlining the whole body -- the transformation costs nothing in calls
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 16
 
@@ -122,7 +122,7 @@ WITH a AS (SELECT id, body FROM doc WHERE ai_filter('[p=60] a? '||body)),
 SELECT br.id FROM bridge br JOIN a a2 ON a2.id = br.id;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 
@@ -141,7 +141,7 @@ WITH new_a AS MATERIALIZED (SELECT id, body FROM doc WHERE id IN (SELECT id FROM
 SELECT br.id FROM bridge br JOIN a a2 ON a2.id = br.id;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 
@@ -168,7 +168,7 @@ WITH a AS (SELECT id, body FROM doc WHERE ai_filter('[p=60] n? '||body)),
 SELECT id FROM b UNION ALL SELECT a2.id FROM a a2 JOIN warm w ON w.id = a2.id;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 16
 
@@ -187,7 +187,7 @@ WITH new_a AS MATERIALIZED (
 SELECT id FROM b UNION ALL SELECT a2.id FROM a a2 JOIN warm w ON w.id = a2.id;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 16
 
@@ -236,7 +236,7 @@ WITH a AS (SELECT id, body FROM doc WHERE ai_filter('[p=60] ch? '||body)),
 SELECT id FROM c;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 2
 
@@ -255,7 +255,7 @@ WITH new_a AS MATERIALIZED (SELECT id, body FROM doc WHERE id IN (SELECT id FROM
 SELECT id FROM c;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 2
 

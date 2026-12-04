@@ -50,7 +50,7 @@ COPY (
     AND ai_filter('{knob} edgeBC ok? ' || y || ' ' || z)
   ORDER BY x, y, z
 ) TO '{out}' (FORMAT CSV, HEADER);
-COPY (SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT AS chat FROM ai_usage())
+COPY (SELECT sum(llm_calls)::BIGINT AS chat FROM ai_usage())
   TO '{usage}' (FORMAT CSV, HEADER);
 """
     t0 = time.time()
@@ -103,7 +103,7 @@ COPY (SELECT * FROM ta, tb, tc
   WHERE ai_filter('[p=70][sleep={SLEEP}] ab? '||x||' '||y)
     AND ai_filter('[p=70][sleep={SLEEP}] ac? '||x||' '||z) ORDER BY x, y, z)
   TO '/tmp/svt_star.csv' (FORMAT CSV, HEADER);
-COPY (SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT AS chat FROM ai_usage())
+COPY (SELECT sum(llm_calls)::BIGINT AS chat FROM ai_usage())
   TO '/tmp/svt_star_u.csv' (FORMAT CSV, HEADER);
 """
         t0 = time.time()

@@ -50,7 +50,7 @@ SELECT c.book_id, r.rid FROM cand c JOIN rf r ON r.pidx = c.bidx;
 
 # exactly the surviving candidates get an LLM call (pre-fix: ~131)
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 
@@ -73,7 +73,7 @@ SELECT c.book_id, r.rid FROM cand c JOIN rf r ON r.rkey = c.bkey;
 
 # the reviews side keeps few distinct keys -> the AI side is reduced to that many calls
 query I
-SELECT ((sum(llm_calls) - sum(embed_calls)) < 30)::BOOLEAN FROM ai_usage();
+SELECT (sum(llm_calls) < 30)::BOOLEAN FROM ai_usage();
 ----
 true
 
@@ -91,7 +91,7 @@ FROM (SELECT bnum, book_id, title, subtitle FROM books WHERE ai_filter('[p=60] o
 JOIN (SELECT rid, rating FROM reviews WHERE verified = 1 AND rating >= 38) r ON r.rid = b.bnum;
 
 query I
-SELECT ((sum(llm_calls) - sum(embed_calls)) < 30)::BOOLEAN FROM ai_usage();
+SELECT (sum(llm_calls) < 30)::BOOLEAN FROM ai_usage();
 ----
 true
 

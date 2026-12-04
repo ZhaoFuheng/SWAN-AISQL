@@ -41,7 +41,7 @@ statement ok
 CREATE TABLE got_a AS SELECT count(*), sum(a.k), min(c.y) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25;
 
 query II
-SELECT (SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage()), (SELECT count(*) FROM (SELECT DISTINCT a.x, c.y FROM a, c WHERE a.k + c.h > 25));
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()), (SELECT count(*) FROM (SELECT DISTINCT a.x, c.y FROM a, c WHERE a.k + c.h > 25));
 ----
 199	199
 
@@ -59,7 +59,7 @@ statement ok
 CREATE TABLE ref_a AS SELECT count(*), sum(a.k), min(c.y) FROM a, c WHERE ai_filter('[p=50] pc? ' || a.x || ' / ' || c.y) AND a.k + c.h > 25;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 199
 
@@ -212,7 +212,7 @@ SELECT count(*) > 0 FROM a JOIN c ON a.k > c.w WHERE ai_filter('[p=50] pc? ' || 
 true
 
 query II
-SELECT (SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage()), (SELECT count(*) FROM (SELECT DISTINCT a.x, c.y FROM a JOIN c ON a.k > c.w));
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()), (SELECT count(*) FROM (SELECT DISTINCT a.x, c.y FROM a JOIN c ON a.k > c.w));
 ----
 435	435
 

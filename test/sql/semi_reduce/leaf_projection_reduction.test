@@ -33,7 +33,7 @@ WITH extracted AS (
 SELECT s.id, e.name FROM sel s JOIN extracted e ON e.kid = s.id WHERE s.id IN (1, 50);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 2
 
@@ -55,7 +55,7 @@ WITH extracted AS (
 SELECT s.id, e.name FROM sel s JOIN extracted e ON e.kid = s.id WHERE s.id IN (1, 50);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 100
 
@@ -88,7 +88,7 @@ SELECT count(e.name) FROM sel s JOIN extracted e ON e.kid = s.id WHERE s.id IN (
 2
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 2
 
@@ -111,7 +111,7 @@ SELECT count(l.label) FROM sel s JOIN labeled l ON l.kid = s.id WHERE s.id IN (3
 3
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
