@@ -1,0 +1,330 @@
+# name: test/sql/functions/null_prompt_constant_inputs.test
+# description: The NULL rule where an input arrives as one constant value per chunk: an AI call as a join condition
+# group: [functions]
+
+#              A nested-loop join evaluates its condition for one row of one side at a time, and that side's
+#              columns arrive as constant vectors. For a function with the default NULL handling DuckDB answers
+#              NULL for the whole chunk, without calling the function, when an argument vector is a constant
+#              NULL. The key columns of an AI call are arguments, so a pair with ONE missing input was never
+#              judged: `a LEFT JOIN c ON ai_filter(a.x || c.y)` lost every pair whose c.y was NULL, and with the
+#              optimizer off so did a plain WHERE. A call whose prompt outlives a missing input now handles NULLs
+#              itself (AIDeclareNullHandling in ai_functions.cpp), and so does the folded node.
+#              null_prompt_rule.test has the rule itself, on ordinary vectors.
+#
+#              a.x: apple, NULL, cherry. c.y: red, NULL. Of the six pairs, (2, 20) has no input at all: NULL and
+#              no call. The other five are judged ([p=100] passes, [p=0] fails).
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+# xp and yp are x and y as whole prompts (Part 6)
+statement ok
+CREATE TABLE a AS SELECT id, x, '[p=100] is it a fruit? ' || x AS xp FROM (VALUES (1, 'apple'), (2, NULL), (3, 'cherry')) t(id, x);
+
+statement ok
+CREATE TABLE c AS SELECT id, y, '[p=100] is it a colour? ' || y AS yp, instr, crit, sch FROM (VALUES (10, 'red', 'be brief', 'taste', '{"type":"object"}'), (20, NULL, NULL, NULL, NULL)) t(id, y, instr, crit, sch);
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 1: ai_filter as the join condition, per join type
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_filter('[p=100] q? ' || a.x || ' / ' || c.y);
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+# one call per judged pair, none for the pair without input
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+5
+
+query II rowsort
+SELECT a.id, c.id FROM a RIGHT JOIN c ON ai_filter('[p=100] q? ' || a.x || ' / ' || c.y);
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+query II rowsort
+SELECT a.id, c.id FROM a FULL OUTER JOIN c ON ai_filter('[p=100] q? ' || a.x || ' / ' || c.y);
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+# a condition that fails keeps the outer rows, as it always did
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_filter('[p=0] q? ' || a.x || ' / ' || c.y);
+----
+1	NULL
+2	NULL
+3	NULL
+
+# every row of a has a partner it can be judged with; row 2 only has (NULL, red)
+query I rowsort
+SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=100] q? ' || a.x || ' / ' || c.y));
+----
+1
+2
+3
+
+query I rowsort
+SELECT a.id FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=100] q? ' || a.x || ' / ' || c.y));
+----
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 2: the other functions in the condition
+# ---------------------------------------------------------------------------------------------------------
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_classify('in: ' || a.x || ' / ' || c.y, ['p', 'q']) IS NOT NULL;
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_score('in: ' || a.x || ' / ' || c.y, 'quality') IS NOT NULL;
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_complete('say: ' || a.x || ' / ' || c.y) IS NOT NULL;
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 3: two predicates in the condition are one folded node, which reads a NULL per leaf
+# ---------------------------------------------------------------------------------------------------------
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_filter('[p=100] q1 ' || a.x || ' / ' || c.y) AND ai_filter('[p=100] q2 ' || c.y || ' / ' || a.x);
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+# FALSE OR NULL is NULL, NULL OR TRUE is TRUE: only the pairs with c.y = red pass
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_filter('[p=0] q1 ' || a.x) OR ai_filter('[p=100] q2 ' || c.y);
+----
+1	10
+2	10
+3	10
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 4: the same answers whichever part of the optimizer is off
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SET ai_pullup=false;
+
+statement ok
+SET ai_factorize='off';
+
+statement ok
+SET ai_semi_reduce=false;
+
+statement ok
+SET ai_reorder=false;
+
+statement ok
+SET ai_join_factorize='off';
+
+# with everything off a WHERE over two tables is a nested-loop join condition too
+query II rowsort
+SELECT a.id, c.id FROM a, c WHERE ai_filter('[p=100] q? ' || a.x || ' / ' || c.y);
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_filter('[p=100] q? ' || a.x || ' / ' || c.y);
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+query II rowsort
+SELECT a.id, c.id FROM a, c WHERE ai_classify('in: ' || a.x || ' / ' || c.y, ['p', 'q']) IS NOT NULL;
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+# the folded node as a plain scalar
+statement ok
+RESET ai_reorder;
+
+query II rowsort
+SELECT a.id, c.id FROM a, c WHERE ai_filter('[p=100] q1 ' || a.x || ' / ' || c.y) AND ai_filter('[p=100] q2 ' || c.y || ' / ' || a.x);
+----
+1	10
+1	20
+2	10
+3	10
+3	20
+
+query II rowsort
+SELECT a.id, c.id FROM a, c WHERE ai_filter('[p=0] q1 ' || a.x) OR ai_filter('[p=100] q2 ' || c.y);
+----
+1	10
+2	10
+3	10
+
+statement ok
+RESET ai_pullup;
+
+statement ok
+RESET ai_factorize;
+
+statement ok
+RESET ai_semi_reduce;
+
+statement ok
+RESET ai_join_factorize;
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 5: an optional argument that is NULL reads as "not given", as a constant vector too
+# ---------------------------------------------------------------------------------------------------------
+#              (c.instr, c.crit and c.sch are NULL in row 20. On ordinary vectors such a row was always
+#              answered without the instruction, the criteria or the schema; as a constant vector it made the
+#              whole chunk NULL. A literal NULL is still a NULL answer: DuckDB folds that call when it binds.)
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_classify(a.x, ['p', 'q'], c.instr) IS NOT NULL;
+----
+1	10
+1	20
+2	NULL
+3	10
+3	20
+
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_score(a.x, c.crit) IS NOT NULL;
+----
+1	10
+1	20
+2	NULL
+3	10
+3	20
+
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_complete(a.x, c.sch) IS NOT NULL;
+----
+1	10
+1	20
+2	NULL
+3	10
+3	20
+
+# the same pairs where the columns are ordinary vectors
+query II rowsort
+SELECT a.id, c.id FROM a, c WHERE ai_classify(a.x, ['p', 'q'], c.instr) IS NOT NULL;
+----
+1	10
+1	20
+3	10
+3	20
+
+query III
+SELECT ai_classify('apple', ['p', 'q'], NULL) IS NULL, ai_score('apple', NULL) IS NULL, ai_complete('apple', NULL) IS NULL;
+----
+true	true	true
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 6: a prompt that is one column is NULL when the column is, in a join condition as anywhere
+# ---------------------------------------------------------------------------------------------------------
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_filter(c.yp);
+----
+1	10
+2	10
+3	10
+
+query II rowsort
+SELECT a.id, c.id FROM a LEFT JOIN c ON ai_filter(a.xp);
+----
+1	10
+1	20
+2	NULL
+3	10
+3	20
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 7: a column the planner knows to be NULL
+# ---------------------------------------------------------------------------------------------------------
+#              (DuckDB puts a NULL constant where such a column is read. When it binds a function with the
+#              default NULL handling and a NULL constant among the arguments, it returns the constant instead
+#              of the call. The optimizer binds the folded node itself: with a NULL placeholder column in a
+#              view or CTE the node came back as a constant, which was an internal error for one predicate and
+#              an empty result for an OR that another leaf should have satisfied.)
+query I
+SELECT count(*) FROM a, (SELECT NULL::VARCHAR AS y) n WHERE ai_filter('[p=100] q? ' || n.y);
+----
+0
+
+query I rowsort
+SELECT a.id FROM a, (SELECT NULL::VARCHAR AS y) n WHERE ai_filter('[p=100] q? ' || a.x || ' / ' || n.y);
+----
+1
+3
+
+query I rowsort
+WITH t AS (SELECT id, x, NULL::VARCHAR AS notes FROM a) SELECT id FROM t WHERE ai_filter('[p=100] q? ' || t.x || ' / ' || t.notes) OR ai_filter('[p=100] r? ' || t.notes);
+----
+1
+3
+
+query I
+WITH t AS (SELECT id, x, NULL::VARCHAR AS notes FROM a) SELECT count(*) FROM t WHERE ai_filter('[p=100] q? ' || t.x || ' / ' || t.notes) AND ai_filter('[p=100] r? ' || t.notes);
+----
+0
+
+statement ok
+CREATE VIEW v AS SELECT id, x, CAST(NULL AS VARCHAR) AS notes FROM a;
+
+query I rowsort
+SELECT id FROM v WHERE ai_classify('c: ' || x || ' / ' || notes, ['p', 'q']) IS NOT NULL;
+----
+1
+3
+
+query I
+SELECT count(*) FROM v WHERE ai_filter('[p=100] q? ' || notes);
+----
+0
+
+statement ok
+CALL ai_mock_stop();
