@@ -1,0 +1,685 @@
+# name: test/sql/factor_join/pair_filter_parity_shapes.test
+# description: A plain predicate between the two tables of a semantic join, in subqueries and at its corners: the rows of the plan as written
+# group: [factor_join]
+
+#              (EXISTS, NOT EXISTS, IN, correlated and LATERAL aggregates with the plain predicate inside; a side larger
+#              than one vector; self-joins; copies on both sides; predicates over NULLs, dates, text, CASE and IN lists; a
+#              volatile predicate and one with a subquery, which the graph declines. Each query runs with the whole optimizer
+#              stack off and then with it on, under one label.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# the same prompt is asked by many queries: answer it once (the mock gives a prompt one answer anyway)
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+statement ok
+CREATE TABLE a AS SELECT k::INTEGER AS k, (k % 2)::INTEGER AS g, 'item ' || k AS x, (k * 0.25)::DOUBLE AS v,
+       (k * 1.5)::DECIMAL(9,2) AS price, (k * 1000000007)::HUGEINT AS big, (k + 18446744073709551000)::UBIGINT AS ub,
+       (k - 2)::SMALLINT AS sm, (k - 3)::TINYINT AS ti, (k * 0.5)::FLOAT AS f, k % 3 = 0 AS b,
+       DATE '2024-01-01' + k::INTEGER AS dt, TIMESTAMP '2024-01-01 00:00:00' + to_hours(k) AS ts, to_days(k) AS iv,
+       (k * 12345.6789)::DECIMAL(18,4) AS d18, (k * 1.000001)::DECIMAL(38,6) AS d38, (k * 0.5)::DECIMAL(4,1) AS d4,
+       CASE WHEN k % 4 = 1 THEN NULL ELSE k END AS kn
+FROM range(6) r(k), range(3) c(j) WHERE j <= k % 3;
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || i AS y, CASE WHEN i % 4 = 0 THEN NULL ELSE i END AS w, (i * 0.5)::DOUBLE AS d,
+       (i % 3)::INTEGER AS h, (i * 2.125)::DECIMAL(12,3) AS cp
+FROM range(8) r(i), range(2) c(j) WHERE j <= i % 2;
+
+statement ok
+CREATE TABLE d AS SELECT 'tag ' || i AS z, i::INTEGER AS n FROM range(4) r(i), range(2) c(j) WHERE j <= i % 2;
+
+statement ok
+CREATE TABLE b AS SELECT (i % 5)::INTEGER AS bid, 'part ' || i AS t, i::INTEGER AS q FROM range(12) r(i);
+
+statement ok
+CREATE TABLE big AS SELECT i::INTEGER AS i, 'row ' || (i % 7) AS s, (i % 5)::INTEGER AS m FROM range(5000) r(i);
+
+statement ok
+CREATE TABLE e AS SELECT * FROM a WHERE false;
+
+# ---------------------------------------------------------------------------------------------------------
+# the plans as written: the whole optimizer stack off
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I rowsort sp_big_distinct_small
+SELECT DISTINCT a.x FROM a, big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i = a.k * 700 + 3;
+----
+
+query I rowsort sp_big_distinct_big
+SELECT DISTINCT big.i FROM big, a WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i = a.k * 700 + 3;
+----
+
+query III rowsort sp_big_count
+SELECT count(*), sum(big.i), count(DISTINCT a.x) FROM big, a WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i % 997 = a.k;
+----
+
+query IIII rowsort sp_big_band
+SELECT a.g, count(*), min(big.i), max(big.i) FROM a, big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i BETWEEN a.k * 900 AND a.k * 900 + 2 GROUP BY a.g;
+----
+
+query I rowsort sp_big_last_batch
+SELECT DISTINCT a.x FROM a, big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i > 4990 + a.k;
+----
+
+query I rowsort sp_big_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i = a.k * 1000 + 4095);
+----
+
+query I rowsort sp_big_self
+SELECT count(DISTINCT b1.i) FROM big b1, big b2 WHERE ai_filter('[p=50] bb? ' || b1.s || ' / ' || b2.s) AND b1.i = b2.i + 2048 AND b2.i < 40;
+----
+
+query I rowsort sp_self_distinct
+SELECT DISTINCT p1.x FROM a p1, a p2 WHERE p1.k != p2.k AND ai_filter('[p=50] same? ' || p1.x || ' / ' || p2.x);
+----
+
+query II rowsort sp_self_count
+SELECT count(*), count(DISTINCT p1.x) FROM a p1, a p2 WHERE p1.k != p2.k AND ai_filter('[p=50] same? ' || p1.x || ' / ' || p2.x);
+----
+
+query II rowsort sp_self_rows
+SELECT p1.x, p2.x FROM a p1, a p2 WHERE p1.k != p2.k AND ai_filter('[p=50] same? ' || p1.x || ' / ' || p2.x);
+----
+
+query II rowsort sp_self_lt
+SELECT p1.g, count(*) FROM a p1, a p2 WHERE p1.k < p2.k AND ai_filter('[p=50] same? ' || p1.x || ' / ' || p2.x) GROUP BY p1.g;
+----
+
+query I rowsort sp_self_exists
+SELECT p1.x FROM a p1 WHERE EXISTS (SELECT 1 FROM a p2 WHERE p1.k != p2.k AND ai_filter('[p=50] same? ' || p1.x || ' / ' || p2.x));
+----
+
+query III rowsort sp_dup_count
+SELECT count(*), sum(t.k), sum(u.h) FROM (SELECT * FROM a UNION ALL SELECT * FROM a) t, (SELECT * FROM c UNION ALL SELECT * FROM c) u WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || u.y) AND t.k + u.h > 2;
+----
+
+query I rowsort sp_dup_distinct
+SELECT DISTINCT t.x FROM (SELECT * FROM a UNION ALL SELECT * FROM a) t, (SELECT * FROM c UNION ALL SELECT * FROM c) u WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || u.y) AND t.k + u.h > 2;
+----
+
+query I rowsort sp_pred_constant_true
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2 AND 1 = 1;
+----
+
+query I rowsort sp_pred_null_literal
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k + c.h > 2) IS NOT NULL;
+----
+
+query I rowsort sp_pred_case
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND CASE WHEN a.k > 2 THEN c.h > 0 ELSE c.h = 0 END;
+----
+
+query I rowsort sp_pred_in_list
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h IN (2, 3, 5);
+----
+
+query II rowsort sp_pred_coalesce
+SELECT count(*), count(DISTINCT c.y) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND coalesce(a.kn, 0) + coalesce(c.w, 0) > 3;
+----
+
+query I rowsort sp_pred_like
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.x || c.y LIKE '%1%';
+----
+
+query I rowsort sp_pred_division
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k / (c.h + 1) >= 1;
+----
+
+query I rowsort sp_pred_date
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.dt > DATE '2024-01-01' + c.h;
+----
+
+query II rowsort sp_pred_timestamp
+SELECT count(*), min(a.ts) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.ts >= TIMESTAMP '2024-01-01 00:00:00' + to_hours(c.h);
+----
+
+query I rowsort sp_pred_bool_col
+SELECT DISTINCT c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.b OR c.h = 2);
+----
+
+query I rowsort sp_pred_overflow_safe
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.big + c.h > 1000000000;
+----
+
+query I rowsort sp_pred_volatile
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2 + random() * 0;
+----
+
+query I rowsort sp_pred_subquery
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > (SELECT min(n) FROM d);
+----
+
+query I rowsort sp_limit_distinct_limit_more
+SELECT count(*) FROM (SELECT DISTINCT a.g, c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2 LIMIT 50);
+----
+
+query I rowsort sp_limit_distinct_limit_one
+SELECT count(*) FROM (SELECT DISTINCT c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h LIMIT 1);
+----
+
+query I rowsort sp_limit_offset
+SELECT count(*) FROM (SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2 LIMIT 3 OFFSET 2);
+----
+
+query I rowsort sub_any_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2);
+----
+
+query I rowsort sub_any_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2);
+----
+
+query II rowsort sub_any_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2);
+----
+
+query I rowsort sub_any_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2);
+----
+
+query II rowsort sub_any_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2) FROM a;
+----
+
+query II rowsort sub_any_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2) FROM a;
+----
+
+query III rowsort sub_any_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2) t;
+----
+
+query I rowsort sub_any_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2);
+----
+
+query I rowsort sub_ne_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h);
+----
+
+query I rowsort sub_ne_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h);
+----
+
+query II rowsort sub_ne_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h);
+----
+
+query I rowsort sub_ne_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h);
+----
+
+query II rowsort sub_ne_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h) FROM a;
+----
+
+query II rowsort sub_ne_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h) FROM a;
+----
+
+query III rowsort sub_ne_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h) t;
+----
+
+query I rowsort sub_ne_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h);
+----
+
+query I rowsort sub_lt_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h);
+----
+
+query I rowsort sub_lt_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h);
+----
+
+query II rowsort sub_lt_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h);
+----
+
+query I rowsort sub_lt_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h);
+----
+
+query II rowsort sub_lt_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h) FROM a;
+----
+
+query II rowsort sub_lt_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h) FROM a;
+----
+
+query III rowsort sub_lt_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h) t;
+----
+
+query I rowsort sub_lt_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h);
+----
+
+query I rowsort sub_nulls_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w);
+----
+
+query I rowsort sub_nulls_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w);
+----
+
+query II rowsort sub_nulls_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w);
+----
+
+query I rowsort sub_nulls_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w);
+----
+
+query II rowsort sub_nulls_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w) FROM a;
+----
+
+query II rowsort sub_nulls_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w) FROM a;
+----
+
+query III rowsort sub_nulls_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w) t;
+----
+
+query I rowsort sub_nulls_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w);
+----
+
+query I rowsort sub_eq_gt_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h);
+----
+
+query I rowsort sub_eq_gt_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h);
+----
+
+query II rowsort sub_eq_gt_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h);
+----
+
+query I rowsort sub_eq_gt_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h);
+----
+
+query II rowsort sub_eq_gt_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h) FROM a;
+----
+
+query II rowsort sub_eq_gt_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h) FROM a;
+----
+
+query III rowsort sub_eq_gt_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h) t;
+----
+
+query I rowsort sub_eq_gt_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h);
+----
+
+query I rowsort sub_or_plain_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1));
+----
+
+query I rowsort sub_or_plain_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1));
+----
+
+query II rowsort sub_or_plain_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1));
+----
+
+query I rowsort sub_or_plain_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1));
+----
+
+query II rowsort sub_or_plain_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1)) FROM a;
+----
+
+query II rowsort sub_or_plain_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1)) FROM a;
+----
+
+query III rowsort sub_or_plain_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1)) t;
+----
+
+query I rowsort sub_or_plain_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1));
+----
+
+# ---------------------------------------------------------------------------------------------------------
+# the optimized plans: the same rows
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I rowsort sp_big_distinct_small
+SELECT DISTINCT a.x FROM a, big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i = a.k * 700 + 3;
+----
+
+query I rowsort sp_big_distinct_big
+SELECT DISTINCT big.i FROM big, a WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i = a.k * 700 + 3;
+----
+
+query III rowsort sp_big_count
+SELECT count(*), sum(big.i), count(DISTINCT a.x) FROM big, a WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i % 997 = a.k;
+----
+
+query IIII rowsort sp_big_band
+SELECT a.g, count(*), min(big.i), max(big.i) FROM a, big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i BETWEEN a.k * 900 AND a.k * 900 + 2 GROUP BY a.g;
+----
+
+query I rowsort sp_big_last_batch
+SELECT DISTINCT a.x FROM a, big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i > 4990 + a.k;
+----
+
+query I rowsort sp_big_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i = a.k * 1000 + 4095);
+----
+
+query I rowsort sp_big_self
+SELECT count(DISTINCT b1.i) FROM big b1, big b2 WHERE ai_filter('[p=50] bb? ' || b1.s || ' / ' || b2.s) AND b1.i = b2.i + 2048 AND b2.i < 40;
+----
+
+query I rowsort sp_self_distinct
+SELECT DISTINCT p1.x FROM a p1, a p2 WHERE p1.k != p2.k AND ai_filter('[p=50] same? ' || p1.x || ' / ' || p2.x);
+----
+
+query II rowsort sp_self_count
+SELECT count(*), count(DISTINCT p1.x) FROM a p1, a p2 WHERE p1.k != p2.k AND ai_filter('[p=50] same? ' || p1.x || ' / ' || p2.x);
+----
+
+query II rowsort sp_self_rows
+SELECT p1.x, p2.x FROM a p1, a p2 WHERE p1.k != p2.k AND ai_filter('[p=50] same? ' || p1.x || ' / ' || p2.x);
+----
+
+query II rowsort sp_self_lt
+SELECT p1.g, count(*) FROM a p1, a p2 WHERE p1.k < p2.k AND ai_filter('[p=50] same? ' || p1.x || ' / ' || p2.x) GROUP BY p1.g;
+----
+
+query I rowsort sp_self_exists
+SELECT p1.x FROM a p1 WHERE EXISTS (SELECT 1 FROM a p2 WHERE p1.k != p2.k AND ai_filter('[p=50] same? ' || p1.x || ' / ' || p2.x));
+----
+
+query III rowsort sp_dup_count
+SELECT count(*), sum(t.k), sum(u.h) FROM (SELECT * FROM a UNION ALL SELECT * FROM a) t, (SELECT * FROM c UNION ALL SELECT * FROM c) u WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || u.y) AND t.k + u.h > 2;
+----
+
+query I rowsort sp_dup_distinct
+SELECT DISTINCT t.x FROM (SELECT * FROM a UNION ALL SELECT * FROM a) t, (SELECT * FROM c UNION ALL SELECT * FROM c) u WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || u.y) AND t.k + u.h > 2;
+----
+
+query I rowsort sp_pred_constant_true
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2 AND 1 = 1;
+----
+
+query I rowsort sp_pred_null_literal
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k + c.h > 2) IS NOT NULL;
+----
+
+query I rowsort sp_pred_case
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND CASE WHEN a.k > 2 THEN c.h > 0 ELSE c.h = 0 END;
+----
+
+query I rowsort sp_pred_in_list
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h IN (2, 3, 5);
+----
+
+query II rowsort sp_pred_coalesce
+SELECT count(*), count(DISTINCT c.y) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND coalesce(a.kn, 0) + coalesce(c.w, 0) > 3;
+----
+
+query I rowsort sp_pred_like
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.x || c.y LIKE '%1%';
+----
+
+query I rowsort sp_pred_division
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k / (c.h + 1) >= 1;
+----
+
+query I rowsort sp_pred_date
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.dt > DATE '2024-01-01' + c.h;
+----
+
+query II rowsort sp_pred_timestamp
+SELECT count(*), min(a.ts) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.ts >= TIMESTAMP '2024-01-01 00:00:00' + to_hours(c.h);
+----
+
+query I rowsort sp_pred_bool_col
+SELECT DISTINCT c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.b OR c.h = 2);
+----
+
+query I rowsort sp_pred_overflow_safe
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.big + c.h > 1000000000;
+----
+
+query I rowsort sp_pred_volatile
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2 + random() * 0;
+----
+
+query I rowsort sp_pred_subquery
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > (SELECT min(n) FROM d);
+----
+
+query I rowsort sp_limit_distinct_limit_more
+SELECT count(*) FROM (SELECT DISTINCT a.g, c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2 LIMIT 50);
+----
+
+query I rowsort sp_limit_distinct_limit_one
+SELECT count(*) FROM (SELECT DISTINCT c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h LIMIT 1);
+----
+
+query I rowsort sp_limit_offset
+SELECT count(*) FROM (SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2 LIMIT 3 OFFSET 2);
+----
+
+query I rowsort sub_any_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2);
+----
+
+query I rowsort sub_any_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2);
+----
+
+query II rowsort sub_any_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2);
+----
+
+query I rowsort sub_any_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2);
+----
+
+query II rowsort sub_any_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2) FROM a;
+----
+
+query II rowsort sub_any_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2) FROM a;
+----
+
+query III rowsort sub_any_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2) t;
+----
+
+query I rowsort sub_any_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2);
+----
+
+query I rowsort sub_ne_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h);
+----
+
+query I rowsort sub_ne_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h);
+----
+
+query II rowsort sub_ne_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h);
+----
+
+query I rowsort sub_ne_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h);
+----
+
+query II rowsort sub_ne_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h) FROM a;
+----
+
+query II rowsort sub_ne_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h) FROM a;
+----
+
+query III rowsort sub_ne_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h) t;
+----
+
+query I rowsort sub_ne_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k != c.h);
+----
+
+query I rowsort sub_lt_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h);
+----
+
+query I rowsort sub_lt_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h);
+----
+
+query II rowsort sub_lt_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h);
+----
+
+query I rowsort sub_lt_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h);
+----
+
+query II rowsort sub_lt_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h) FROM a;
+----
+
+query II rowsort sub_lt_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h) FROM a;
+----
+
+query III rowsort sub_lt_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h) t;
+----
+
+query I rowsort sub_lt_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k < c.h);
+----
+
+query I rowsort sub_nulls_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w);
+----
+
+query I rowsort sub_nulls_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w);
+----
+
+query II rowsort sub_nulls_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w);
+----
+
+query I rowsort sub_nulls_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w);
+----
+
+query II rowsort sub_nulls_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w) FROM a;
+----
+
+query II rowsort sub_nulls_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w) FROM a;
+----
+
+query III rowsort sub_nulls_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w) t;
+----
+
+query I rowsort sub_nulls_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w);
+----
+
+query I rowsort sub_eq_gt_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h);
+----
+
+query I rowsort sub_eq_gt_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h);
+----
+
+query II rowsort sub_eq_gt_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h);
+----
+
+query I rowsort sub_eq_gt_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h);
+----
+
+query II rowsort sub_eq_gt_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h) FROM a;
+----
+
+query II rowsort sub_eq_gt_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h) FROM a;
+----
+
+query III rowsort sub_eq_gt_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h) t;
+----
+
+query I rowsort sub_eq_gt_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k > c.h);
+----
+
+query I rowsort sub_or_plain_exists
+SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1));
+----
+
+query I rowsort sub_or_plain_not_exists
+SELECT a.x FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1));
+----
+
+query II rowsort sub_or_plain_exists_count
+SELECT count(*), sum(a.k) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1));
+----
+
+query I rowsort sub_or_plain_in
+SELECT a.x FROM a WHERE a.g IN (SELECT c.h FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1));
+----
+
+query II rowsort sub_or_plain_scalar_count
+SELECT a.x, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1)) FROM a;
+----
+
+query II rowsort sub_or_plain_scalar_cntd
+SELECT a.x, (SELECT count(DISTINCT c.y) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1)) FROM a;
+----
+
+query III rowsort sub_or_plain_lateral
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1)) t;
+----
+
+query I rowsort sub_or_plain_exists_c
+SELECT c.y FROM c WHERE EXISTS (SELECT 1 FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 3 OR c.h = 1));
+----
+
+statement ok
+CALL ai_mock_stop();

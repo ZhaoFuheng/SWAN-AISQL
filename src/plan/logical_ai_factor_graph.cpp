@@ -103,7 +103,7 @@ void LogicalAIFactorGraph::ResolveColumnBindings(ColumnBindingResolver &res, vec
 
 PhysicalOperator &LogicalAIFactorGraph::CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) {
 	D_ASSERT(children.size() >= 2);
-	D_ASSERT(expressions.size() == 1);
+	D_ASSERT(expressions.size() == 1 + pair_filter_sides.size());
 	auto card = EstimateCardinality(context); // must precede child planning (bind_data moves out)
 	vector<reference<PhysicalOperator>> plans;
 	vector<idx_t> side_widths;
@@ -112,9 +112,14 @@ PhysicalOperator &LogicalAIFactorGraph::CreatePlan(ClientContext &context, Physi
 		side_widths.push_back(plan.GetTypes().size());
 		plans.push_back(plan);
 	}
-	auto &graph = planner.Make<PhysicalAIFactorGraph>(std::move(types), std::move(expressions[0]),
-	                                                  std::move(side_widths), exact_edges, limit, limit_distinct_cols,
-	                                                  existential_side, emit_distinct, emit_weights, card);
+	vector<PhysicalAIFactorGraph::PairFilter> pair_filters;
+	for (idx_t i = 0; i < pair_filter_sides.size(); i++) {
+		pair_filters.push_back(PhysicalAIFactorGraph::PairFilter {
+		    pair_filter_sides[i].first, pair_filter_sides[i].second, std::move(expressions[1 + i])});
+	}
+	auto &graph = planner.Make<PhysicalAIFactorGraph>(
+	    std::move(types), std::move(expressions[0]), std::move(side_widths), exact_edges, std::move(pair_filters),
+	    limit, limit_distinct_cols, existential_side, emit_distinct, emit_weights, card);
 	for (auto &plan : plans) {
 		graph.children.push_back(plan);
 	}

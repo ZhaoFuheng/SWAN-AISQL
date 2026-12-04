@@ -49,15 +49,35 @@ static bool IsJoinCluster(const LogicalOperator &op, bool allow_fanout) {
 	return allow_fanout && op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT;
 }
 
+static bool ContainsAnyAICall(const Expression &expr);
+
+//! A filter that holds no function of ours: the relational remainder the reorder pass leaves below the node it
+//! folds (`ai_filter(a.x, c.y) AND ai_filter(a.x) AND a.k + c.h > 2` above a join).
+static bool IsPlainFilter(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_FILTER) {
+		return false;
+	}
+	for (auto &expr : op.expressions) {
+		if (ContainsAnyAICall(*expr)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // The dedup needs a fan-out below the AI call. That child may be the join cluster directly, or reached through
 // a chain of row-preserving Projections above it -- the planner inserts a Projection between the pulled-up
 // Filter and the join. Deduping above such projections stays result-preserving (they don't change which rows
 // exist, only their columns), and the AI call's key columns are the projection's output that the dedup sees.
+// A filter of plain predicates between the AI filter and the join does not hide the fan-out either: it drops rows
+// of the join's output, and the ones it keeps are still the join's duplicates. Taken for a filter over a scan, the
+// AI filter above it got a region only where no runtime join filter reaches the scans below, and none at all
+// over an equi-join, so the node ran row by row over the join's fan-out.
 static bool HasJoinClusterBelow(const LogicalOperator &op, bool allow_fanout) {
 	if (IsJoinCluster(op, allow_fanout)) {
 		return true;
 	}
-	return op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.children.size() == 1 &&
+	return (op.type == LogicalOperatorType::LOGICAL_PROJECTION || IsPlainFilter(op)) && op.children.size() == 1 &&
 	       HasJoinClusterBelow(*op.children[0], allow_fanout);
 }
 

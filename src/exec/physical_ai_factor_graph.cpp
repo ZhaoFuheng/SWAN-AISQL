@@ -6,6 +6,7 @@
 #include "ai_prompt_cost.hpp"
 #include "ai_settings.hpp"
 
+#include "duckdb/common/bit_utils.hpp"
 #include "duckdb/common/operator/add.hpp"
 #include "duckdb/common/operator/multiply.hpp"
 #include "duckdb/common/value_operations/value_operations.hpp"
@@ -29,13 +30,14 @@ namespace duckdb {
 
 PhysicalAIFactorGraph::PhysicalAIFactorGraph(PhysicalPlan &physical_plan, vector<LogicalType> types_p,
                                              unique_ptr<Expression> node_p, vector<idx_t> side_widths_p,
-                                             vector<AIExactEdge> exact_edges_p, int64_t limit_p,
-                                             const vector<idx_t> &limit_distinct_cols, idx_t existential_side_p,
-                                             bool emit_distinct_p, bool emit_weights_p, idx_t estimated_cardinality)
+                                             vector<AIExactEdge> exact_edges_p, vector<PairFilter> pair_filters_p,
+                                             int64_t limit_p, const vector<idx_t> &limit_distinct_cols,
+                                             idx_t existential_side_p, bool emit_distinct_p, bool emit_weights_p,
+                                             idx_t estimated_cardinality)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types_p), estimated_cardinality),
       node(std::move(node_p)), side_widths(std::move(side_widths_p)), exact_edges(std::move(exact_edges_p)),
-      limit(limit_p), existential_side(existential_side_p), emit_distinct(emit_distinct_p || emit_weights_p),
-      emit_weights(emit_weights_p) {
+      pair_filters(std::move(pair_filters_p)), limit(limit_p), existential_side(existential_side_p),
+      emit_distinct(emit_distinct_p || emit_weights_p), emit_weights(emit_weights_p) {
 	side_offsets.resize(side_widths.size());
 	idx_t offset = 0;
 	vector<idx_t> side_of;
@@ -49,6 +51,26 @@ PhysicalAIFactorGraph::PhysicalAIFactorGraph(PhysicalPlan &physical_plan, vector
 			throw InternalException("AIFactorGraph: a DISTINCT key of the LIMIT is not a column of a side");
 		}
 		limit_keys.emplace_back(side_of[col], col - side_offsets[side_of[col]]);
+	}
+	// A pair filter arrives over the concatenated-sides layout; it is evaluated over a pair of members, so its
+	// column references move to the layout [side s's columns, side t's columns].
+	for (auto &filter : pair_filters) {
+		if (filter.s >= filter.t || filter.t >= side_widths.size()) {
+			throw InternalException("AIFactorGraph: a pair filter does not name two sides in order");
+		}
+		const idx_t s = filter.s, t = filter.t;
+		std::function<void(Expression &)> remap = [&](Expression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+				auto &index = expr.Cast<BoundReferenceExpression>().IndexMutable();
+				if (index >= side_of.size() || (side_of[index] != s && side_of[index] != t)) {
+					throw InternalException("AIFactorGraph: a pair filter reads a column outside its two sides");
+				}
+				index = side_of[index] == s ? index - side_offsets[s] : side_widths[s] + index - side_offsets[t];
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { remap(child); });
+		};
+		remap(*filter.predicate);
 	}
 	auto &fn = node->Cast<BoundFunctionExpression>();
 	vector<vector<AIFactor>> term_factors;
@@ -123,6 +145,17 @@ PhysicalAIFactorGraph::PhysicalAIFactorGraph(PhysicalPlan &physical_plan, vector
 				it->key_t = exact.t_cols;
 			}
 		}
+		// A pair filter narrows the semantic edge on its two sides. The rewrite admits it only where every term
+		// has that edge and no equality keys it (an equality on the same two sides is part of the predicate).
+		for (idx_t f = 0; f < pair_filters.size(); f++) {
+			auto it = std::find_if(plan.edges.begin(), plan.edges.end(),
+			                       [&](const Edge &e) { return e.s == pair_filters[f].s && e.t == pair_filters[f].t; });
+			if (it == plan.edges.end() || !it->Semantic() || it->Keyed() || it->Filtered()) {
+				throw InternalException("AIFactorGraph: a pair filter without a semantic edge of its own (rewrite gate "
+				                        "should have caught it)");
+			}
+			it->pair_filter = f;
+		}
 		terms.push_back(std::move(plan));
 	}
 }
@@ -162,6 +195,16 @@ InsertionOrderPreservingMap<string> PhysicalAIFactorGraph::ParamsToString() cons
 		}
 		result["Join Keys"] = keys;
 	}
+	if (!pair_filters.empty()) {
+		// the plain predicates the graph decides itself; #n counts the first side's columns, then the second's
+		string conditions;
+		for (auto &filter : pair_filters) {
+			conditions +=
+			    (conditions.empty() ? "" : ", ") + ("S" + std::to_string(filter.s) + "-S" + std::to_string(filter.t) +
+			                                        ": " + filter.predicate->ToString());
+		}
+		result["Pair Conditions"] = conditions;
+	}
 	if (limit >= 0) {
 		// the evaluation stops once this many output rows are confirmed; under a DISTINCT, this many distinct rows
 		result["Limit"] = std::to_string(limit);
@@ -184,9 +227,10 @@ InsertionOrderPreservingMap<string> PhysicalAIFactorGraph::ParamsToString() cons
 		result["Output"] =
 		    emit_weights ? "one row per distinct tuple, with its multiplicity" : "one row per distinct tuple";
 	}
-	result["Mode"] = exact_edges.empty()
-	                     ? "factor graph (member/pair domains, exact backward pruning)"
-	                     : "factor graph over an equi-join (pair domains confined to equal-key buckets)";
+	result["Mode"] =
+	    !exact_edges.empty()    ? "factor graph over an equi-join (pair domains confined to equal-key buckets)"
+	    : !pair_filters.empty() ? "factor graph (pair domains confined to the pairs a plain condition holds for)"
+	                            : "factor graph (member/pair domains, exact backward pruning)";
 	return result;
 }
 
@@ -1807,6 +1851,189 @@ struct GraphKeyBuckets {
 };
 
 //===--------------------------------------------------------------------===//
+// Pair filters: the plain predicates between two sides the graph absorbed (`ai_filter(a.x, c.y) AND a.k + c.h > 2`,
+// a join ON p1.id != p2.id). Each is evaluated ONCE, before any call, for every pair of members of its two sides,
+// into a bit matrix kept in both orientations (a row per member of side s over the members of side t, and the
+// transpose). A member's partner domain on the edge is then its row: the pairs the predicate does not hold for are
+// in no tuple and are never asked, exactly as the filter or join above the cross product kept them from the model.
+// The matrix costs two bits per pair of members; the rewrite leaves a pair domain past ai_factor_pair_limit to the
+// region over the join.
+//===--------------------------------------------------------------------===//
+struct GraphPairMatrices {
+	struct Matrix {
+		idx_t n[2] = {0, 0};     // members on axis 0 (side s) and on axis 1 (side t)
+		idx_t words[2] = {0, 0}; // words per row of bits[0] (a row over axis 1) and of bits[1] (a row over axis 0)
+		vector<uint64_t> bits[2];
+
+		//! does the predicate hold for the pair (i on axis 0, j on axis 1)?
+		bool Get(idx_t i, idx_t j) const {
+			return ((bits[0][i * words[0] + (j >> 6)] >> (j & 63)) & 1) != 0;
+		}
+		void Set(idx_t i, idx_t j) {
+			bits[0][i * words[0] + (j >> 6)] |= uint64_t(1) << (j & 63);
+			bits[1][j * words[1] + (i >> 6)] |= uint64_t(1) << (i & 63);
+		}
+		//! fn(q) for every member q of the other axis the predicate pairs member m (axis x) with
+		template <class FN>
+		void ForEachPartner(int x, idx_t m, FN fn) const {
+			const uint64_t *row = bits[x].data() + m * words[x];
+			for (idx_t w = 0; w < words[x]; w++) {
+				uint64_t word = row[w];
+				while (word) {
+					fn(w * 64 + CountZeros<uint64_t>::Trailing(word));
+					word &= word - 1;
+				}
+			}
+		}
+	};
+	vector<Matrix> matrices; // one per PhysicalAIFactorGraph::pair_filters entry
+
+	GraphPairMatrices(ClientContext &context, const PhysicalAIFactorGraph &op, const FactorGraphSinkState &sink) {
+		matrices.resize(op.pair_filters.size());
+		for (idx_t f = 0; f < op.pair_filters.size(); f++) {
+			auto &filter = op.pair_filters[f];
+			auto &matrix = matrices[f];
+			auto &s_side = sink.sides[filter.s];
+			auto &t_side = sink.sides[filter.t];
+			matrix.n[0] = s_side.reps.size();
+			matrix.n[1] = t_side.reps.size();
+			// The rewrite admitted the filter on the ESTIMATED sizes of its two sides. Where far more members came
+			// than were estimated, two bits per pair are no longer a small price: stop and name the way out, rather
+			// than take gigabytes for a plan the planner would not have picked.
+			const idx_t pair_limit = AIUBigintSetting(context, "ai_factor_pair_limit", 100000000ULL);
+			if (SaturatingMul(matrix.n[0], matrix.n[1]) > SaturatingMul(pair_limit, 16)) {
+				throw InvalidInputException(
+				    "a plain condition between two tables of a semantic join has to be decided for %llu x %llu "
+				    "distinct rows, far more than were estimated when the plan was made (ai_factor_pair_limit = "
+				    "%llu); SET ai_join_factorize = 'pushdown' runs the query without the factor graph",
+				    matrix.n[0], matrix.n[1], pair_limit);
+			}
+			matrix.words[0] = (matrix.n[1] + 63) / 64;
+			matrix.words[1] = (matrix.n[0] + 63) / 64;
+			matrix.bits[0].assign(matrix.n[0] * matrix.words[0], 0);
+			matrix.bits[1].assign(matrix.n[1] * matrix.words[1], 0);
+			if (matrix.n[0] == 0 || matrix.n[1] == 0) {
+				continue;
+			}
+			// The predicate over the columns it reads only: [those of side s, those of side t]. A member of side s
+			// is a constant for a whole batch of side t's members, so the predicate runs vectorized, one member of
+			// s against up to STANDARD_VECTOR_SIZE members of t at a time.
+			const idx_t s_width = op.side_widths[filter.s];
+			std::set<idx_t> read;
+			std::function<void(const Expression &)> collect = [&](const Expression &expr) {
+				if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+					read.insert(expr.Cast<BoundReferenceExpression>().Index());
+					return;
+				}
+				ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { collect(child); });
+			};
+			collect(*filter.predicate);
+			vector<idx_t> cols[2]; // per axis: the columns read, as positions within the side's row
+			vector<LogicalType> layout, t_types;
+			std::unordered_map<idx_t, idx_t> position; // pair-layout column -> its place among the columns read
+			for (const auto col : read) {              // ascending: side s's columns first
+				const int x = col < s_width ? 0 : 1;
+				const idx_t in_side = x ? col - s_width : col;
+				position[col] = layout.size();
+				cols[x].push_back(in_side);
+				layout.push_back(op.types[op.side_offsets[x ? filter.t : filter.s] + in_side]);
+				if (x) {
+					t_types.push_back(layout.back());
+				}
+			}
+			if (cols[0].empty() || cols[1].empty()) {
+				throw InternalException("AIFactorGraph: a pair filter does not read both of its sides");
+			}
+			auto predicate = filter.predicate->Copy();
+			std::function<void(Expression &)> compact = [&](Expression &expr) {
+				if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+					auto &index = expr.Cast<BoundReferenceExpression>().IndexMutable();
+					index = position[index];
+					return;
+				}
+				ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { compact(child); });
+			};
+			compact(*predicate);
+			ExpressionExecutor executor(context, *predicate);
+			DataChunk t_values;
+			t_values.Initialize(BufferAllocator::Get(context), t_types);
+			DataChunk input;
+			input.InitializeEmpty(layout);
+			SelectionVector passing(STANDARD_VECTOR_SIZE);
+			for (idx_t first = 0; first < matrix.n[1]; first += STANDARD_VECTOR_SIZE) {
+				const idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, matrix.n[1] - first);
+				t_values.Reset();
+				t_values.SetChildCardinality(count);
+				for (idx_t c = 0; c < cols[1].size(); c++) {
+					for (idx_t r = 0; r < count; r++) {
+						t_values.data[c].SetValue(r, t_side.reps[first + r][cols[1][c]]);
+					}
+				}
+				for (idx_t i = 0; i < matrix.n[0]; i++) {
+					for (idx_t c = 0; c < cols[0].size(); c++) {
+						input.data[c].Reference(s_side.reps[i][cols[0][c]], count_t(count));
+					}
+					for (idx_t c = 0; c < cols[1].size(); c++) {
+						input.data[cols[0].size() + c].Reference(t_values.data[c]);
+					}
+					input.SetCardinalityUnsafe(count);
+					// NULL is not TRUE: a pair the predicate cannot decide is left out, as the filter left it out
+					const idx_t hits = executor.SelectExpression(input, passing);
+					for (idx_t h = 0; h < hits; h++) {
+						matrix.Set(i, first + (hits == count ? h : passing.get_index(h)));
+					}
+				}
+			}
+		}
+	}
+};
+
+//! One term's view of the pair filters: per filtered edge and member, its LIVE partners among those the predicate
+//! pairs it with -- what a key bucket's live count is to a keyed edge -- kept current as members die.
+struct GraphPairFilterState {
+	const GraphPairMatrices &all;
+	const PhysicalAIFactorGraph::TermPlan &plan;
+	vector<vector<idx_t>> live_partners[2]; // [axis][edge][member]; empty for an edge without a filter
+
+	GraphPairFilterState(const GraphPairMatrices &all_p, const PhysicalAIFactorGraph::TermPlan &plan_p,
+	                     const vector<vector<char>> &live)
+	    : all(all_p), plan(plan_p) {
+		for (int x = 0; x < 2; x++) {
+			live_partners[x].resize(plan.edges.size());
+		}
+		for (idx_t e = 0; e < plan.edges.size(); e++) {
+			auto &edge = plan.edges[e];
+			if (!edge.Filtered()) {
+				continue;
+			}
+			auto &matrix = all.matrices[edge.pair_filter];
+			for (int x = 0; x < 2; x++) {
+				auto &other_live = live[x ? edge.s : edge.t];
+				live_partners[x][e].assign(matrix.n[x], 0);
+				for (idx_t m = 0; m < matrix.n[x]; m++) {
+					idx_t n = 0;
+					matrix.ForEachPartner(x, m, [&](idx_t q) { n += other_live[q] ? 1 : 0; });
+					live_partners[x][e][m] = n;
+				}
+			}
+		}
+	}
+	//! does the edge's predicate hold for the pair (i on axis 0, j on axis 1)?
+	bool Admits(idx_t e, idx_t i, idx_t j) const {
+		return all.matrices[plan.edges[e].pair_filter].Get(i, j);
+	}
+	//! the live members of the other axis the predicate pairs member m (axis x) with
+	idx_t LivePartners(idx_t e, int x, idx_t m) const {
+		return live_partners[x][e][m];
+	}
+	//! member m (axis x) died: each member it was paired with loses a live partner
+	void OnKill(idx_t e, int x, idx_t m) {
+		auto &theirs = live_partners[1 - x][e];
+		all.matrices[plan.edges[e].pair_filter].ForEachPartner(x, m, [&](idx_t q) { theirs[q]--; });
+	}
+};
+
+//===--------------------------------------------------------------------===//
 // Sparse lazy evaluation: the dense scheduler's need gate, cascade, existential mode, LIMIT stop
 // and output, with state proportional to the MEMBERS and the CALLS MADE instead of the pair
 // domain. Per member and incident edge it keeps counters (true and false pairs with a live
@@ -1815,11 +2042,14 @@ struct GraphKeyBuckets {
 // parents start on different children) and never stored. Selection scores MEMBERS, not pairs:
 // O(members) per batch where the dense scheduler scans the pair domain.
 //===--------------------------------------------------------------------===//
-static void SparseLazyFactorGraphEvaluation(
-    ClientContext &context, const PhysicalAIFactorGraph &op, const PhysicalAIFactorGraph::TermPlan &plan,
-    int64_t term_limit, FactorGraphSinkState &sink, const string &query_text, const vector<idx_t> &parent_edge_of_side,
-    const vector<idx_t> &side_level, vector<vector<char>> &live, vector<vector<std::pair<idx_t, idx_t>>> &edge_pass,
-    const vector<vector<std::pair<idx_t, idx_t>>> &pre_true, GraphKeyBuckets &buckets) {
+static void SparseLazyFactorGraphEvaluation(ClientContext &context, const PhysicalAIFactorGraph &op,
+                                            const PhysicalAIFactorGraph::TermPlan &plan, int64_t term_limit,
+                                            FactorGraphSinkState &sink, const string &query_text,
+                                            const vector<idx_t> &parent_edge_of_side, const vector<idx_t> &side_level,
+                                            vector<vector<char>> &live,
+                                            vector<vector<std::pair<idx_t, idx_t>>> &edge_pass,
+                                            const vector<vector<std::pair<idx_t, idx_t>>> &pre_true,
+                                            GraphKeyBuckets &buckets, GraphPairFilterState &pair_filters) {
 	const idx_t k1 = op.side_widths.size();
 	const idx_t ne = plan.edges.size();
 	const idx_t batch_cap = MaxValue<idx_t>(AIConfig::Get().max_concurrency, 1);
@@ -1856,9 +2086,13 @@ static void SparseLazyFactorGraphEvaluation(
 	auto exact_only = [&](idx_t e) {
 		return plan.edges[e].Keyed() && !plan.edges[e].Semantic();
 	};
-	// the live partners of member m (axis x) on edge e: its bucket on the other axis, or the whole other side
+	// the live partners of member m (axis x) on edge e: its bucket on the other axis, the members a pair filter
+	// pairs it with, or the whole other side
 	auto partner_live = [&](idx_t e, int x, idx_t m) -> idx_t {
-		return plan.edges[e].Keyed() ? buckets.LivePartners(e, x, m) : live_count[side_of_axis(e, 1 - x)];
+		if (plan.edges[e].Keyed()) {
+			return buckets.LivePartners(e, x, m);
+		}
+		return plan.edges[e].Filtered() ? pair_filters.LivePartners(e, x, m) : live_count[side_of_axis(e, 1 - x)];
 	};
 	// the partner domain of member m (axis x) on a keyed edge: the member ids of its bucket on the other axis
 	auto bucket_partners = [&](idx_t e, int x, idx_t m) -> const vector<idx_t> & {
@@ -2008,6 +2242,8 @@ static void SparseLazyFactorGraphEvaluation(
 		for (const auto e : incident[s]) {
 			if (plan.edges[e].Keyed()) {
 				buckets.OnKill(e, axis_of(e, s), m); // its bucket partners lose a live partner
+			} else if (plan.edges[e].Filtered()) {
+				pair_filters.OnKill(e, axis_of(e, s), m); // and so do the members a pair filter paired it with
 			}
 		}
 		dying.emplace_back(s, m);
@@ -2586,12 +2822,17 @@ static void SparseLazyFactorGraphEvaluation(
 		const vector<idx_t> *domain =
 		    plan.edges[e].Keyed() ? &bucket_partners(e, axis_of(e, parent_of[e]), pm) : nullptr;
 		const idx_t nt = domain ? domain->size() : sink.sides[cs].reps.size();
+		const bool filtered = plan.edges[e].Filtered();
 		auto &cur = cursor[e][pm];
 		const idx_t start = nt == 0 ? 0 : (pm * 7919) % nt;
 		while (cur < nt) {
 			const idx_t j = domain ? (*domain)[(start + cur) % nt] : (start + cur) % nt;
 			if (!live[cs][j]) {
 				cur++;
+				continue;
+			}
+			if (filtered && !pair_filters.Admits(e, s_is_parent ? pm : j, s_is_parent ? j : pm)) {
+				cur++; // a pair the plain predicate does not hold for: in no tuple, never asked
 				continue;
 			}
 			if (!pre_known[e].empty() && pre_known[e].count(s_is_parent ? pm * nt_edge + j : j * nt_edge + pm)) {
@@ -2921,7 +3162,8 @@ static void SparseLazyFactorGraphEvaluation(
 static void RunTerm(ClientContext &context, const PhysicalAIFactorGraph &op,
                     const PhysicalAIFactorGraph::TermPlan &plan, int64_t term_limit, FactorGraphSinkState &sink,
                     const string &query_text, vector<vector<char>> &live,
-                    const vector<vector<std::pair<idx_t, idx_t>>> &pre_true, vector<vector<idx_t>> &assignments) {
+                    const vector<vector<std::pair<idx_t, idx_t>>> &pre_true, const GraphPairMatrices &pair_matrices,
+                    vector<vector<idx_t>> &assignments) {
 	const idx_t k = op.side_widths.size();
 	const idx_t total_width = op.side_offsets.back() + op.side_widths.back();
 	auto &fn = op.node->Cast<BoundFunctionExpression>();
@@ -2936,16 +3178,18 @@ static void RunTerm(ClientContext &context, const PhysicalAIFactorGraph &op,
 	const idx_t ne = plan.edges.size();
 	vector<vector<std::pair<idx_t, idx_t>>> edge_pass(ne);
 	bool lazy_done = false;
-	// Keyed edges (an absorbed equi-join) exist only in the sparse scheduler's bucket form; the rewrite admits them
-	// under that scheduler and rejects cycles, so the dense and the staged schedules never see one.
-	const bool keyed = !op.exact_edges.empty();
+	// Keyed edges (an absorbed equi-join) exist only in the sparse scheduler's bucket form, and filtered edges (an
+	// absorbed plain predicate) only as its partner domains; the rewrite admits both under that scheduler and
+	// rejects cycles, so the dense and the staged schedules never see one.
+	const bool keyed = !op.exact_edges.empty() || !op.pair_filters.empty();
 	GraphKeyBuckets buckets(plan, sink, live);
+	GraphPairFilterState pair_filters(pair_matrices, plan, live);
 	{
 		vector<idx_t> parent_edge_of_side, side_level;
 		if (OrientForest(op, plan, sink, parent_edge_of_side, side_level)) {
 			if (keyed || AIVarcharSetting(context, "ai_factor_state", "dense") == "sparse") {
 				SparseLazyFactorGraphEvaluation(context, op, plan, term_limit, sink, query_text, parent_edge_of_side,
-				                                side_level, live, edge_pass, pre_true, buckets);
+				                                side_level, live, edge_pass, pre_true, buckets, pair_filters);
 			} else {
 				LazyFactorGraphEvaluation(context, op, plan, term_limit, sink, query_text, parent_edge_of_side,
 				                          side_level, live, edge_pass, pre_true);
@@ -2955,7 +3199,7 @@ static void RunTerm(ClientContext &context, const PhysicalAIFactorGraph &op,
 	}
 	if (!lazy_done && keyed) {
 		throw InternalException(
-		    "AIFactorGraph: a keyed graph has no staged schedule (rewrite gate should have caught it)");
+		    "AIFactorGraph: a keyed or filtered graph has no staged schedule (rewrite gate should have caught it)");
 	}
 	if (!lazy_done) {
 		// 1. Unary pre-pass: side predicates over member domains; a false member dies before any
@@ -3246,6 +3490,7 @@ void RunFactorGraphEvaluation(ClientContext &context, const PhysicalAIFactorGrap
 	const string query_text = context.GetCurrentQuery();
 	const idx_t k = op.side_widths.size();
 	const bool multi = op.terms.size() > 1;
+	const GraphPairMatrices pair_matrices(context, op, sink); // the plain predicates, decided once for every term
 	std::set<vector<idx_t>> union_set;
 	auto product_except = [&](const vector<idx_t> &skip) {
 		idx_t n = 1;
@@ -3348,7 +3593,7 @@ void RunFactorGraphEvaluation(ClientContext &context, const PhysicalAIFactorGrap
 		done[pick] = 1;
 		auto &plan = op.terms[pick];
 		vector<vector<idx_t>> assignments;
-		RunTerm(context, op, plan, multi ? -1 : op.limit, sink, query_text, live, pre_true, assignments);
+		RunTerm(context, op, plan, multi ? -1 : op.limit, sink, query_text, live, pre_true, pair_matrices, assignments);
 		if (!multi) {
 			state.assignments = std::move(assignments);
 			return;

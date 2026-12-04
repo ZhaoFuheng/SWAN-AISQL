@@ -41,8 +41,11 @@ private:
 	//! expressions are inlined into the call; consumers are rebound through the projection). No-op otherwise.
 	void TryPushBelowJoin(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> &root);
 	//! Filter(#region) over a folded region over a chain of cross products and INNER equi-joins -> one factor
-	//! graph over the chain's base sides; the joins' equalities become exact (call-free) edges. `root` is the
-	//! plan root, for the positional maps of operators above the replaced filter. False leaves `op` untouched.
+	//! graph over the chain's base sides; the joins' equalities become exact (call-free) edges. Under an
+	//! aggregate, a DISTINCT or a MARK join the chain may also hold plain predicates between two sides (a
+	//! filter of them, a join condition that is no equality): they become the graph's pair filters. `root` is
+	//! the plan root, for the consumer above and for the positional maps of operators above the replaced
+	//! filter. False leaves `op` untouched.
 	bool TryFactorGraph(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> &root);
 	void TryMarkExistential(LogicalOperator &op);
 	//! The duplicate-insensitive consumer of SemiConvertSweep above a FACTOR GRAPH: when everything it reads comes

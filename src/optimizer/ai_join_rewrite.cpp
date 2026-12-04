@@ -20,9 +20,12 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 
 #include "duckdb/common/enums/join_type.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/projection_index.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -381,9 +384,19 @@ void AIJoinRewrite::TryMarkExistential(LogicalOperator &op) {
 	}
 }
 
-//! Is `op` an INNER join the factor graph can absorb as exact edges: every condition an equality between a column
-//! of one input and a column of the other (DuckDB's planner computes any key expression in a projection below
-//! the join, so after column pruning the conditions are column references)?
+//! A join condition the graph takes as part of an exact edge: an equality between a column of one input and a
+//! column of the other (DuckDB's planner computes any key expression in a projection below the join, so after
+//! column pruning the conditions are column references).
+static bool IsKeyEquality(const JoinCondition &cond) {
+	// IS NOT DISTINCT FROM would match two NULL keys, which no bucket does: only plain equality. The bucket
+	// equality compares values of one type (the binder casts in a projection below).
+	return cond.IsComparison() && cond.GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
+	       cond.GetLHS().GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       cond.GetRHS().GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       cond.GetLHS().GetReturnType() == cond.GetRHS().GetReturnType();
+}
+
+//! Is `op` an INNER join the factor graph can absorb as exact edges: every condition a key equality?
 static bool IsAbsorbableEquiJoin(const LogicalOperator &op) {
 	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.children.size() != 2) {
 		return false;
@@ -393,12 +406,68 @@ static bool IsAbsorbableEquiJoin(const LogicalOperator &op) {
 		return false;
 	}
 	for (auto &cond : join.conditions) {
-		// IS NOT DISTINCT FROM would match two NULL keys, which no bucket does: only plain equality
-		if (!cond.IsComparison() || cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
-		    cond.GetLHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-		    cond.GetRHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-		    cond.GetLHS().GetReturnType() != cond.GetRHS().GetReturnType()) {
-			return false; // the bucket equality compares values of one type (the binder casts in a projection below)
+		if (!IsKeyEquality(cond)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Any function of ours in the expression, the speculative copies included.
+static bool ExprHasAnyAIFunction(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		const auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		if (StringUtil::StartsWith(name, "ai_") || StringUtil::StartsWith(name, "speculative_ai_")) {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!found && ExprHasAnyAIFunction(child)) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+//! An expression the graph can evaluate by itself for a pair of members, before any verdict: it calls nothing of
+//! ours and draws nothing, and it cannot throw. The graph shows it every pair of members of its two sides, and the
+//! plan it replaces may have kept some of them from it (the rows of a side that an AI predicate below the join
+//! removed), so a predicate that can fail on a value keeps the plan as it is.
+static bool IsPlainAndSafe(const Expression &expr) {
+	return !expr.IsVolatile() && !ExprHasAnyAIFunction(expr) && !AIExpressionCanThrowNonAI(expr);
+}
+
+//! An INNER join the graph can absorb together with conditions that are no key equalities (a.k < c.h, a join
+//! predicate such as a.k + c.h > 2): those become pair filters, the plain predicates the graph decides itself for
+//! each pair of members.
+static bool IsAbsorbablePairJoin(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.children.size() != 2) {
+		return false;
+	}
+	auto &join = op.Cast<LogicalComparisonJoin>();
+	if (join.join_type != JoinType::INNER || join.conditions.empty()) {
+		return false;
+	}
+	for (auto &cond : join.conditions) {
+		const bool plain = cond.IsComparison() ? IsPlainAndSafe(cond.GetLHS()) && IsPlainAndSafe(cond.GetRHS())
+		                                       : IsPlainAndSafe(cond.GetJoinExpression());
+		if (!plain) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! A filter that holds plain predicates only. Over a join chain they are pair filters of the graph (the filter
+//! AIRegionRewrite splits off below a region: `ai_filter(a.x, c.y) AND a.k + c.h > 2`).
+static bool IsAbsorbablePairFilter(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_FILTER || op.children.size() != 1 || op.expressions.empty()) {
+		return false;
+	}
+	for (auto &expr : op.expressions) {
+		if (!IsPlainAndSafe(*expr)) {
+			return false;
 		}
 	}
 	return true;
@@ -420,19 +489,70 @@ static bool SubtreeThrowsOrDraws(const LogicalOperator &op) {
 	return false;
 }
 
+//! Is the filter `op` read, through operators that decide each row from its own values, by something a factor
+//! graph serves better than a region does: an aggregate or a DISTINCT (an existential side, one row per distinct
+//! tuple, multiplicities), a MARK join it is the right side of (EXISTS / IN), or a materialized CTE it defines
+//! (several aggregates over one join)? The graph is tried for a plain predicate between two sides only then. Where
+//! the rows are the query's own result the region over the join stays: it asks the same pairs and hands rows on
+//! as they are decided, while the graph answers only once every pair is.
+static bool GraphConsumerAbove(LogicalOperator &root, LogicalOperator &op) {
+	optional_ptr<LogicalOperator> cur = &op;
+	while (auto parent = ParentOf(root, *cur)) {
+		switch (parent->type) {
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+		case LogicalOperatorType::LOGICAL_FILTER:
+			break;
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			return true;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+			return parent->Cast<LogicalComparisonJoin>().join_type == JoinType::MARK && parent->children.size() == 2 &&
+			       parent->children[1].get() == cur.get();
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			return parent->children[0].get() == cur.get();
+		default:
+			if (!LogicalAIRegion::TryCast(*parent)) {
+				return false;
+			}
+			break;
+		}
+		cur = parent.get();
+	}
+	return false;
+}
+
 bool AIJoinRewrite::TryFactorGraph(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> &root) {
 	// Match: Filter(sole predicate == #region output) over AIRegion(folded conjunctive node) over a
 	// chain of cross products and INNER equi-joins. The folded node's leaves must each read one side
 	// (unary) or two sides (edge), with at least one edge -- a semantic pair leaf or an absorbed join --
 	// then the region collapses into an n-ary factor graph (member/pair domains with exact backward
 	// pruning; neither the cross product nor the join's fan-out ever materializes).
+	// Where a consumer above can use the graph (GraphConsumerAbove), the chain may also hold PLAIN predicates
+	// between two sides: a filter of them, or an inner join with conditions that are no key equalities. They
+	// become pair filters, decided by the graph itself for every pair of members before any call.
 	if (op->type != LogicalOperatorType::LOGICAL_FILTER || op->expressions.size() != 1 || op->children.size() != 1) {
 		return false;
 	}
 	auto *region = LogicalAIRegion::TryCast(*op->children[0]);
-	if (!region || region->limit >= 0 || region->children.size() != 1 ||
-	    (region->children[0]->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
-	     !IsAbsorbableEquiJoin(*region->children[0]))) {
+	if (!region || region->limit >= 0 || region->children.size() != 1) {
+		return false;
+	}
+	const bool sparse_state = AIVarcharSetting(optimizer.context, "ai_factor_state", "sparse") == "sparse";
+	// Pair filters exist only as the sparse scheduler's partner domains (as key buckets do).
+	const bool pair_filters_wanted = sparse_state && GraphConsumerAbove(*root, *op);
+	std::function<bool(const LogicalOperator &, bool)> chain_element = [&](const LogicalOperator &child,
+	                                                                       bool with_pair_filters) {
+		if (child.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || IsAbsorbableEquiJoin(child)) {
+			return true;
+		}
+		if (!with_pair_filters) {
+			return false;
+		}
+		// a filter is part of the chain only over more of the chain: over a base input it is that side's own
+		return IsAbsorbablePairJoin(child) ||
+		       (IsAbsorbablePairFilter(child) && chain_element(*child.children[0], true));
+	};
+	if (!chain_element(*region->children[0], pair_filters_wanted)) {
 		return false;
 	}
 	auto &pred_ref = *op->expressions[0];
@@ -510,202 +630,319 @@ bool AIJoinRewrite::TryFactorGraph(unique_ptr<LogicalOperator> &op, unique_ptr<L
 	if (fn.GetChildren().size() < 1 + 3 * n) {
 		return false;
 	}
-	// flatten the chain into its base sides; the equi-joins' conditions become exact edges once the sides are known
-	vector<unique_ptr<LogicalOperator> *> sides;
-	vector<std::pair<ColumnBinding, ColumnBinding>> equalities; // (left column, right column) of each join condition
-	std::function<void(unique_ptr<LogicalOperator> &)> flatten = [&](unique_ptr<LogicalOperator> &child) {
-		if (child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
-			flatten(child->children[0]);
-			flatten(child->children[1]);
-		} else if (IsAbsorbableEquiJoin(*child)) {
-			for (auto &cond : child->Cast<LogicalComparisonJoin>().conditions) {
-				equalities.emplace_back(cond.GetLHS().Cast<BoundColumnRefExpression>().Binding(),
-				                        cond.GetRHS().Cast<BoundColumnRefExpression>().Binding());
+	// One try at the graph over the chain: with the plain predicates between its sides as pair filters, or with
+	// the operators that hold them left as sides of their own (the shape before pair filters existed). Nothing in
+	// the plan is touched until every check has passed, so a failed try leaves the next one, or the fallbacks,
+	// the plan as it was.
+	auto attempt = [&](const bool with_pair_filters) -> bool {
+		// flatten the chain into its base sides; the joins' key equalities become exact edges and every other
+		// predicate a pair filter once the sides are known
+		struct KeyEquality {
+			ColumnBinding left;
+			ColumnBinding right;
+			LogicalType type;
+		};
+		vector<unique_ptr<LogicalOperator> *> sides;
+		vector<KeyEquality> equalities;                 // (left column, right column) of each key equality
+		vector<unique_ptr<Expression>> pair_predicates; // the other conjuncts, copied
+		std::function<void(unique_ptr<Expression>)> add_conjuncts = [&](unique_ptr<Expression> expr) {
+			if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				ExpressionIterator::EnumerateChildren(
+				    *expr, [&](unique_ptr<Expression> &child) { add_conjuncts(std::move(child)); });
+				return;
 			}
-			flatten(child->children[0]);
-			flatten(child->children[1]);
-		} else {
-			sides.push_back(&child);
-		}
-	};
-	flatten(region->children[0]);
-	if (sides.size() < 2) {
-		return false;
-	}
-	vector<vector<ColumnBinding>> side_bindings;
-	side_bindings.reserve(sides.size());
-	for (auto *side : sides) {
-		side_bindings.push_back((*side)->GetColumnBindings());
-	}
-	auto side_of_binding = [&](const ColumnBinding &b) -> idx_t {
-		for (idx_t s = 0; s < side_bindings.size(); s++) {
-			if (std::find(side_bindings[s].begin(), side_bindings[s].end(), b) != side_bindings[s].end()) {
-				return s;
+			pair_predicates.push_back(std::move(expr));
+		};
+		std::function<void(unique_ptr<LogicalOperator> &)> flatten = [&](unique_ptr<LogicalOperator> &child) {
+			if (child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+				flatten(child->children[0]);
+				flatten(child->children[1]);
+			} else if (IsAbsorbableEquiJoin(*child) || (with_pair_filters && IsAbsorbablePairJoin(*child))) {
+				for (auto &cond : child->Cast<LogicalComparisonJoin>().conditions) {
+					if (IsKeyEquality(cond)) {
+						equalities.push_back(KeyEquality {cond.GetLHS().Cast<BoundColumnRefExpression>().Binding(),
+						                                  cond.GetRHS().Cast<BoundColumnRefExpression>().Binding(),
+						                                  cond.GetLHS().GetReturnType()});
+					} else {
+						add_conjuncts(JoinCondition::CreateExpression(cond.Copy()));
+					}
+				}
+				flatten(child->children[0]);
+				flatten(child->children[1]);
+			} else if (with_pair_filters && IsAbsorbablePairFilter(*child) &&
+			           chain_element(*child->children[0], true)) {
+				for (auto &expr : child->expressions) {
+					add_conjuncts(expr->Copy());
+				}
+				flatten(child->children[0]);
+			} else {
+				sides.push_back(&child);
 			}
+		};
+		flatten(region->children[0]);
+		if (sides.size() < 2) {
+			return false;
 		}
-		return side_bindings.size();
-	};
-	// Exact edges: one per pair of sides an equality connects, its conditions' columns as key positions within
-	// each side's row (several conditions between the same two sides form one composite key).
-	vector<AIExactEdge> exact_edges;
-	for (auto &eq : equalities) {
-		idx_t a = side_of_binding(eq.first), b = side_of_binding(eq.second);
-		if (a >= sides.size() || b >= sides.size() || a == b) {
-			return false; // a key the chain does not own, or both keys on one side: not our shape
-		}
-		ColumnBinding ka = eq.first, kb = eq.second;
-		if (a > b) {
-			std::swap(a, b);
-			std::swap(ka, kb);
-		}
-		const idx_t pos_a = NumericCast<idx_t>(std::find(side_bindings[a].begin(), side_bindings[a].end(), ka) -
-		                                       side_bindings[a].begin());
-		const idx_t pos_b = NumericCast<idx_t>(std::find(side_bindings[b].begin(), side_bindings[b].end(), kb) -
-		                                       side_bindings[b].begin());
-		auto it = std::find_if(exact_edges.begin(), exact_edges.end(),
-		                       [&](const AIExactEdge &e) { return e.s == a && e.t == b; });
-		if (it == exact_edges.end()) {
-			exact_edges.push_back(AIExactEdge {a, b, {}, {}});
-			it = exact_edges.end() - 1;
-		}
-		it->s_cols.push_back(pos_a);
-		it->t_cols.push_back(pos_b);
-	}
-	// A keyed graph confines every pair domain to equal-key buckets, which only the sparse scheduler walks (the
-	// dense scheduler and the staged fallback enumerate whole pair domains).
-	if (!exact_edges.empty() && AIVarcharSetting(optimizer.context, "ai_factor_state", "sparse") != "sparse") {
-		return false;
-	}
-	// An absorbed join evaluates both inputs in full; a side that can throw or draw keeps the native join, whose
-	// empty build side would have cut the other side short.
-	if (!exact_edges.empty()) {
+		vector<vector<ColumnBinding>> side_bindings;
+		side_bindings.reserve(sides.size());
 		for (auto *side : sides) {
-			if (SubtreeThrowsOrDraws(**side)) {
+			side_bindings.push_back((*side)->GetColumnBindings());
+		}
+		auto side_of_binding = [&](const ColumnBinding &b) -> idx_t {
+			for (idx_t s = 0; s < side_bindings.size(); s++) {
+				if (std::find(side_bindings[s].begin(), side_bindings[s].end(), b) != side_bindings[s].end()) {
+					return s;
+				}
+			}
+			return side_bindings.size();
+		};
+		bool ok = true;
+		bool any_edge = false;
+		std::function<void(const Expression &, vector<idx_t> &)> collect_sides = [&](const Expression &e,
+		                                                                             vector<idx_t> &leaf_sides) {
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				const idx_t s = side_of_binding(e.Cast<BoundColumnRefExpression>().Binding());
+				if (s >= side_bindings.size()) {
+					ok = false; // references something outside the cross -> not our shape
+				} else if (std::find(leaf_sides.begin(), leaf_sides.end(), s) == leaf_sides.end()) {
+					leaf_sides.push_back(s);
+				}
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(e,
+			                                      [&](const Expression &child) { collect_sides(child, leaf_sides); });
+		};
+		// Pair filters: one per pair of sides a plain predicate reads, the AND of the predicates on that pair. A
+		// predicate that reads ONE side is that side's own filter and goes below the graph (DuckDB leaves one above
+		// the join when it has rewritten a.k + c.h > 2 to a.k + a.g > 2 on the strength of a.g = c.h); one that
+		// reads three sides, or none, is neither, and this try ends.
+		struct PairFilter {
+			idx_t s;
+			idx_t t;
+			unique_ptr<Expression> predicate;
+		};
+		vector<PairFilter> pair_filters;
+		vector<vector<unique_ptr<Expression>>> side_predicates(sides.size());
+		auto pair_filter_of = [&](idx_t a, idx_t b) {
+			return std::find_if(pair_filters.begin(), pair_filters.end(),
+			                    [&](const PairFilter &f) { return f.s == MinValue(a, b) && f.t == MaxValue(a, b); });
+		};
+		for (auto &predicate : pair_predicates) {
+			vector<idx_t> read;
+			collect_sides(*predicate, read);
+			if (!ok || read.empty() || read.size() > 2 || predicate->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+				return false;
+			}
+			if (read.size() == 1) {
+				side_predicates[read[0]].push_back(std::move(predicate));
+				continue;
+			}
+			auto it = pair_filter_of(read[0], read[1]);
+			if (it == pair_filters.end()) {
+				pair_filters.push_back(
+				    PairFilter {MinValue(read[0], read[1]), MaxValue(read[0], read[1]), std::move(predicate)});
+			} else {
+				it->predicate = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+				                                                      std::move(it->predicate), std::move(predicate));
+			}
+		}
+		// Exact edges: one per pair of sides an equality connects, its conditions' columns as key positions within
+		// each side's row (several conditions between the same two sides form one composite key). An equality
+		// between two sides that have a pair filter joins that filter instead: the edge's pair domain is then one
+		// bit matrix, not buckets cut down by a predicate.
+		vector<AIExactEdge> exact_edges;
+		for (auto &eq : equalities) {
+			idx_t a = side_of_binding(eq.left), b = side_of_binding(eq.right);
+			if (a >= sides.size() || b >= sides.size() || a == b) {
+				return false; // a key the chain does not own, or both keys on one side: not our shape
+			}
+			auto filter = pair_filter_of(a, b);
+			if (filter != pair_filters.end()) {
+				filter->predicate = make_uniq<BoundConjunctionExpression>(
+				    ExpressionType::CONJUNCTION_AND, std::move(filter->predicate),
+				    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+				                                      make_uniq<BoundColumnRefExpression>(eq.type, eq.left),
+				                                      make_uniq<BoundColumnRefExpression>(eq.type, eq.right)));
+				continue;
+			}
+			ColumnBinding ka = eq.left, kb = eq.right;
+			if (a > b) {
+				std::swap(a, b);
+				std::swap(ka, kb);
+			}
+			const idx_t pos_a = NumericCast<idx_t>(std::find(side_bindings[a].begin(), side_bindings[a].end(), ka) -
+			                                       side_bindings[a].begin());
+			const idx_t pos_b = NumericCast<idx_t>(std::find(side_bindings[b].begin(), side_bindings[b].end(), kb) -
+			                                       side_bindings[b].begin());
+			auto it = std::find_if(exact_edges.begin(), exact_edges.end(),
+			                       [&](const AIExactEdge &e) { return e.s == a && e.t == b; });
+			if (it == exact_edges.end()) {
+				exact_edges.push_back(AIExactEdge {a, b, {}, {}});
+				it = exact_edges.end() - 1;
+			}
+			it->s_cols.push_back(pos_a);
+			it->t_cols.push_back(pos_b);
+		}
+		// A keyed graph confines every pair domain to equal-key buckets, which only the sparse scheduler walks (the
+		// dense scheduler and the staged fallback enumerate whole pair domains). Pair filters likewise.
+		bool side_filtered = false;
+		for (auto &predicates : side_predicates) {
+			side_filtered = side_filtered || !predicates.empty();
+		}
+		const bool confined = !exact_edges.empty() || !pair_filters.empty() || side_filtered;
+		if (confined && !sparse_state) {
+			return false;
+		}
+		// An absorbed join evaluates both inputs in full; a side that can throw or draw keeps the native join, whose
+		// empty build side would have cut the other side short.
+		if (confined) {
+			for (auto *side : sides) {
+				if (SubtreeThrowsOrDraws(**side)) {
+					return false;
+				}
+			}
+		}
+		// Pair-domain guard. The sparse scheduler's state follows the calls made, not the domain, so it takes any
+		// forest of edges whatever the sides' sizes. The dense scheduler keeps one byte per (left, right) pair of
+		// each edge, and a cyclic edge graph takes the staged schedule, which materialises each edge's live pair
+		// list: for those, above ai_factor_pair_limit estimated pairs (the sides' cardinalities, an upper bound on
+		// their distinct inputs) the plan is left to the region over the cross product, which streams the pairs.
+		// A pair filter keeps two bits per pair of its two sides: the same limit.
+		const uint64_t pair_limit = AIUBigintSetting(optimizer.context, "ai_factor_pair_limit", 100000000ULL);
+		vector<idx_t> side_card(sides.size(), 0);
+		for (idx_t s = 0; s < sides.size(); s++) {
+			side_card[s] = (*sides[s])->EstimateCardinality(optimizer.context);
+		}
+		double largest_domain = 0;
+		vector<idx_t> uf(sides.size()); // union-find over sides: a cycle = an edge inside one component
+		for (idx_t s = 0; s < sides.size(); s++) {
+			uf[s] = s;
+		}
+		std::function<idx_t(idx_t)> find = [&](idx_t s) {
+			return uf[s] == s ? s : (uf[s] = find(uf[s]));
+		};
+		bool cyclic = false;
+		std::set<std::pair<idx_t, idx_t>> seen_edges; // leaves on the same two sides share one edge
+		// Each leaf's sides, then the tree's factors: the top-level conjuncts (ANDs flattened), each a leaf or an
+		// OR/NOT subtree whose leaves read one side or one pair of sides. A factor spanning three sides, or an
+		// OR/NOT at the top that spans three sides, is not a factor and the join stays a region.
+		vector<vector<idx_t>> all_leaf_sides(n);
+		std::set<idx_t> sides_read; // the sides any leaf reads
+		for (idx_t l = 0; l < n && ok; l++) {
+			for (idx_t part = 0; part < 3; part++) {
+				collect_sides(*fn.GetChildren()[1 + part * n + l], all_leaf_sides[l]);
+			}
+			std::sort(all_leaf_sides[l].begin(), all_leaf_sides[l].end());
+			sides_read.insert(all_leaf_sides[l].begin(), all_leaf_sides[l].end());
+		}
+		// Over an absorbed join, a node whose leaves all read ONE side is the push-below's case (a streaming region on
+		// the reduced side, no sink of both inputs); the graph takes the node only when its leaves span two sides.
+		if (!exact_edges.empty() && sides_read.size() < 2) {
+			return false;
+		}
+		// The node's terms: one when the tree is a conjunction of factors, else its disjunctive normal form
+		// (capped by ai_factor_max_terms), each term a conjunctive factor graph, results united.
+		const idx_t max_terms = NumericCast<idx_t>(AIUBigintSetting(optimizer.context, "ai_factor_max_terms", 16));
+		vector<vector<AIFactor>> terms;
+		if (!ok || !AIFactorTerms(*tree, all_leaf_sides, max_terms, terms)) {
+			return false;
+		}
+		// A pair filter narrows the pair domain of a semantic factor: every term has to hold one on the filter's two
+		// sides (a term without one would need the predicate as an edge of its own, which the graph does not have),
+		// and the pair domain has to fit the filter's bit matrix.
+		for (auto &filter : pair_filters) {
+			for (auto &factors : terms) {
+				const bool beside_a_factor = std::any_of(factors.begin(), factors.end(), [&](const AIFactor &factor) {
+					return factor.sides.size() == 2 && factor.sides[0] == filter.s && factor.sides[1] == filter.t;
+				});
+				if (!beside_a_factor) {
+					return false;
+				}
+			}
+			if (static_cast<double>(side_card[filter.s]) * static_cast<double>(side_card[filter.t]) >
+			    static_cast<double>(pair_limit)) {
 				return false;
 			}
 		}
-	}
-	bool ok = true;
-	bool any_edge = false;
-	std::function<void(const Expression &, vector<idx_t> &)> collect_sides = [&](const Expression &e,
-	                                                                             vector<idx_t> &leaf_sides) {
-		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			const idx_t s = side_of_binding(e.Cast<BoundColumnRefExpression>().Binding());
-			if (s >= side_bindings.size()) {
-				ok = false; // references something outside the cross -> not our shape
-			} else if (std::find(leaf_sides.begin(), leaf_sides.end(), s) == leaf_sides.end()) {
-				leaf_sides.push_back(s);
+		any_edge = terms.size() > 1 || !exact_edges.empty(); // several terms, or a join, are worth the graph even
+		                                                     // where every semantic factor is one-sided
+		for (auto &factors : terms) {
+			for (idx_t s = 0; s < sides.size(); s++) {
+				uf[s] = s; // the cycle check is per term
 			}
-			return;
-		}
-		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { collect_sides(child, leaf_sides); });
-	};
-	// Pair-domain guard. The sparse scheduler's state follows the calls made, not the domain, so it takes any
-	// forest of edges whatever the sides' sizes. The dense scheduler keeps one byte per (left, right) pair of
-	// each edge, and a cyclic edge graph takes the staged schedule, which materialises each edge's live pair
-	// list: for those, above ai_factor_pair_limit estimated pairs (the sides' cardinalities, an upper bound on
-	// their distinct inputs) the plan is left to the region over the cross product, which streams the pairs.
-	const uint64_t pair_limit = AIUBigintSetting(optimizer.context, "ai_factor_pair_limit", 100000000ULL);
-	const bool sparse_state = AIVarcharSetting(optimizer.context, "ai_factor_state", "sparse") == "sparse";
-	vector<idx_t> side_card(sides.size(), 0);
-	for (idx_t s = 0; s < sides.size(); s++) {
-		side_card[s] = (*sides[s])->EstimateCardinality(optimizer.context);
-	}
-	double largest_domain = 0;
-	vector<idx_t> uf(sides.size()); // union-find over sides: a cycle = an edge inside one component
-	for (idx_t s = 0; s < sides.size(); s++) {
-		uf[s] = s;
-	}
-	std::function<idx_t(idx_t)> find = [&](idx_t s) {
-		return uf[s] == s ? s : (uf[s] = find(uf[s]));
-	};
-	bool cyclic = false;
-	std::set<std::pair<idx_t, idx_t>> seen_edges; // leaves on the same two sides share one edge
-	// Each leaf's sides, then the tree's factors: the top-level conjuncts (ANDs flattened), each a leaf or an
-	// OR/NOT subtree whose leaves read one side or one pair of sides. A factor spanning three sides, or an
-	// OR/NOT at the top that spans three sides, is not a factor and the join stays a region.
-	vector<vector<idx_t>> all_leaf_sides(n);
-	std::set<idx_t> sides_read; // the sides any leaf reads
-	for (idx_t l = 0; l < n && ok; l++) {
-		for (idx_t part = 0; part < 3; part++) {
-			collect_sides(*fn.GetChildren()[1 + part * n + l], all_leaf_sides[l]);
-		}
-		std::sort(all_leaf_sides[l].begin(), all_leaf_sides[l].end());
-		sides_read.insert(all_leaf_sides[l].begin(), all_leaf_sides[l].end());
-	}
-	// Over an absorbed join, a node whose leaves all read ONE side is the push-below's case (a streaming region on
-	// the reduced side, no sink of both inputs); the graph takes the node only when its leaves span two sides.
-	if (!exact_edges.empty() && sides_read.size() < 2) {
-		return false;
-	}
-	// The node's terms: one when the tree is a conjunction of factors, else its disjunctive normal form
-	// (capped by ai_factor_max_terms), each term a conjunctive factor graph, results united.
-	const idx_t max_terms = NumericCast<idx_t>(AIUBigintSetting(optimizer.context, "ai_factor_max_terms", 16));
-	vector<vector<AIFactor>> terms;
-	if (!ok || !AIFactorTerms(*tree, all_leaf_sides, max_terms, terms)) {
-		return false;
-	}
-	any_edge = terms.size() > 1 || !exact_edges.empty(); // several terms, or a join, are worth the graph even
-	                                                     // where every semantic factor is one-sided
-	for (auto &factors : terms) {
-		for (idx_t s = 0; s < sides.size(); s++) {
-			uf[s] = s; // the cycle check is per term
-		}
-		seen_edges.clear();
-		// the absorbed joins connect their sides in every term; a semantic edge between the same two sides merges
-		// into that edge (one edge, keyed and semantic) rather than closing a cycle
-		for (auto &exact : exact_edges) {
-			seen_edges.insert(std::make_pair(exact.s, exact.t));
-			const idx_t a = find(exact.s), b = find(exact.t);
-			if (a == b) {
-				cyclic = true;
-			} else {
-				uf[a] = b;
-			}
-		}
-		for (auto &factor : factors) {
-			if (factor.sides.size() != 2) {
-				continue;
-			}
-			const double pairs =
-			    static_cast<double>(side_card[factor.sides[0]]) * static_cast<double>(side_card[factor.sides[1]]);
-			largest_domain = MaxValue<double>(largest_domain, pairs);
-			const auto key = std::make_pair(factor.sides[0], factor.sides[1]);
-			if (seen_edges.insert(key).second) {
-				const idx_t a = find(factor.sides[0]), b = find(factor.sides[1]);
+			seen_edges.clear();
+			// the absorbed joins connect their sides in every term; a semantic edge between the same two sides merges
+			// into that edge (one edge, keyed and semantic) rather than closing a cycle
+			for (auto &exact : exact_edges) {
+				seen_edges.insert(std::make_pair(exact.s, exact.t));
+				const idx_t a = find(exact.s), b = find(exact.t);
 				if (a == b) {
-					cyclic = true; // an edge between two already-connected sides closes a cycle
+					cyclic = true;
 				} else {
 					uf[a] = b;
 				}
 			}
-			any_edge = true;
+			for (auto &factor : factors) {
+				if (factor.sides.size() != 2) {
+					continue;
+				}
+				const double pairs =
+				    static_cast<double>(side_card[factor.sides[0]]) * static_cast<double>(side_card[factor.sides[1]]);
+				largest_domain = MaxValue<double>(largest_domain, pairs);
+				const auto key = std::make_pair(factor.sides[0], factor.sides[1]);
+				if (seen_edges.insert(key).second) {
+					const idx_t a = find(factor.sides[0]), b = find(factor.sides[1]);
+					if (a == b) {
+						cyclic = true; // an edge between two already-connected sides closes a cycle
+					} else {
+						uf[a] = b;
+					}
+				}
+				any_edge = true;
+			}
 		}
+		if ((!sparse_state || cyclic) && largest_domain > static_cast<double>(pair_limit)) {
+			ok = false; // too large a pair domain for per-pair state
+		}
+		if (cyclic && confined) {
+			ok = false; // the staged (cyclic) schedule walks whole pair domains: it has no keyed or filtered form
+		}
+		if (!ok || !any_edge) {
+			return false;
+		}
+		// The filter's output as its parents index it: an absorbed join may have projected side columns away, and
+		// the graph exposes every side column, so the positional maps above are remapped by binding identity (the
+		// consumers' column references re-resolve against the wider output on their own).
+		const auto filter_out = op->GetColumnBindings();
+		auto graph = make_uniq<LogicalAIFactorGraph>(
+		    region->region_index, folded_local ? std::move(folded_local) : std::move(region->expressions[0]));
+		graph->exact_edges = std::move(exact_edges);
+		for (auto &filter : pair_filters) {
+			graph->pair_filter_sides.emplace_back(filter.s, filter.t);
+			graph->expressions.push_back(std::move(filter.predicate));
+		}
+		for (idx_t s = 0; s < sides.size(); s++) {
+			StripSpeculativeBelow(*sides[s]);
+			if (!side_predicates[s].empty()) {
+				// the side's own plain predicates: a filter over it, so the rows they drop never become members
+				auto side_filter = make_uniq<LogicalFilter>();
+				side_filter->expressions = std::move(side_predicates[s]);
+				side_filter->children.push_back(std::move(*sides[s]));
+				side_filter->ResolveOperatorTypes();
+				graph->children.push_back(std::move(side_filter));
+			} else {
+				graph->children.push_back(std::move(*sides[s]));
+			}
+		}
+		graph->ResolveOperatorTypes();
+		op = std::move(graph);
+		RemapParentPositionalMaps(*root, *op, filter_out);
+		return true;
+	};
+	if (pair_filters_wanted && attempt(true)) {
+		return true;
 	}
-	if ((!sparse_state || cyclic) && largest_domain > static_cast<double>(pair_limit)) {
-		ok = false; // too large a pair domain for per-pair state
-	}
-	if (cyclic && !exact_edges.empty()) {
-		ok = false; // the staged (cyclic) schedule walks whole pair domains: it has no keyed form
-	}
-	if (!ok || !any_edge) {
-		return false;
-	}
-	// The filter's output as its parents index it: an absorbed join may have projected side columns away, and
-	// the graph exposes every side column, so the positional maps above are remapped by binding identity (the
-	// consumers' column references re-resolve against the wider output on their own).
-	const auto filter_out = op->GetColumnBindings();
-	auto graph = make_uniq<LogicalAIFactorGraph>(
-	    region->region_index, folded_local ? std::move(folded_local) : std::move(region->expressions[0]));
-	graph->exact_edges = std::move(exact_edges);
-	for (auto *side : sides) {
-		StripSpeculativeBelow(*side);
-		graph->children.push_back(std::move(*side));
-	}
-	graph->ResolveOperatorTypes();
-	op = std::move(graph);
-	RemapParentPositionalMaps(*root, *op, filter_out);
-	return true;
+	return chain_element(*region->children[0], false) && attempt(false);
 }
 
 //===--------------------------------------------------------------------===//

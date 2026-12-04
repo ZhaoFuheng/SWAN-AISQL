@@ -1,0 +1,321 @@
+# name: test/sql/factor_join/calls_vs_plan_as_written.test
+# description: The optimized plan of a semantic join never asks the model more often than the plan as written
+# group: [factor_join]
+
+#              (the other tests compare ROWS between the two plans. This one compares CALLS: each query runs with
+#              the whole optimizer stack off and then with it on, one request in flight, so that no count
+#              depends on what else is in flight. The optimized plan may ask a first sample of a predicate it then
+#              never needs, a handful of calls; it must not ask more than that. Two planning flaws passed every
+#              row comparison and were found by this count. An AI predicate ANDed with a plain one in a join's
+#              condition was left outside the node the other AI predicates were folded into, and was asked first,
+#              for every pair: 86 calls where the plan as written makes 30. And the semi-join reducer copied a
+#              join whose condition was an AI predicate into a reduction of its neighbour, which asked every pair
+#              although a predicate on one table had already emptied the real join: 126 calls for 6. Queries under
+#              a LIMIT are left out: there the region asks a wave at a time on purpose.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+statement ok
+SET ai_concurrency = 1;
+
+# a: 10 rows; c: 40 rows, 20 distinct texts, each twice; d: 6 rows; b: 12 rows that join a on its key
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS k, (i % 2)::INTEGER AS g, 'item ' || i AS x FROM range(10) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || (i % 20) AS y, ((i % 20) % 5)::INTEGER AS h FROM range(40) r(i);
+
+statement ok
+CREATE TABLE d AS SELECT 'tag ' || i AS z, i::INTEGER AS n FROM range(6) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT (i % 6)::INTEGER AS bid, i::INTEGER AS q FROM range(12) r(i);
+
+statement ok
+CREATE TABLE calls (shape VARCHAR, consumer VARCHAR, plan VARCHAR, n BIGINT);
+
+# ---- the joins, each a view the planner inlines
+# a pair predicate; ... with a plain predicate between the tables
+statement ok
+CREATE VIEW v_pair AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE VIEW v_plain AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+
+# ... and a predicate on one table, on each table, on each table where the first one fails every row
+statement ok
+CREATE VIEW v_plain_a AS SELECT * FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7 AND ai_filter('[p=30] a ok? ' || a.x);
+
+statement ok
+CREATE VIEW v_plain_both AS SELECT * FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7 AND ai_filter('[p=30] a ok? ' || a.x) AND ai_filter('[p=50] c ok? ' || c.y);
+
+statement ok
+CREATE VIEW v_plain_fail AS SELECT * FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7 AND ai_filter('[p=0] a never? ' || a.x) AND ai_filter('[p=50] c ok? ' || c.y);
+
+# the same without the plain predicate
+statement ok
+CREATE VIEW v_both AS SELECT * FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=30] a ok? ' || a.x) AND ai_filter('[p=50] c ok? ' || c.y);
+
+# two pair predicates and a plain one
+statement ok
+CREATE VIEW v_two_pair AS SELECT * FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=60] m2? ' || c.y || ' / ' || a.x) AND a.k + c.h > 7;
+
+# a join condition that is no equality, with a predicate on one table
+statement ok
+CREATE VIEW v_ne AS SELECT * FROM a JOIN c ON a.k <> c.h
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] c ok? ' || c.y);
+
+# an equi-join with a predicate on each table; ... with a pair predicate and a plain one as well
+statement ok
+CREATE VIEW v_keyed AS SELECT * FROM a JOIN c ON a.g = c.h
+WHERE ai_filter('[p=30] a ok? ' || a.x) AND ai_filter('[p=50] c ok? ' || c.y);
+
+statement ok
+CREATE VIEW v_keyed_pair AS SELECT * FROM a JOIN c ON a.g = c.h
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=30] a ok? ' || a.x) AND a.k + c.h > 3;
+
+# three tables in a chain, a plain predicate on the first edge, a predicate on the first table
+statement ok
+CREATE VIEW v_three AS SELECT * FROM a, c, d
+WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z)
+  AND a.k + c.h > 7 AND ai_filter('[p=30] a ok? ' || a.x);
+
+# a semantic join and a relational one; ... with a predicate that fails every row of a
+statement ok
+CREATE VIEW v_rel AS SELECT * FROM a, c, b WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND b.bid = a.k;
+
+statement ok
+CREATE VIEW v_rel_fail AS SELECT * FROM a, c, b
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND b.bid = a.k AND ai_filter('[p=0] a never? ' || a.x);
+
+# the pair predicate written as a join condition, of an inner join and of a LEFT JOIN; a chain of three tables;
+# a relational join on each table
+statement ok
+CREATE VIEW v_on_fail AS SELECT * FROM a JOIN c ON ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) JOIN b ON b.bid = a.k
+WHERE ai_filter('[p=0] a never? ' || a.x);
+
+statement ok
+CREATE VIEW v_left_fail AS SELECT * FROM a LEFT JOIN c ON ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) JOIN b ON b.bid = a.k
+WHERE ai_filter('[p=0] a never? ' || a.x);
+
+statement ok
+CREATE VIEW v_chain_fail AS SELECT * FROM a, c, d, b
+WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z)
+  AND b.bid = a.k AND ai_filter('[p=0] a never? ' || a.x);
+
+statement ok
+CREATE VIEW v_two_rel AS SELECT * FROM a, c, b, d
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND b.bid = a.k AND d.n = c.h;
+
+# ---------------------------------------------------------------------------------------------------------
+# every join under a count, a DISTINCT over one table, a DISTINCT aggregate with a minimum, and as rows
+# ---------------------------------------------------------------------------------------------------------
+foreach shape v_pair v_plain v_plain_a v_plain_both v_plain_fail v_both v_two_pair v_ne v_keyed v_keyed_pair v_three v_rel v_rel_fail v_on_fail v_left_fail v_chain_fail v_two_rel
+
+foreach consumer count(*) DISTINCT(x) count(DISTINCT(y)),min(k) x,y
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+SELECT {consumer} FROM {shape};
+
+statement ok
+INSERT INTO calls SELECT '{shape}', '{consumer}', 'written', coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+SELECT {consumer} FROM {shape};
+
+statement ok
+INSERT INTO calls SELECT '{shape}', '{consumer}', 'optimized', coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+
+endloop
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------
+# grouped, with a HAVING predicate on the group key that fails every group
+# ---------------------------------------------------------------------------------------------------------
+#              (DuckDB moves a HAVING predicate that reads only group keys below the aggregate, onto table a, so
+#              the plan as written asks it for the two keys, finds a empty and never reaches the join. The
+#              optimized plan has to know as much: a predicate about two values is not one to ask after the pairs.
+#              The HAVING is inside each view, so nothing stands between it and the aggregate.)
+statement ok
+CREATE VIEW h_pair AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS ys FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)
+GROUP BY a.g HAVING ai_filter('[p=0] group never? ' || a.g);
+
+statement ok
+CREATE VIEW h_plain AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS ys FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7
+GROUP BY a.g HAVING ai_filter('[p=0] group never? ' || a.g);
+
+statement ok
+CREATE VIEW h_plain_a AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS ys FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7 AND ai_filter('[p=30] a ok? ' || a.x)
+GROUP BY a.g HAVING ai_filter('[p=0] group never? ' || a.g);
+
+statement ok
+CREATE VIEW h_keyed AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS ys FROM a JOIN c ON a.g = c.h
+WHERE ai_filter('[p=30] a ok? ' || a.x) AND ai_filter('[p=50] c ok? ' || c.y)
+GROUP BY a.g HAVING ai_filter('[p=0] group never? ' || a.g);
+
+statement ok
+CREATE VIEW h_keyed_pair AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS ys FROM a JOIN c ON a.g = c.h
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=30] a ok? ' || a.x) AND a.k + c.h > 3
+GROUP BY a.g HAVING ai_filter('[p=0] group never? ' || a.g);
+
+statement ok
+CREATE VIEW h_three AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS ys FROM a, c, d
+WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z)
+GROUP BY a.g HAVING ai_filter('[p=0] group never? ' || a.g);
+
+# a semantic join and a relational one; ... with a plain predicate between the tables of the semantic join
+statement ok
+CREATE VIEW h_rel AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS ys FROM a, c, b
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND b.bid = a.k
+GROUP BY a.g HAVING ai_filter('[p=0] group never? ' || a.g);
+
+statement ok
+CREATE VIEW h_two_rel AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS ys FROM a, c, b, d
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND b.bid = a.k AND d.n = c.h
+GROUP BY a.g HAVING ai_filter('[p=0] group never? ' || a.g);
+
+statement ok
+CREATE VIEW h_rel_plain AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS ys FROM a, c, b
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND b.bid = a.k AND a.k + c.h > 3
+GROUP BY a.g HAVING ai_filter('[p=0] group never? ' || a.g);
+
+foreach shape h_pair h_plain h_plain_a h_keyed h_keyed_pair h_three h_rel h_rel_plain h_two_rel
+
+foreach consumer g,n g,ys
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+SELECT {consumer} FROM {shape};
+
+statement ok
+INSERT INTO calls SELECT '{shape}', '{consumer}', 'written', coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+SELECT {consumer} FROM {shape};
+
+statement ok
+INSERT INTO calls SELECT '{shape}', '{consumer}', 'optimized', coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+
+endloop
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------
+# the count
+# ---------------------------------------------------------------------------------------------------------
+# every query ran under both plans, and the model was asked
+query III
+SELECT count(*), count(*) FILTER (WHERE plan = 'written'), min(n) >= 0 AND sum(n) > 1000 FROM calls;
+----
+172	86	true
+
+# no query asks more than a first sample of each of its predicates (at most four here) above the plan as written.
+# Over 240 runs, 40 at a time, every count stood still except a join read as rows, where the region tries each
+# predicate before it settles on an order (v_three: 69 to 76 calls for the 70 as written): those get half again
+query IIII
+SELECT w.shape, w.consumer, w.n AS written, o.n AS optimized
+FROM calls w JOIN calls o ON o.shape = w.shape AND o.consumer = w.consumer AND o.plan = 'optimized'
+WHERE w.plan = 'written' AND o.n > w.n + 4 AND (w.consumer <> 'x,y' OR o.n > w.n * 1.5) ORDER BY ALL;
+----
+
+# and over all of them the optimized plans ask less
+query I
+SELECT sum(n) FILTER (WHERE plan = 'optimized') < sum(n) FILTER (WHERE plan = 'written') FROM calls;
+----
+true
+
+# the two flaws by their numbers. A predicate that fails every row of one table spares the pairs: the plan as written
+# asks 10 questions about a and 20 about c (v_plain_fail), or only about the rows the relational join keeps
+query III
+SELECT shape, max(n) FILTER (WHERE plan = 'written') AS written,
+       max(n) FILTER (WHERE plan = 'optimized') <= max(n) FILTER (WHERE plan = 'written') + 4
+FROM calls WHERE consumer = 'count(*)' AND ends_with(shape, '_fail') GROUP BY shape ORDER BY shape;
+----
+v_chain_fail	6	true
+v_left_fail	10	true
+v_on_fail	6	true
+v_plain_fail	30	true
+v_rel_fail	6	true
+
+# in the plan both flaws looked alike: the AI predicates of one WHERE clause in two nodes. In the first the pair
+# predicate sat under the node of the other two; in the second a copy of it sat in the reducer's side. One node each
+query II
+EXPLAIN SELECT count(*) FROM v_plain_fail;
+----
+physical_plan	<!REGEX>:(?s).*Ai (Region|Factor Graph).*Ai (Region|Factor Graph).*
+
+query II
+EXPLAIN SELECT count(*) FROM v_rel_fail;
+----
+physical_plan	<!REGEX>:(?s).*Ai (Region|Factor Graph).*Ai (Region|Factor Graph).*
+
+# and a HAVING predicate that fails both groups spares everything else: two calls as written wherever the join's
+# own predicates need a pair or a relational join first (h_keyed's read one table each, and are asked beside it)
+query III
+SELECT shape, max(n) FILTER (WHERE plan = 'written'), max(n) FILTER (WHERE plan = 'optimized') <= 6 FROM calls
+WHERE starts_with(shape, 'h_') AND shape <> 'h_keyed' GROUP BY shape ORDER BY shape;
+----
+h_keyed_pair	2	true
+h_pair	2	true
+h_plain	2	true
+h_plain_a	2	true
+h_rel	2	true
+h_rel_plain	2	true
+h_three	2	true
+h_two_rel	2	true
+
+statement ok
+RESET ai_concurrency;
+
+statement ok
+CALL ai_mock_stop();

@@ -1,0 +1,1542 @@
+# name: test/sql/factor_join/aggregate_parity_correlated.test
+# description: Every aggregate over one side of a semantic join inside a correlated subquery, a LATERAL join and a grouped subquery
+# group: [factor_join]
+
+#              (the planner decorrelates these into joins of its own and its statistics pass swaps aggregate kernels there:
+#              a DECIMAL sum gets the no-overflow integer kernel, and the weighted form has to keep the expression's type.
+#              Each query runs with the whole optimizer stack off and then with it on, under one label.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# the same prompt is asked by many queries: answer it once (the mock gives a prompt one answer anyway)
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+statement ok
+CREATE TABLE a AS SELECT k::INTEGER AS k, (k % 2)::INTEGER AS g, 'item ' || k AS x, (k * 0.25)::DOUBLE AS v,
+       (k * 1.5)::DECIMAL(9,2) AS price, (k * 1000000007)::HUGEINT AS big, (k + 18446744073709551000)::UBIGINT AS ub,
+       (k - 2)::SMALLINT AS sm, (k - 3)::TINYINT AS ti, (k * 0.5)::FLOAT AS f, k % 3 = 0 AS b,
+       DATE '2024-01-01' + k::INTEGER AS dt, TIMESTAMP '2024-01-01 00:00:00' + to_hours(k) AS ts, to_days(k) AS iv,
+       (k * 12345.6789)::DECIMAL(18,4) AS d18, (k * 1.000001)::DECIMAL(38,6) AS d38, (k * 0.5)::DECIMAL(4,1) AS d4,
+       CASE WHEN k % 4 = 1 THEN NULL ELSE k END AS kn
+FROM range(6) r(k), range(3) c(j) WHERE j <= k % 3;
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || i AS y, CASE WHEN i % 4 = 0 THEN NULL ELSE i END AS w, (i * 0.5)::DOUBLE AS d,
+       (i % 3)::INTEGER AS h, (i * 2.125)::DECIMAL(12,3) AS cp
+FROM range(8) r(i), range(2) c(j) WHERE j <= i % 2;
+
+statement ok
+CREATE TABLE d AS SELECT 'tag ' || i AS z, i::INTEGER AS n FROM range(4) r(i), range(2) c(j) WHERE j <= i % 2;
+
+statement ok
+CREATE TABLE b AS SELECT (i % 5)::INTEGER AS bid, 'part ' || i AS t, i::INTEGER AS q FROM range(12) r(i);
+
+# ---------------------------------------------------------------------------------------------------------
+# the plans as written: the whole optimizer stack off
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II rowsort corr_scalar_cnt
+SELECT c.y, (SELECT count(*) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_cnt
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT count(*) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_cnt
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, count(*) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_cnt_kn
+SELECT c.y, (SELECT count(a.kn) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_cnt_kn
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT count(a.kn) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_cnt_kn
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, count(a.kn) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_cntd_kn
+SELECT c.y, (SELECT count(DISTINCT a.kn) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_cntd_kn
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT count(DISTINCT a.kn) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_cntd_kn
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, count(DISTINCT a.kn) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_k
+SELECT c.y, (SELECT sum(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_k
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_k
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_kn
+SELECT c.y, (SELECT sum(a.kn) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_kn
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.kn) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_kn
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.kn) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_v
+SELECT c.y, (SELECT sum(a.v) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_v
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.v) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_v
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_price
+SELECT c.y, (SELECT sum(a.price) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_price
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.price) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_price
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.price) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_big
+SELECT c.y, (SELECT sum(a.big) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_big
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.big) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_big
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.big) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_ub
+SELECT c.y, (SELECT sum(a.ub) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_ub
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.ub) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_ub
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.ub) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_sm
+SELECT c.y, (SELECT sum(a.sm) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_sm
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.sm) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_sm
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.sm) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_ti
+SELECT c.y, (SELECT sum(a.ti) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_ti
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.ti) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_ti
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.ti) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_f
+SELECT c.y, (SELECT sum(a.f) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_f
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.f) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_f
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.f) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_b
+SELECT c.y, (SELECT sum(a.b) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_b
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.b) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_b
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.b) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_d4
+SELECT c.y, (SELECT sum(a.d4) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_d4
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.d4) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_d4
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.d4) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_d18
+SELECT c.y, (SELECT sum(a.d18) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_d18
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.d18) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_d18
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.d18) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_d38
+SELECT c.y, (SELECT sum(a.d38) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_d38
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.d38) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_d38
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.d38) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_k1
+SELECT c.y, (SELECT sum(a.k + 1) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_k1
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.k + 1) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_k1
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.k + 1) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sumd_k
+SELECT c.y, (SELECT sum(DISTINCT a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sumd_k
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(DISTINCT a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sumd_k
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(DISTINCT a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_k
+SELECT c.y, (SELECT avg(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_k
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_k
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_kn
+SELECT c.y, (SELECT avg(a.kn) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_kn
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.kn) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_kn
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.kn) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_v
+SELECT c.y, (SELECT avg(a.v) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_v
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.v) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_v
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_price
+SELECT c.y, (SELECT avg(a.price) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_price
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.price) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_price
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.price) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_big
+SELECT c.y, (SELECT avg(a.big) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_big
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.big) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_big
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.big) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_sm
+SELECT c.y, (SELECT avg(a.sm) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_sm
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.sm) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_sm
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.sm) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_ti
+SELECT c.y, (SELECT avg(a.ti) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_ti
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.ti) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_ti
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.ti) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_f
+SELECT c.y, (SELECT avg(a.f) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_f
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.f) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_f
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.f) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_d4
+SELECT c.y, (SELECT avg(a.d4) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_d4
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.d4) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_d4
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.d4) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_d18
+SELECT c.y, (SELECT avg(a.d18) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_d18
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.d18) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_d18
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.d18) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_d38
+SELECT c.y, (SELECT avg(a.d38) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_d38
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.d38) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_d38
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.d38) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_ts
+SELECT c.y, (SELECT avg(a.ts) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_ts
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.ts) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_ts
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.ts) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_iv
+SELECT c.y, (SELECT avg(a.iv) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_iv
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.iv) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_iv
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.iv) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avgd_k
+SELECT c.y, (SELECT avg(DISTINCT a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avgd_k
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(DISTINCT a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avgd_k
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(DISTINCT a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_min_x
+SELECT c.y, (SELECT min(a.x) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_min_x
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT min(a.x) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_min_x
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, min(a.x) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_min_price
+SELECT c.y, (SELECT min(a.price) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_min_price
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT min(a.price) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_min_price
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, min(a.price) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_max_ts
+SELECT c.y, (SELECT max(a.ts) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_max_ts
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT max(a.ts) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_max_ts
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, max(a.ts) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_min_k2
+SELECT c.y, (SELECT min(a.k, 2) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_min_k2
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT min(a.k, 2) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_min_k2
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, min(a.k, 2) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_argmax
+SELECT c.y, (SELECT arg_max(a.x, a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_argmax
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT arg_max(a.x, a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_argmax
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, arg_max(a.x, a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_argmax2
+SELECT c.y, (SELECT arg_max(a.x, a.k, 2) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_argmax2
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT arg_max(a.x, a.k, 2) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_argmax2
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, arg_max(a.x, a.k, 2) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_bool_and
+SELECT c.y, (SELECT bool_and(a.b) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_bool_and
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT bool_and(a.b) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_bool_and
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, bool_and(a.b) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_bool_or
+SELECT c.y, (SELECT bool_or(a.b) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_bool_or
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT bool_or(a.b) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_bool_or
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, bool_or(a.b) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_bit_and
+SELECT c.y, (SELECT bit_and(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_bit_and
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT bit_and(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_bit_and
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, bit_and(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_bit_or
+SELECT c.y, (SELECT bit_or(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_bit_or
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT bit_or(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_bit_or
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, bit_or(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_bit_xor
+SELECT c.y, (SELECT bit_xor(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_bit_xor
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT bit_xor(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_bit_xor
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, bit_xor(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_anyval
+SELECT c.y, (SELECT any_value(a.g * 0 + 7) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_anyval
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT any_value(a.g * 0 + 7) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_anyval
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, any_value(a.g * 0 + 7) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_first_o
+SELECT c.y, (SELECT first(a.x ORDER BY a.k DESC, a.x) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_first_o
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT first(a.x ORDER BY a.k DESC, a.x) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_first_o
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, first(a.x ORDER BY a.k DESC, a.x) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_list_o
+SELECT c.y, (SELECT list(a.k ORDER BY a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_list_o
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT list(a.k ORDER BY a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_list_o
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, list(a.k ORDER BY a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_median
+SELECT c.y, (SELECT median(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_median
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT median(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_median
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, median(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_qcont
+SELECT c.y, (SELECT quantile_cont(a.v, 0.5) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_qcont
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT quantile_cont(a.v, 0.5) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_qcont
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, quantile_cont(a.v, 0.5) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_grouped_sub_stddev
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, stddev_samp(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_grouped_sub_stdpop
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, stddev_pop(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_grouped_sub_varsamp
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, var_samp(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_grouped_sub_skew
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, skewness(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_entropy
+SELECT c.y, (SELECT entropy(a.g) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_entropy
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT entropy(a.g) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_entropy
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, entropy(a.g) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_hist
+SELECT c.y, (SELECT histogram(a.g) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_hist
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT histogram(a.g) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_hist
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, histogram(a.g) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_product
+SELECT c.y, (SELECT product(a.v + 1) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_product
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT product(a.v + 1) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_scalar_fsum
+SELECT c.y, (SELECT fsum(a.v) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_fsum
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT fsum(a.v) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_fsum
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, fsum(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_favg
+SELECT c.y, (SELECT favg(a.v) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_favg
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT favg(a.v) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_favg
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, favg(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_countif
+SELECT c.y, (SELECT count_if(a.k > 2) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_countif
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT count_if(a.k > 2) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_countif
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, count_if(a.k > 2) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_f_sum
+SELECT c.y, (SELECT sum(a.k) FILTER (WHERE a.k % 2 = 1) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_f_sum
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.k) FILTER (WHERE a.k % 2 = 1) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_f_sum
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.k) FILTER (WHERE a.k % 2 = 1) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_f_sumdec
+SELECT c.y, (SELECT sum(a.price) FILTER (WHERE a.k > 2) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_f_sumdec
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.price) FILTER (WHERE a.k > 2) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_f_sumdec
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.price) FILTER (WHERE a.k > 2) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_f_min
+SELECT c.y, (SELECT min(a.x) FILTER (WHERE a.k > 1) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_f_min
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT min(a.x) FILTER (WHERE a.k > 1) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_f_min
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, min(a.x) FILTER (WHERE a.k > 1) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_ai_case
+SELECT c.y, (SELECT sum(CASE WHEN ai_filter('[p=50] in2? ' || a.x) THEN a.k ELSE 0 END) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_ai_case
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(CASE WHEN ai_filter('[p=50] in2? ' || a.x) THEN a.k ELSE 0 END) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_ai_case
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(CASE WHEN ai_filter('[p=50] in2? ' || a.x) THEN a.k ELSE 0 END) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_ai_score
+SELECT c.y, (SELECT max(ai_score('[p=50] sc ' || a.x)) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_ai_score
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT max(ai_score('[p=50] sc ' || a.x)) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_ai_score
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, max(ai_score('[p=50] sc ' || a.x)) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_ai_sumscore
+SELECT c.y, (SELECT sum(ai_score('[p=50] sc2 ' || a.x)) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_ai_sumscore
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(ai_score('[p=50] sc2 ' || a.x)) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_ai_sumscore
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(ai_score('[p=50] sc2 ' || a.x)) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_ai_cntd
+SELECT c.y, (SELECT count(DISTINCT ai_classify(a.x, ['red', 'blue', 'green'])) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_ai_cntd
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT count(DISTINCT ai_classify(a.x, ['red', 'blue', 'green'])) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_ai_cntd
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, count(DISTINCT ai_classify(a.x, ['red', 'blue', 'green'])) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+# ---------------------------------------------------------------------------------------------------------
+# the optimized plans: the same rows
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II rowsort corr_scalar_cnt
+SELECT c.y, (SELECT count(*) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_cnt
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT count(*) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_cnt
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, count(*) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_cnt_kn
+SELECT c.y, (SELECT count(a.kn) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_cnt_kn
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT count(a.kn) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_cnt_kn
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, count(a.kn) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_cntd_kn
+SELECT c.y, (SELECT count(DISTINCT a.kn) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_cntd_kn
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT count(DISTINCT a.kn) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_cntd_kn
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, count(DISTINCT a.kn) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_k
+SELECT c.y, (SELECT sum(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_k
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_k
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_kn
+SELECT c.y, (SELECT sum(a.kn) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_kn
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.kn) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_kn
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.kn) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_v
+SELECT c.y, (SELECT sum(a.v) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_v
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.v) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_v
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_price
+SELECT c.y, (SELECT sum(a.price) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_price
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.price) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_price
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.price) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_big
+SELECT c.y, (SELECT sum(a.big) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_big
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.big) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_big
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.big) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_ub
+SELECT c.y, (SELECT sum(a.ub) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_ub
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.ub) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_ub
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.ub) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_sm
+SELECT c.y, (SELECT sum(a.sm) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_sm
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.sm) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_sm
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.sm) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_ti
+SELECT c.y, (SELECT sum(a.ti) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_ti
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.ti) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_ti
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.ti) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_f
+SELECT c.y, (SELECT sum(a.f) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_f
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.f) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_f
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.f) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_b
+SELECT c.y, (SELECT sum(a.b) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_b
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.b) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_b
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.b) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_d4
+SELECT c.y, (SELECT sum(a.d4) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_d4
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.d4) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_d4
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.d4) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_d18
+SELECT c.y, (SELECT sum(a.d18) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_d18
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.d18) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_d18
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.d18) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_d38
+SELECT c.y, (SELECT sum(a.d38) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_d38
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.d38) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_d38
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.d38) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sum_k1
+SELECT c.y, (SELECT sum(a.k + 1) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sum_k1
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.k + 1) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sum_k1
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.k + 1) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_sumd_k
+SELECT c.y, (SELECT sum(DISTINCT a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_sumd_k
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(DISTINCT a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_sumd_k
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(DISTINCT a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_k
+SELECT c.y, (SELECT avg(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_k
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_k
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_kn
+SELECT c.y, (SELECT avg(a.kn) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_kn
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.kn) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_kn
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.kn) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_v
+SELECT c.y, (SELECT avg(a.v) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_v
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.v) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_v
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_price
+SELECT c.y, (SELECT avg(a.price) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_price
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.price) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_price
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.price) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_big
+SELECT c.y, (SELECT avg(a.big) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_big
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.big) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_big
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.big) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_sm
+SELECT c.y, (SELECT avg(a.sm) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_sm
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.sm) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_sm
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.sm) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_ti
+SELECT c.y, (SELECT avg(a.ti) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_ti
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.ti) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_ti
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.ti) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_f
+SELECT c.y, (SELECT avg(a.f) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_f
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.f) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_f
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.f) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_d4
+SELECT c.y, (SELECT avg(a.d4) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_d4
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.d4) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_d4
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.d4) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_d18
+SELECT c.y, (SELECT avg(a.d18) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_d18
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.d18) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_d18
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.d18) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_d38
+SELECT c.y, (SELECT avg(a.d38) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_d38
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.d38) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_d38
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.d38) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_ts
+SELECT c.y, (SELECT avg(a.ts) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_ts
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.ts) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_ts
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.ts) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avg_iv
+SELECT c.y, (SELECT avg(a.iv) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avg_iv
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(a.iv) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avg_iv
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(a.iv) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_avgd_k
+SELECT c.y, (SELECT avg(DISTINCT a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_avgd_k
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT avg(DISTINCT a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_avgd_k
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, avg(DISTINCT a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_min_x
+SELECT c.y, (SELECT min(a.x) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_min_x
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT min(a.x) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_min_x
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, min(a.x) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_min_price
+SELECT c.y, (SELECT min(a.price) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_min_price
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT min(a.price) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_min_price
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, min(a.price) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_max_ts
+SELECT c.y, (SELECT max(a.ts) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_max_ts
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT max(a.ts) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_max_ts
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, max(a.ts) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_min_k2
+SELECT c.y, (SELECT min(a.k, 2) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_min_k2
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT min(a.k, 2) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_min_k2
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, min(a.k, 2) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_argmax
+SELECT c.y, (SELECT arg_max(a.x, a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_argmax
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT arg_max(a.x, a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_argmax
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, arg_max(a.x, a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_argmax2
+SELECT c.y, (SELECT arg_max(a.x, a.k, 2) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_argmax2
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT arg_max(a.x, a.k, 2) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_argmax2
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, arg_max(a.x, a.k, 2) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_bool_and
+SELECT c.y, (SELECT bool_and(a.b) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_bool_and
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT bool_and(a.b) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_bool_and
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, bool_and(a.b) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_bool_or
+SELECT c.y, (SELECT bool_or(a.b) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_bool_or
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT bool_or(a.b) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_bool_or
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, bool_or(a.b) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_bit_and
+SELECT c.y, (SELECT bit_and(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_bit_and
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT bit_and(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_bit_and
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, bit_and(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_bit_or
+SELECT c.y, (SELECT bit_or(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_bit_or
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT bit_or(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_bit_or
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, bit_or(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_bit_xor
+SELECT c.y, (SELECT bit_xor(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_bit_xor
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT bit_xor(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_bit_xor
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, bit_xor(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_anyval
+SELECT c.y, (SELECT any_value(a.g * 0 + 7) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_anyval
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT any_value(a.g * 0 + 7) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_anyval
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, any_value(a.g * 0 + 7) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_first_o
+SELECT c.y, (SELECT first(a.x ORDER BY a.k DESC, a.x) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_first_o
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT first(a.x ORDER BY a.k DESC, a.x) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_first_o
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, first(a.x ORDER BY a.k DESC, a.x) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_list_o
+SELECT c.y, (SELECT list(a.k ORDER BY a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_list_o
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT list(a.k ORDER BY a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_list_o
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, list(a.k ORDER BY a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_median
+SELECT c.y, (SELECT median(a.k) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_median
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT median(a.k) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_median
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, median(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_qcont
+SELECT c.y, (SELECT quantile_cont(a.v, 0.5) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_qcont
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT quantile_cont(a.v, 0.5) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_qcont
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, quantile_cont(a.v, 0.5) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_grouped_sub_stddev
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, stddev_samp(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_grouped_sub_stdpop
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, stddev_pop(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_grouped_sub_varsamp
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, var_samp(a.k) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_grouped_sub_skew
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, skewness(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_entropy
+SELECT c.y, (SELECT entropy(a.g) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_entropy
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT entropy(a.g) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_entropy
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, entropy(a.g) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_hist
+SELECT c.y, (SELECT histogram(a.g) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_hist
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT histogram(a.g) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_hist
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, histogram(a.g) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_product
+SELECT c.y, (SELECT product(a.v + 1) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_product
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT product(a.v + 1) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_scalar_fsum
+SELECT c.y, (SELECT fsum(a.v) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_fsum
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT fsum(a.v) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_fsum
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, fsum(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_favg
+SELECT c.y, (SELECT favg(a.v) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_favg
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT favg(a.v) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_favg
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, favg(a.v) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_countif
+SELECT c.y, (SELECT count_if(a.k > 2) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_countif
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT count_if(a.k > 2) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_countif
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, count_if(a.k > 2) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_f_sum
+SELECT c.y, (SELECT sum(a.k) FILTER (WHERE a.k % 2 = 1) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_f_sum
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.k) FILTER (WHERE a.k % 2 = 1) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_f_sum
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.k) FILTER (WHERE a.k % 2 = 1) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_f_sumdec
+SELECT c.y, (SELECT sum(a.price) FILTER (WHERE a.k > 2) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_f_sumdec
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(a.price) FILTER (WHERE a.k > 2) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_f_sumdec
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(a.price) FILTER (WHERE a.k > 2) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_f_min
+SELECT c.y, (SELECT min(a.x) FILTER (WHERE a.k > 1) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_f_min
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT min(a.x) FILTER (WHERE a.k > 1) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_f_min
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, min(a.x) FILTER (WHERE a.k > 1) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_ai_case
+SELECT c.y, (SELECT sum(CASE WHEN ai_filter('[p=50] in2? ' || a.x) THEN a.k ELSE 0 END) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_ai_case
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(CASE WHEN ai_filter('[p=50] in2? ' || a.x) THEN a.k ELSE 0 END) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_ai_case
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(CASE WHEN ai_filter('[p=50] in2? ' || a.x) THEN a.k ELSE 0 END) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_ai_score
+SELECT c.y, (SELECT max(ai_score('[p=50] sc ' || a.x)) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_ai_score
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT max(ai_score('[p=50] sc ' || a.x)) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_ai_score
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, max(ai_score('[p=50] sc ' || a.x)) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_ai_sumscore
+SELECT c.y, (SELECT sum(ai_score('[p=50] sc2 ' || a.x)) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_ai_sumscore
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT sum(ai_score('[p=50] sc2 ' || a.x)) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_ai_sumscore
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, sum(ai_score('[p=50] sc2 ' || a.x)) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+query II rowsort corr_scalar_ai_cntd
+SELECT c.y, (SELECT count(DISTINCT ai_classify(a.x, ['red', 'blue', 'green'])) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+query III rowsort corr_lateral_ai_cntd
+SELECT c.h, t.v, t.n FROM c, LATERAL (SELECT count(DISTINCT ai_classify(a.x, ['red', 'blue', 'green'])) AS v, count(*) AS n FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort corr_grouped_sub_ai_cntd
+SELECT h, v FROM (SELECT c.h AS h, a.g AS g, count(DISTINCT ai_classify(a.x, ['red', 'blue', 'green'])) AS v FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h, a.g) WHERE g = 1;
+----
+
+statement ok
+CALL ai_mock_stop();

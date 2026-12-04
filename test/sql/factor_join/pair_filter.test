@@ -1,0 +1,492 @@
+# name: test/sql/factor_join/pair_filter.test
+# description: A plain predicate between the two tables of a semantic join narrows the factor graph's pairs
+# group: [factor_join]
+
+#              (`ai_filter(a.x, c.y) AND a.k + c.h > 2`, a join ON a.k <> c.h, an equi-join with a second condition.
+#              The plain predicate decides which pairs may reach the model at all. It used to stand between the
+#              region and the cross product, and no factor graph was built over it: a DISTINCT, an aggregate or an
+#              EXISTS above asked every pair the predicate keeps. Where such a consumer reads the join, the graph
+#              now takes the predicate as a PAIR FILTER: it evaluates it once for every pair of members, before any
+#              call, and each member's partners are the ones it holds for. Where the rows are the query's own
+#              result the region over the join stays, and so does every plan the graph declines.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# a: 10 rows; c: 40 rows, 20 distinct texts, each twice; d: 6 rows; big: 5,000 rows, more than one vector
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS k, (i % 2)::INTEGER AS g, 'item ' || i AS x, CASE WHEN i % 4 = 1 THEN NULL ELSE i::INTEGER END AS kn
+FROM range(10) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || (i % 20) AS y, ((i % 20) % 5)::INTEGER AS h, CASE WHEN (i % 20) % 3 = 0 THEN NULL ELSE (i % 20)::INTEGER END AS w
+FROM range(40) r(i);
+
+statement ok
+CREATE TABLE d AS SELECT 'tag ' || i AS z, i::INTEGER AS n FROM range(6) r(i);
+
+statement ok
+CREATE TABLE big AS SELECT i::INTEGER AS i, 'row ' || (i % 7) AS s FROM range(5000) r(i);
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 1: the plans
+# ---------------------------------------------------------------------------------------------------------
+# a DISTINCT over one side: the graph with the predicate as a pair filter, that side existential
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*Existential Side: S.*
+
+# an aggregate that counts copies: one row per distinct pair the filter keeps, with its multiplicity
+query II
+EXPLAIN SELECT count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*with its multiplicity.*
+
+# EXISTS with the plain predicate inside
+query II
+EXPLAIN SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*Existential Side: S.*
+
+# a join condition that is no equality, an equality with a second condition: the same
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a JOIN c ON a.k <> c.h WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*
+
+query II
+EXPLAIN SELECT count(DISTINCT c.y) FROM a JOIN c ON a.k < c.h WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*
+
+# (the equality is part of the pair filter: one bit matrix, not key buckets cut down by a predicate)
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a JOIN c ON a.g = c.h AND a.k > c.h WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*
+
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a JOIN c ON a.g = c.h AND a.k > c.h WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*Join Keys.*
+
+# several aggregates that share the join (a DISTINCT one among them): the readers of the shared copy are read together
+query II
+EXPLAIN SELECT count(*), count(DISTINCT a.x) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*with its multiplicity.*
+
+# three tables: the filter sits on the edge between its two
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c, d
+WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z) AND a.k + c.h > 7;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 3.*Pair Conditions.*S\d-S\d.*
+
+# the rows themselves: the region over the filtered join stays (it asks the same pairs and hands rows on as
+# they are decided)
+query II
+EXPLAIN SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Filter.*Cross Product.*
+
+query II
+EXPLAIN SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+physical_plan	<!REGEX>:(?s).*Ai Factor Graph.*
+
+query II
+EXPLAIN SELECT a.x, c.y FROM a JOIN c ON a.k <> c.h WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*Ai Factor Graph.*
+
+# ---- what the graph declines keeps its plan
+# a predicate that can fail on a value: the graph would show it pairs the plan above may have kept from it
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND CAST(substr(a.x, 6) AS INTEGER) + c.h > 7;
+----
+physical_plan	<!REGEX>:(?s).*Pair Conditions.*
+
+# a predicate that draws
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7 + random() * 0;
+----
+physical_plan	<!REGEX>:(?s).*Pair Conditions.*
+
+# a predicate between two tables the model is not asked about as a pair
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c, d
+WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z) AND a.k + d.n > 7;
+----
+physical_plan	<!REGEX>:(?s).*Pair Conditions.*
+
+# a predicate over three tables
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c, d
+WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z) AND a.k + c.h + d.n > 9;
+----
+physical_plan	<!REGEX>:(?s).*Pair Conditions.*
+
+# a term of the node without a pair predicate on the filter's two tables (an OR over three tables has one term per
+# side of it, and in the second the filter would have to be an edge by itself)
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c, d
+WHERE (ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) OR ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z)) AND a.k + c.h > 7;
+----
+physical_plan	<!REGEX>:(?s).*Pair Conditions.*
+
+# the dense scheduler, and a pair domain past the limit of per-pair state
+statement ok
+SET ai_factor_state='dense';
+
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+physical_plan	<!REGEX>:(?s).*Pair Conditions.*
+
+statement ok
+RESET ai_factor_state;
+
+statement ok
+SET ai_factor_pair_limit=100;
+
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+physical_plan	<!REGEX>:(?s).*Pair Conditions.*
+
+statement ok
+RESET ai_factor_pair_limit;
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 2: the same rows as the unoptimized plan, shape by shape
+# ---------------------------------------------------------------------------------------------------------
+# the same prompt is asked by many queries: answer it once (the mock gives a prompt one answer anyway)
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+# a plain predicate in the WHERE clause, in three forms
+statement ok
+CREATE VIEW v_any AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+
+statement ok
+CREATE VIEW v_ne AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k <> c.h;
+
+statement ok
+CREATE VIEW v_or AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND (a.k > 7 OR c.h = 1);
+
+# ... as a join condition
+statement ok
+CREATE VIEW v_lt AS SELECT * FROM a JOIN c ON a.k < c.h WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE VIEW v_on AS SELECT * FROM a JOIN c ON a.k + c.h > 7 WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+
+# ... beside an equality: as a second join condition, and in the WHERE clause (where DuckDB rewrites c.h to a.g,
+# which leaves a predicate on a alone: it goes below the graph, and the equality keys the edge)
+statement ok
+CREATE VIEW v_eqgt AS SELECT * FROM a JOIN c ON a.g = c.h AND a.k > c.h WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE VIEW v_eqany AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k + c.h > 5;
+
+# ... over columns with NULLs: a pair the predicate cannot decide is not a pair
+statement ok
+CREATE VIEW v_nulls AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn > c.w;
+
+statement ok
+CREATE VIEW v_isdf AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.kn IS DISTINCT FROM c.w;
+
+# ... beside a second AI predicate: on one side, on the pair, as an OR of two terms
+statement ok
+CREATE VIEW v_unary AS SELECT * FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7 AND ai_filter('[p=70] a ok? ' || a.x);
+
+statement ok
+CREATE VIEW v_two AS SELECT * FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=60] m2? ' || c.y || ' / ' || a.x) AND a.k + c.h > 7;
+
+statement ok
+CREATE VIEW v_terms AS SELECT * FROM a, c
+WHERE ((ai_filter('[p=40] m1? ' || a.x || ' / ' || c.y) AND ai_filter('[p=70] a ok? ' || a.x)) OR ai_filter('[p=30] m2? ' || a.x || ' / ' || c.y))
+  AND a.k + c.h > 7;
+
+# ... never true, always true
+statement ok
+CREATE VIEW v_none AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 100;
+
+statement ok
+CREATE VIEW v_all AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h >= 0;
+
+# ... an OR of a pair predicate and one on a alone (one factor on the pair: the filter narrows it)
+statement ok
+CREATE VIEW v_orunary AS SELECT * FROM a, c
+WHERE (ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) OR ai_filter('[p=70] a ok? ' || a.x)) AND a.k + c.h > 7;
+
+# ... and the shapes the graph declines
+statement ok
+CREATE VIEW v_throws AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND CAST(substr(a.x, 6) AS INTEGER) + c.h > 7;
+
+statement ok
+CREATE VIEW v_or3 AS SELECT * FROM a, c, d
+WHERE (ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) OR ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z)) AND a.k + c.h > 7;
+
+statement ok
+CREATE VIEW v_three AS SELECT * FROM a, c, d
+WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z) AND a.k + c.h > 7;
+
+statement ok
+CREATE VIEW v_cycle AS SELECT * FROM a, c, d
+WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z) AND a.k + d.n > 7;
+
+foreach shape v_any v_ne v_or v_lt v_on v_eqgt v_eqany v_nulls v_isdf v_unary v_two v_terms v_orunary v_none v_all v_throws v_or3 v_three v_cycle
+
+foreach consumer DISTINCT(x) DISTINCT(y) DISTINCT(x,y) count(*),sum(k),avg(w) count(DISTINCT(x)),min(k) count(*),count(DISTINCT(y)),max(h) x,y list_sort(list(y)),median(k)
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I rowsort flat
+SELECT t::VARCHAR FROM (SELECT {consumer} FROM {shape}) t;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I rowsort flat
+SELECT t::VARCHAR FROM (SELECT {consumer} FROM {shape}) t;
+----
+
+reset label flat
+
+endloop
+
+# grouped by a key of one side, of the other
+foreach grp g h
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIIII rowsort grouped
+SELECT {grp}, count(*), sum(k), count(DISTINCT y), min(x) FROM {shape} GROUP BY {grp};
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIIII rowsort grouped
+SELECT {grp}, count(*), sum(k), count(DISTINCT y), min(x) FROM {shape} GROUP BY {grp};
+----
+
+reset label grouped
+
+endloop
+
+endloop
+
+statement ok
+RESET ai_local_cache_scope;
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 3: the calls, one request at a time
+# ---------------------------------------------------------------------------------------------------------
+#              (with twenty in flight an existential side asks several candidates of a member at once and the
+#              count moves with the timing; one at a time it does not)
+statement ok
+SET ai_concurrency = 1;
+
+# a.k + c.h > 7 keeps the rows of a with k >= 4, six of the ten; every pair it keeps passes, so each of the six
+# is settled by its first call, and the four others are never asked about
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=100] sure? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7);
+----
+6
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+6
+
+# the same under EXISTS
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=100] sure2? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7);
+----
+6
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+6
+
+# an aggregate that counts rows needs every pair the filter keeps, each asked once, and no other
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_count AS SELECT count(*) AS n, sum(a.k) AS s FROM a, c WHERE ai_filter('[p=50] cnt? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+
+query II
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()), (SELECT count(*) FROM (SELECT DISTINCT a.x, c.y FROM a, c WHERE a.k + c.h > 7));
+----
+80	80
+
+# NULL is not TRUE: a pair whose predicate is NULL is never asked
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_nulls AS SELECT count(*) AS n FROM a, c WHERE ai_filter('[p=50] nul? ' || a.x || ' / ' || c.y) AND a.kn > c.w;
+
+query I
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()) = (SELECT count(*) FROM (SELECT DISTINCT a.x, c.y FROM a, c WHERE a.kn > c.w));
+----
+true
+
+# two AI predicates beside the plain one are planned together: the one on a alone is asked first and spares the
+# pairs of the rows it drops (each used to get a region of its own, and both were asked for every row)
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE ref_two AS SELECT count(*) AS n, count(DISTINCT c.y) AS m FROM a, c
+WHERE ai_filter('[p=50] tw? ' || a.x || ' / ' || c.y) AND a.k + c.h > 5 AND ai_filter('[p=30] tw a ok? ' || a.x);
+
+statement ok
+CREATE TABLE ref_two_calls AS SELECT sum(llm_calls)::BIGINT AS calls FROM ai_usage();
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II
+EXPLAIN SELECT count(*), count(DISTINCT c.y) FROM a, c
+WHERE ai_filter('[p=50] tw? ' || a.x || ' / ' || c.y) AND a.k + c.h > 5 AND ai_filter('[p=30] tw a ok? ' || a.x);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Factors: L\d, L\d.*Pair Conditions.*S0-S1.*
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_two AS SELECT count(*) AS n, count(DISTINCT c.y) AS m FROM a, c
+WHERE ai_filter('[p=50] tw? ' || a.x || ' / ' || c.y) AND a.k + c.h > 5 AND ai_filter('[p=30] tw a ok? ' || a.x);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_two EXCEPT SELECT * FROM ref_two) UNION ALL (SELECT * FROM ref_two EXCEPT SELECT * FROM got_two));
+----
+0
+
+query I
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()) <= (SELECT calls FROM ref_two_calls);
+----
+true
+
+# the rows themselves (no graph): one region for both predicates, and still no more calls than the plan as written
+query II
+EXPLAIN SELECT a.x, c.y FROM a, c
+WHERE ai_filter('[p=50] tw? ' || a.x || ' / ' || c.y) AND a.k + c.h > 5 AND ai_filter('[p=30] tw a ok? ' || a.x);
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*ai_function_with_embed.*Filter.*Cross Product.*
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) = (SELECT n FROM ref_two) FROM (SELECT a.x, c.y FROM a, c
+WHERE ai_filter('[p=50] tw? ' || a.x || ' / ' || c.y) AND a.k + c.h > 5 AND ai_filter('[p=30] tw a ok? ' || a.x));
+----
+true
+
+query I
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()) <= (SELECT calls FROM ref_two_calls);
+----
+true
+
+statement ok
+RESET ai_concurrency;
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 4: a side larger than one vector, copies on both sides, a LIMIT through the DISTINCT
+# ---------------------------------------------------------------------------------------------------------
+# 5,000 members on one side: the filter is evaluated in batches, and two members of it pair with each row of a
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i BETWEEN a.k * 500 + 2046 AND a.k * 500 + 2047;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I rowsort big_distinct
+SELECT DISTINCT a.x FROM a, big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i BETWEEN a.k * 500 + 2046 AND a.k * 500 + 2047;
+----
+
+query III nosort big_count
+SELECT count(*), sum(big.i), count(DISTINCT a.x) FROM big, a WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i BETWEEN a.k * 500 + 2046 AND a.k * 500 + 2049;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I rowsort big_distinct
+SELECT DISTINCT a.x FROM a, big WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i BETWEEN a.k * 500 + 2046 AND a.k * 500 + 2047;
+----
+
+query III nosort big_count
+SELECT count(*), sum(big.i), count(DISTINCT a.x) FROM big, a WHERE ai_filter('[p=50] bm? ' || big.s || ' / ' || a.x) AND big.i BETWEEN a.k * 500 + 2046 AND a.k * 500 + 2049;
+----
+
+# every row of a twice and of c four times: the multiplicity of a pair the filter keeps
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III nosort copies
+SELECT count(*), sum(t.k), sum(u.h) FROM (SELECT * FROM a UNION ALL SELECT * FROM a) t, (SELECT * FROM c UNION ALL SELECT * FROM c) u
+WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || u.y) AND t.k + u.h > 7;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III nosort copies
+SELECT count(*), sum(t.k), sum(u.h) FROM (SELECT * FROM a UNION ALL SELECT * FROM a) t, (SELECT * FROM c UNION ALL SELECT * FROM c) u
+WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || u.y) AND t.k + u.h > 7;
+----
+
+# LIMIT k over the DISTINCT: k distinct rows, the graph stops there
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=100] sure3? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7 LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*Limit: 3.*
+
+query II
+SELECT count(*), count(*) FILTER (WHERE x IN ('item 4', 'item 5', 'item 6', 'item 7', 'item 8', 'item 9'))
+FROM (SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=100] sure3? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7 LIMIT 3);
+----
+3	3
+
+statement ok
+CALL ai_mock_stop();

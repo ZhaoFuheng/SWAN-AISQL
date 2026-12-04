@@ -1,0 +1,396 @@
+# name: test/sql/factor_join/aggregate_guards.test
+# description: The guards of the aggregate rules over a semantic join, each with the query it exists for
+# group: [factor_join]
+
+#              (each rule that lets an aggregate or a DISTINCT read less than every row of a semantic join has
+#              conditions under which it must stand back. A mutation audit removed them one at a time: these
+#              are the ones no other test noticed. Each block names the guard and runs the query that goes wrong
+#              without it, or shows the plan where the rows cannot tell.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# a: 10 rows; c: 40 rows, 20 distinct texts, each twice
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS k, (i % 2)::INTEGER AS g, 'item ' || i AS x FROM range(10) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || (i % 20) AS y, ((i % 20) % 5)::INTEGER AS h FROM range(40) r(i);
+
+# t: 3 distinct rows, ten copies each; u: 4 distinct rows, ten copies each
+statement ok
+CREATE TABLE t AS SELECT 'k' || (i % 3) AS x, (i % 3)::INTEGER AS v FROM range(30) r(i);
+
+statement ok
+CREATE TABLE u AS SELECT 'm' || (i % 4) AS y FROM range(40) r(i);
+
+# ea, ec: two small tables on which the planner rewrites ea.k + ec.h > 2 to ea.k + ea.g > 2 once it knows ea.g = ec.h
+statement ok
+CREATE TABLE ea AS SELECT k::INTEGER AS k, (k % 2)::INTEGER AS g, 'item ' || k AS x FROM range(6) r(k), range(3) c(j) WHERE j <= k % 3;
+
+statement ok
+CREATE TABLE ec AS SELECT 'note ' || i AS y, (i % 3)::INTEGER AS h FROM range(8) r(i), range(2) c(j) WHERE j <= i % 2;
+
+# ---------------------------------------------------------------------------------------------------------
+# 1. "one row per distinct tuple" is one row
+# ---------------------------------------------------------------------------------------------------------
+#              (a DISTINCT over both sides: 30 x 40 = 1,200 joined rows are 3 x 4 = 12 distinct pairs, and the
+#              graph hands the DISTINCT those 12, not the 1,200 copies; the answer is the same either way, so
+#              only the row count shows it)
+query II
+EXPLAIN ANALYZE SELECT DISTINCT t.x, u.y FROM t, u WHERE ai_filter('[p=100] all? ' || t.x || ' / ' || u.y);
+----
+analyzed_plan	<REGEX>:(?s).*Output: one row per distinct tuple.{0,400}?[^0-9,]12 rows.*
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT t.x, u.y FROM t, u WHERE ai_filter('[p=100] all? ' || t.x || ' / ' || u.y));
+----
+12
+
+# the same join read as rows hands on every copy
+query II
+EXPLAIN ANALYZE SELECT t.x, u.y FROM t, u WHERE ai_filter('[p=100] all? ' || t.x || ' / ' || u.y);
+----
+analyzed_plan	<REGEX>:(?s).*factor graph.{0,300}?[^0-9,]1,200 rows.*
+
+# an aggregate that counts: 12 rows with their multiplicities, 1,200 counted
+query II
+EXPLAIN ANALYZE SELECT count(*), sum(t.v) FROM t, u WHERE ai_filter('[p=100] all? ' || t.x || ' / ' || u.y);
+----
+analyzed_plan	<REGEX>:(?s).*with its multiplicity.{0,400}?[^0-9,]12 rows.*
+
+query II
+SELECT count(*), sum(t.v) FROM t, u WHERE ai_filter('[p=100] all? ' || t.x || ' / ' || u.y);
+----
+1200	1200
+
+# ---------------------------------------------------------------------------------------------------------
+# 2. a sum whose state cannot be repeated reads every row
+# ---------------------------------------------------------------------------------------------------------
+#              (the weighted form adds a row `multiplicity` times through the aggregate's own combine step; only
+#              the sums known to honour a repeat count take it. An arbitrary-precision sum is not one of them.)
+query II
+EXPLAIN SELECT sum(a.k::BIGNUM) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*(ai_weighted|with its multiplicity).*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II nosort bignum
+SELECT sum(a.k::BIGNUM)::VARCHAR, count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query III rowsort bignum_grouped
+SELECT a.g, sum(a.k::BIGNUM)::VARCHAR, sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II nosort bignum
+SELECT sum(a.k::BIGNUM)::VARCHAR, count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query III rowsort bignum_grouped
+SELECT a.g, sum(a.k::BIGNUM)::VARCHAR, sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+# the copies matter to it: each text of c occurs twice, so the sum over the join is twice the sum over its distinct rows
+query I
+SELECT (SELECT sum(a.k::BIGNUM) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y))
+     = 2 * (SELECT sum(a.k::BIGNUM) FROM a, (SELECT DISTINCT y FROM c) c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# 3. an aggregate that draws sees every copy
+# ---------------------------------------------------------------------------------------------------------
+#              (max reads the set of its input rows, so a max over one side makes that side existential: each
+#              of its rows stops at its first match. With a draw in its argument every joined row is a draw, and
+#              how many there are is the result: the side must not be existential and no copy may be dropped.)
+statement ok
+CREATE SEQUENCE draws;
+
+statement ok
+SELECT max(a.k + nextval('draws')) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+
+query I nosort drawn
+SELECT nextval('draws') - 1;
+----
+
+query I nosort drawn
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+# the same for a DISTINCT that draws: one draw per joined row
+statement ok
+CREATE SEQUENCE draws2;
+
+query I
+SELECT count(*) = (SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y))
+FROM (SELECT DISTINCT a.x, nextval('draws2') FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+true
+
+# and for a GROUP BY key that draws
+statement ok
+CREATE SEQUENCE draws3;
+
+query I
+SELECT count(*) = (SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y))
+FROM (SELECT nextval('draws3') AS n, min(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY n);
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# 4. a plain predicate the planner has moved onto one table still filters that table
+# ---------------------------------------------------------------------------------------------------------
+#              (with ea.g = ec.h known, the planner turns ea.k + ec.h > 2 into ea.k + ea.g > 2 and leaves it above
+#              the join. The graph takes the equality as its key and puts the predicate below itself, as a filter
+#              of ea: it is no pair filter, and it must not get lost on the way.)
+query II
+EXPLAIN SELECT count(*), sum(ea.k) FROM ea, ec WHERE ai_filter('[p=50] m? ' || ea.x || ' / ' || ec.y) AND ea.g = ec.h AND ea.k + ec.h > 2;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Join Keys.*Filter.*
+
+query II
+EXPLAIN SELECT count(*), sum(ea.k) FROM ea, ec WHERE ai_filter('[p=50] m? ' || ea.x || ' / ' || ec.y) AND ea.g = ec.h AND ea.k + ec.h > 2;
+----
+physical_plan	<!REGEX>:(?s).*Pair Conditions.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II nosort side_count
+SELECT count(*), sum(ea.k) FROM ea, ec WHERE ai_filter('[p=50] m? ' || ea.x || ' / ' || ec.y) AND ea.g = ec.h AND ea.k + ec.h > 2;
+----
+
+query I rowsort side_distinct
+SELECT DISTINCT ea.x FROM ea, ec WHERE ai_filter('[p=50] m? ' || ea.x || ' / ' || ec.y) AND ea.g = ec.h AND ea.k + ec.h > 2;
+----
+
+query III rowsort side_grouped
+SELECT ec.h, count(*), min(ea.k) FROM ea, ec WHERE ai_filter('[p=100] all? ' || ea.x || ' / ' || ec.y) AND ea.g = ec.h AND ea.k + ec.h > 2 GROUP BY ec.h;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II nosort side_count
+SELECT count(*), sum(ea.k) FROM ea, ec WHERE ai_filter('[p=50] m? ' || ea.x || ' / ' || ec.y) AND ea.g = ec.h AND ea.k + ec.h > 2;
+----
+
+query I rowsort side_distinct
+SELECT DISTINCT ea.x FROM ea, ec WHERE ai_filter('[p=50] m? ' || ea.x || ' / ' || ec.y) AND ea.g = ec.h AND ea.k + ec.h > 2;
+----
+
+query III rowsort side_grouped
+SELECT ec.h, count(*), min(ea.k) FROM ea, ec WHERE ai_filter('[p=100] all? ' || ea.x || ' / ' || ec.y) AND ea.g = ec.h AND ea.k + ec.h > 2 GROUP BY ec.h;
+----
+
+# every pair passes there, so the count is plain arithmetic: the rows of the equi-join that the predicate keeps
+query I
+SELECT (SELECT sum(n) FROM (SELECT count(*) AS n FROM ea, ec WHERE ai_filter('[p=100] all? ' || ea.x || ' / ' || ec.y) AND ea.g = ec.h AND ea.k + ec.h > 2 GROUP BY ec.h))
+     = (SELECT count(*) FROM ea JOIN ec ON ea.g = ec.h WHERE ea.k + ec.h > 2);
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# 5. a pair filter between two sides that are both larger than one vector
+# ---------------------------------------------------------------------------------------------------------
+#              (the filter's matrix is filled a vector of members at a time on one side, a member at a time on
+#              the other: 3,000 members on each side take two vectors. Every pair the band keeps passes, so the
+#              count is the band's own.)
+statement ok
+CREATE TABLE w1 AS SELECT i::INTEGER AS i, 'left ' || (i % 5) AS s FROM range(3000) r(i);
+
+statement ok
+CREATE TABLE w2 AS SELECT i::INTEGER AS j, 'right ' || (i % 3) AS t FROM range(3000) r(i);
+
+query II
+EXPLAIN SELECT count(*), count(DISTINCT w2.j) FROM w1, w2 WHERE ai_filter('[p=100] all? ' || w1.s || ' / ' || w2.t) AND w1.i >= w2.j AND w1.i < w2.j + 2;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*
+
+query II
+SELECT count(*), count(DISTINCT w2.j) FROM w1, w2 WHERE ai_filter('[p=100] all? ' || w1.s || ' / ' || w2.t) AND w1.i >= w2.j AND w1.i < w2.j + 2;
+----
+5999	3000
+
+query II
+SELECT count(*), count(DISTINCT w2.j) FROM w1, w2 WHERE w1.i >= w2.j AND w1.i < w2.j + 2;
+----
+5999	3000
+
+# the members of the second vector on each side are reached: the last rows of both tables are in the answer
+query I
+SELECT count(*) FROM (SELECT DISTINCT w1.i FROM w1, w2 WHERE ai_filter('[p=100] all? ' || w1.s || ' / ' || w2.t) AND w1.i >= w2.j AND w1.i < w2.j + 2 AND w2.j >= 2990) d WHERE d.i >= 2990;
+----
+10
+
+# ---------------------------------------------------------------------------------------------------------
+# 6. a death crosses a filtered edge
+# ---------------------------------------------------------------------------------------------------------
+#              (a.k + c.h > 7 leaves six rows of a with a partner, and the predicate on a fails for all of them.
+#              With the last of them gone, no row of c has a partner the filter admits, so the rows of c are
+#              dropped unasked, as they are over an unfiltered edge when the other side empties: six questions
+#              about a, a first sample of c, and no pair. One request at a time, so the count does not move.)
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=0] a never? ' || a.x)
+  AND ai_filter('[p=50] c ok? ' || c.y) AND a.k + c.h > 7;
+----
+0
+
+query I
+SELECT sum(llm_calls) <= 12 FROM ai_usage();
+----
+true
+
+statement ok
+RESET ai_concurrency;
+
+# ---------------------------------------------------------------------------------------------------------
+# 7. more rows than the estimate a pair filter was taken on
+# ---------------------------------------------------------------------------------------------------------
+#              (the rewrite takes a pair filter on the ESTIMATED sizes of its two sides: the filter's matrix costs
+#              two bits per pair. unnest is estimated at one row and gives sixty here on each side. Past sixteen
+#              times the limit the operator stops and names the way out, rather than take memory the planner would
+#              not have agreed to; up to there it runs, and the way out gives the same answer.)
+statement ok
+CREATE VIEW ua AS SELECT u::INTEGER AS k, 'item ' || u AS x FROM (SELECT unnest(range(60)) AS u);
+
+statement ok
+CREATE VIEW uc AS SELECT u::INTEGER AS h, 'note ' || u AS y FROM (SELECT unnest(range(60)) AS u);
+
+statement ok
+SET ai_factor_pair_limit = 100;
+
+query II
+EXPLAIN SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*
+
+statement error
+SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100;
+----
+<REGEX>:.*60 x 60 distinct rows.*ai_join_factorize = 'pushdown'.*
+
+# 3,600 pairs are sixteen times 225: not past it
+statement ok
+SET ai_factor_pair_limit = 225;
+
+query I
+SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100;
+----
+94
+
+statement ok
+SET ai_factor_pair_limit = 100;
+
+statement ok
+SET ai_join_factorize = 'pushdown';
+
+query I
+SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100;
+----
+94
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I
+SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100;
+----
+94
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize; RESET ai_factor_pair_limit;
+
+# ---------------------------------------------------------------------------------------------------------
+# 8. the rows an IN is asked about are no consumer that ignores copies
+# ---------------------------------------------------------------------------------------------------------
+#              (a pair filter is taken where an aggregate, a DISTINCT or the SUBQUERY of an IN reads the join:
+#              those need every pair decided before their first row. Here the join is the other side of the IN,
+#              the rows of the query itself, and they keep the region, which hands rows on as they are decided.)
+statement ok
+CREATE TABLE b AS SELECT (i % 6)::INTEGER AS bid FROM range(12) r(i);
+
+query II
+EXPLAIN SELECT a.x, c.y, a.k IN (SELECT bid FROM b) AS hit FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+physical_plan	<REGEX>:(?s).*MARK.*Ai Region.*
+
+query II
+EXPLAIN SELECT a.x, c.y, a.k IN (SELECT bid FROM b) AS hit FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+physical_plan	<!REGEX>:(?s).*Pair Conditions.*
+
+# the subquery side takes it
+query II
+EXPLAIN SELECT b.bid, b.bid IN (SELECT a.k FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7) AS hit FROM b;
+----
+physical_plan	<REGEX>:(?s).*MARK.*Ai Factor Graph.*Pair Conditions.*
+
+# ---------------------------------------------------------------------------------------------------------
+# 9. a LIMIT above an aggregate does not reach the calls inside the aggregate
+# ---------------------------------------------------------------------------------------------------------
+#              (under a LIMIT a scalar AI call is left where it is, to stop with the limit. An aggregate reads
+#              all of its input whatever LIMIT stands above it, so the call in its argument keeps its region:
+#              one question per distinct text, as without the LIMIT.)
+query II
+EXPLAIN SELECT g, max(ai_score('[p=50] sc ' || x)) FROM a GROUP BY g;
+----
+physical_plan	<REGEX>:(?s).*Group By.*Ai Region.*
+
+query II
+EXPLAIN SELECT g, max(ai_score('[p=50] sc ' || x)) FROM a GROUP BY g LIMIT 1;
+----
+physical_plan	<REGEX>:(?s).*Limit.*Group By.*Ai Region.*
+
+# ---------------------------------------------------------------------------------------------------------
+# 10. a plain conjunct that draws is not moved below the region
+# ---------------------------------------------------------------------------------------------------------
+#              (a plain conjunct beside an AI call goes into a filter of its own below the region, so that the
+#              model is asked only about the rows it keeps. One that draws stays where the query put it: moved,
+#              it would draw for rows the query never showed it. The filter stands behind a subquery's select
+#              list: a WHERE directly over the join becomes the join's condition, call and all, when it draws.)
+statement ok
+CREATE SEQUENCE sq;
+
+query II
+EXPLAIN SELECT j.x, j.y FROM (SELECT a.x, c.y, a.k, c.h FROM a, c) j
+WHERE ai_filter('[p=50] m? ' || j.x || ' / ' || j.y) AND j.k + j.h > 7;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Filter.*\(k \+ h\) > 7.*
+
+query II
+EXPLAIN SELECT j.x, j.y FROM (SELECT a.x, c.y, a.k, c.h FROM a, c) j
+WHERE ai_filter('[p=50] m? ' || j.x || ' / ' || j.y) AND nextval('sq') + j.k + j.h > 7;
+----
+physical_plan	<REGEX>:(?s).*nextval.*Ai Region.*
+
+query II
+EXPLAIN SELECT j.x, j.y FROM (SELECT a.x, c.y, a.k, c.h FROM a, c) j
+WHERE ai_filter('[p=50] m? ' || j.x || ' / ' || j.y) AND nextval('sq') + j.k + j.h > 7;
+----
+physical_plan	<!REGEX>:(?s).*Ai Region.*nextval.*
+
+statement ok
+CALL ai_mock_stop();

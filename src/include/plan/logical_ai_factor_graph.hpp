@@ -12,7 +12,9 @@
 //
 // The rewrite replaces  Filter(#r) -> AIRegion(folded node) -> CrossProduct chain(S0..Sk-1)
 // with this operator, exposing the same bindings the filter saw (combined side bindings +
-// (result_index, 0) as a constant-true BOOLEAN column).
+// (result_index, 0) as a constant-true BOOLEAN column). expressions[0] is the folded node; the
+// expressions after it are the pair filters, the plain predicates between two sides that the chain
+// held (see pair_filter_sides).
 //===----------------------------------------------------------------------===//
 #pragma once
 
@@ -49,6 +51,12 @@ public:
 	//! The INNER equi-joins the graph absorbed between its sides (the rewrite accepts a chain of cross
 	//! products AND inner equi-joins): exact, call-free factors that confine pair domains to equal keys.
 	vector<AIExactEdge> exact_edges;
+	//! The plain predicates between two sides that the graph absorbed with the filter or join that held them
+	//! (`ai_filter(a.x, c.y) AND a.k + c.h > 2`, a join ON p1.id != p2.id): pair_filter_sides[i] = (s, t), s < t,
+	//! and expressions[1 + i] the predicate over those two sides' columns. A pair of members the predicate does
+	//! not hold for is in no tuple and is never asked; each pair sits beside a semantic factor on the same two
+	//! sides in every term (the rewrite sees to it), so it only narrows that factor's pair domain.
+	vector<std::pair<idx_t, idx_t>> pair_filter_sides;
 
 public:
 	static LogicalAIFactorGraph *TryCast(LogicalOperator &op);

@@ -89,6 +89,23 @@ Three consequences follow.
   spends the same unary calls but can never skip a member on account of the other side's verdicts;
   the lifted node over the join's output spends the same calls but streams every joined pair through
   the region (a 1,000 × 1,000 join on one key: 43 s against 0.2 s for the graph, same answers).
+* **A plain predicate between two tables narrows a pair domain without a key.** In
+  `ai_filter(a.x, c.y) AND a.k + c.h > 2`, in a join `ON p1.id <> p2.id` or `ON a.g = c.h AND a.k > c.h`,
+  a predicate that calls nothing decides which pairs may reach the model at all. Where an aggregate, a
+  DISTINCT or an `EXISTS` reads the join, the graph takes such a predicate as a *pair filter* of the
+  semantic edge between its two sides: it evaluates it once, before any call, for every pair of
+  members, into a bit matrix, and a member's partners on that edge are the ones the predicate holds
+  for (NULL is not true). The pairs asked are the pairs the filter keeps and nothing else, as in the
+  plan the query writes; what the graph adds is what it adds to any semantic join: a side that only
+  has to exist stops at its first match, and a count reads multiplicities in place of rows. An
+  equality on the same two sides becomes part of the filter, and a predicate that turns out to read
+  one side only (DuckDB rewrites `a.k + c.h > 2` to `a.k + a.g > 2` once it knows `a.g = c.h`) goes
+  below the graph as that side's own filter. The graph declines, and the region over the join stays,
+  where the predicate can fail on a value or draws, where it joins two tables the model is not asked
+  about as a pair, where the pair domain is past `ai_factor_pair_limit` (the matrix is two bits per
+  pair), and where the rows are the query's own result: there the region asks the same pairs and
+  hands rows on as they are decided, while the graph answers only once every pair is
+  (`test/sql/factor_join/pair_filter.test`).
 
 ---
 
@@ -112,7 +129,8 @@ semantic decision**, and semantic placement happens before physical factorisatio
   3  fold              group a filter's AI predicates into one node (tree + leaves)
   4  region            place the node, or a lone AI call, in a region: row -> distinct-value currency
   5  join factorize    a node over a chain of cross products and inner equi-joins becomes a factor graph
-                       (pair domains, never the product; a join's equality is an exact edge)
+                       (pair domains, never the product; a join's equality is an exact edge; under an
+                       aggregate, DISTINCT or EXISTS a plain predicate between two tables is a pair filter)
   6  limit / exists    push a LIMIT k or an EXISTS into the region or graph: stop once k survivors are known
                        (through a plain DISTINCT too: then k *distinct* survivors over the DISTINCT's columns;
                        a DISTINCT, min or max that reads one side of a join is an EXISTS on that side)
@@ -142,7 +160,16 @@ order structural. A lone AI call above a join gets the same at the region stage:
 `WHERE ai_filter(a.x, c.y) AND abs(a.d - c.d) <= 3` the plain predicate cannot be a join condition, so
 it shares the filter above the cross product, and a region built under that filter would fold every
 pair. The plain conjuncts move into a filter of their own below the region, and the model is asked only
-about the pairs they keep (`test/sql/region/plain_conjunct_below_region.test`).
+about the pairs they keep (`test/sql/region/plain_conjunct_below_region.test`). Several AI predicates
+beside a plain one are folded all the same. The pull-up hands a join's condition back as one conjunction
+(`ai_filter(a.x, c.y) AND a.k + c.h > 2`), which is no AI tree as a whole, and the AI predicates on single
+tables arrive as conjuncts of their own beside it. The fold counts the AI predicate inside such a
+conjunction with the ones beside it and takes them all, one conjunct at a time. Counted apart, the pair
+predicate was taken for part of the relational remainder and placed *below* the node, where it was asked
+for every pair the plain predicate kept before any cheaper predicate had removed a row: 86 calls for a
+query whose plan as written makes 30, and 6 once folded. And a filter of plain predicates between an AI
+filter and a join does not hide the join from the region stage: the rows it keeps are still the join's
+duplicates.
 
 **An AI call inside an aggregate is placed like a projection's.** `GROUP BY ai_classify(x)`,
 `sum(CASE WHEN ai_filter(x) THEN 1 ELSE 0 END)` and `count(*) FILTER (WHERE ai_filter(x))` keep the call
@@ -481,7 +508,11 @@ deep-copies a neighbour as its build side. `LogicalOperator::Copy` serialises an
   the stripping is allowed only where the copy stays a superset: under an inner or semi join, the
   preserved side of a one-sided join, a projection, filter, sort or plain DISTINCT. Below an anti
   join's excluded side, an outer join's null-extended side, an ASOF join's right side, a LIMIT, an
-  aggregate or a window the copy could shrink, and that reducer is declined.
+  aggregate or a window the copy could shrink, and that reducer is declined. An AI predicate is
+  stripped wherever it sits: in a filter, and in the condition of a join, which is where the pull-up
+  leaves a predicate over two tables. A copy that kept one asked every pair of the join on its own
+  account, calls the real join then never needed when a cheaper predicate emptied it first: 126 calls
+  for a query whose plan as written makes 6.
 * **Positional maps are remapped by binding identity** whenever a rewrite reorders an operator's
   output, and the map may sit several operators above the one that was reshaped.
 * **A mock that is more forgiving than the provider hides bugs.** Mock fidelity is a correctness
@@ -626,4 +657,9 @@ A stage belongs in this pipeline only if it can state:
 2. **its invariant** — why it cannot change the result;
 3. **its boundary behaviour** — what it does at a CTE, a projection, an aggregate;
 4. **its test** — a parity assertion against the disabled stage, plus a call-count assertion that
-   actually discriminates (a test that passes with the feature reverted guards nothing).
+   actually discriminates (a test that passes with the feature reverted guards nothing);
+5. **its floor** — the plan as written. Parity compares rows, and a plan can return the right rows
+   after asking the model three times as often. With one request in flight the optimized plan of a
+   query asks no more than the plan with every stage off, beyond a first sample of each predicate
+   (`test/sql/factor_join/calls_vs_plan_as_written.test`; both flaws quoted in §3 and §6 passed every
+   parity test and were found by this count).

@@ -70,7 +70,7 @@ WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? 
 statement ok
 CREATE VIEW v_semrel AS SELECT * FROM a, c, e WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND e.bid = a.k;
 
-# a pair predicate beside a plain one over both tables (no graph: a region above the plain filter)
+# a pair predicate beside a plain one over both tables (a pair filter of the graph)
 statement ok
 CREATE VIEW v_plain AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2;
 

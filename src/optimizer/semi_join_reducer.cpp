@@ -12,6 +12,8 @@
 
 #include <algorithm>
 
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -338,6 +340,35 @@ static bool StripAIPredicatesBelow(unique_ptr<LogicalOperator> &op, bool monoton
 			keep.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
 		}
 		filter.expressions = std::move(keep);
+		return true;
+	}
+	// An INNER join on an arbitrary condition (the planner folds `FROM a, c WHERE ai_filter(a.x, c.y)` into one:
+	// the AI predicate IS the join's condition, and it is held in a member of its own, not among the operator's
+	// expressions). Its AI conjuncts go like a filter's: without them the join keeps every pair they would have
+	// kept and more, so the copy stays a superset. Overlooked, the copy kept the predicate, and a neighbour was
+	// reduced by a join that asked the model about every pair on its own account: calls the real join never
+	// needs where another predicate empties it first (126 where the plan as written makes 6;
+	// test/sql/factor_join/calls_vs_plan_as_written.test).
+	if (op->type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
+		auto &join = op->Cast<LogicalAnyJoin>();
+		if (join.condition && ExpressionHasAIFunction(*join.condition)) {
+			if (!monotone || join.join_type != JoinType::INNER) {
+				return false; // an outer or anti join's condition decides which rows are padded or excluded
+			}
+			vector<unique_ptr<Expression>> conjuncts;
+			conjuncts.push_back(std::move(join.condition));
+			LogicalFilter::SplitPredicates(conjuncts);
+			unique_ptr<Expression> kept;
+			for (auto &conjunct : conjuncts) {
+				if (ExpressionHasAIFunction(*conjunct)) {
+					continue;
+				}
+				kept = kept ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(kept),
+				                                                    std::move(conjunct))
+				            : std::move(conjunct);
+			}
+			join.condition = kept ? std::move(kept) : make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+		}
 		return true;
 	}
 	// any AI call left outside a filter (join condition, projection) is not strippable
