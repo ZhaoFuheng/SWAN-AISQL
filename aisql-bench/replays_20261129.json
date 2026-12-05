@@ -1,5 +1,5 @@
 {
- "about": "Three offline replays (2026-11-29, MacBook Air M5) of every system x benchmark in the tables of docs/RESULTS.md, from the published cache (Zenodo 10.5281/zenodo.23112764, version 6). Per system: quality, calls (model requests), cost (USD) and latency (s, summed over the suite's queries): mean, sample standard deviation and the three values in pass order; failed = queries that ended in an error per pass (PLOP's SWAN 2.0 formula_1-02). SWAN-AISQL's entries are three replays of 2026-12-03/04 with the engine that serves a pushed LIMIT by row (same machine, same store, same protocol).",
+ "about": "Three offline replays (2026-11-29, MacBook Air M5) of every system x benchmark in the tables of docs/RESULTS.md, from the published cache (Zenodo 10.5281/zenodo.23112764, version 6). Per system: quality, calls (model requests), cost (USD) and latency (s, summed over the suite's queries): mean, sample standard deviation and the three values in pass order; failed = queries that ended in an error per pass (PLOP's SWAN 2.0 formula_1-02). SWAN-AISQL's entries are three replays of 2026-12-05 with the engine that serves a pushed LIMIT by row (same machine, same store, same protocol).",
  "MOVIE": {
   "LOTUS": {
    "passes": 3,
@@ -251,12 +251,12 @@
     ]
    },
    "latency": {
-    "mean": 1481.7,
-    "sd": 1.2124355652981615,
+    "mean": 1482.9333333333334,
+    "sd": 0.15275252316515497,
     "values": [
-     1481.0,
+     1482.8,
      1483.1,
-     1481.0
+     1482.9
     ]
    },
    "failed": [
@@ -264,7 +264,7 @@
     0,
     0
    ],
-   "replayed": "2026-12-03/04"
+   "replayed": "2026-12-05"
   },
   "SWAN-AISQL (Jev)": {
    "passes": 3,
@@ -278,30 +278,30 @@
     ]
    },
    "calls": {
-    "mean": 18798,
-    "sd": 0.0,
+    "mean": 18796.666666666668,
+    "sd": 0.5773502691896257,
     "values": [
-     18798,
-     18798,
-     18798
+     18797,
+     18797,
+     18796
     ]
    },
    "cost": {
-    "mean": 0.38996000000000003,
-    "sd": 0.0,
+    "mean": 0.38993333333333335,
+    "sd": 1.1547005383804064e-05,
     "values": [
-     0.38996000000000003,
-     0.38996000000000003,
-     0.38996000000000003
+     0.38994,
+     0.38994,
+     0.38992
     ]
    },
    "latency": {
-    "mean": 455.3333333333333,
-    "sd": 1.800925687898659,
+    "mean": 457.7,
+    "sd": 0.34641016151375575,
     "values": [
-     457.4,
-     454.1,
-     454.5
+     457.3,
+     457.9,
+     457.9
     ]
    },
    "failed": [
@@ -309,7 +309,7 @@
     0,
     0
    ],
-   "replayed": "2026-12-03/04"
+   "replayed": "2026-12-05"
   }
  },
  "ECOMM": {
@@ -422,21 +422,21 @@
     ]
    },
    "cost": {
-    "mean": 6.73752,
-    "sd": 2.6457513110651384e-05,
+    "mean": 6.7375300000000005,
+    "sd": 0.0,
     "values": [
      6.7375300000000005,
-     6.73754,
-     6.73749
+     6.7375300000000005,
+     6.7375300000000005
     ]
    },
    "latency": {
-    "mean": 1219.3333333333333,
-    "sd": 1.7616280348965496,
+    "mean": 1220.8,
+    "sd": 0.34641016151385423,
     "values": [
-     1220.3,
-     1217.3,
-     1220.4
+     1221.2,
+     1220.6,
+     1220.6
     ]
    },
    "failed": [
@@ -444,7 +444,7 @@
     0,
     0
    ],
-   "replayed": "2026-12-03/04"
+   "replayed": "2026-12-05"
   },
   "SWAN-AISQL (Jev)": {
    "passes": 3,
@@ -476,12 +476,12 @@
     ]
    },
    "latency": {
-    "mean": 828.2,
-    "sd": 1.2489995996796632,
+    "mean": 830.3,
+    "sd": 0.5,
     "values": [
-     827.8000000000001,
-     827.2,
-     829.6
+     830.8,
+     830.3,
+     829.8
     ]
    },
    "failed": [
@@ -489,7 +489,7 @@
     0,
     0
    ],
-   "replayed": "2026-12-03/04"
+   "replayed": "2026-12-05"
   }
  },
  "MMQA": {
@@ -611,12 +611,12 @@
     ]
    },
    "latency": {
-    "mean": 1259.0,
-    "sd": 1.389244398944969,
+    "mean": 1261.3666666666666,
+    "sd": 1.1015141094572438,
     "values": [
-     1259.9,
-     1257.4,
-     1259.7
+     1262.5,
+     1261.3,
+     1260.3
     ]
    },
    "failed": [
@@ -624,7 +624,7 @@
     0,
     0
    ],
-   "replayed": "2026-12-03/04"
+   "replayed": "2026-12-05"
   },
   "SWAN-AISQL (Jev)": {
    "passes": 3,
@@ -656,12 +656,12 @@
     ]
    },
    "latency": {
-    "mean": 1003.1,
-    "sd": 1.4422205101855767,
+    "mean": 1004.9,
+    "sd": 0.36055512754641783,
     "values": [
-     1002.7,
-     1001.9000000000001,
-     1004.7
+     1005.0,
+     1005.2,
+     1004.5
     ]
    },
    "failed": [
@@ -669,7 +669,7 @@
     0,
     0
    ],
-   "replayed": "2026-12-03/04"
+   "replayed": "2026-12-05"
   }
  },
  "hybrid": {
@@ -905,30 +905,30 @@
     ]
    },
    "calls": {
-    "mean": 10996,
-    "sd": 1.0,
+    "mean": 10995.666666666666,
+    "sd": 1.1547005383792515,
     "values": [
-     10996,
      10997,
+     10995,
      10995
     ]
    },
    "cost": {
-    "mean": 0.27868333333333334,
-    "sd": 0.0001258305739211653,
+    "mean": 0.27863333333333334,
+    "sd": 0.00014433756729739054,
     "values": [
-     0.2787,
      0.2788,
+     0.27855,
      0.27855
     ]
    },
    "latency": {
-    "mean": 730.3333333333333,
-    "sd": 0.25166114784241556,
+    "mean": 731.4666666666667,
+    "sd": 0.37859388971999924,
     "values": [
-     730.6,
-     730.0999999999999,
-     730.3
+     731.2,
+     731.9,
+     731.3
     ]
    },
    "failed": [
@@ -936,7 +936,7 @@
     0,
     0
    ],
-   "replayed": "2026-12-03/04"
+   "replayed": "2026-12-05"
   }
  },
  "swan2": {
@@ -1172,30 +1172,30 @@
     ]
    },
    "calls": {
-    "mean": 18548.666666666668,
-    "sd": 13.316656236958785,
+    "mean": 18560,
+    "sd": 6.928203230275509,
     "values": [
-     18534,
-     18560,
-     18552
+     18556,
+     18556,
+     18568
     ]
    },
    "cost": {
-    "mean": 1.9943980000000001,
-    "sd": 0.0028979487573109405,
+    "mean": 1.9948873333333332,
+    "sd": 0.00029120496790626093,
     "values": [
-     1.991071,
-     1.995751,
-     1.996372
+     1.995213,
+     1.994797,
+     1.994652
     ]
    },
    "latency": {
-    "mean": 1657.83,
-    "sd": 2.440962924749233,
+    "mean": 1659.0566666666666,
+    "sd": 2.0856733525011832,
     "values": [
-     1660.45,
-     1655.62,
-     1657.42
+     1656.86,
+     1661.01,
+     1659.3
     ]
    },
    "failed": [
@@ -1203,7 +1203,7 @@
     0,
     0
    ],
-   "replayed": "2026-12-03/04"
+   "replayed": "2026-12-05"
   }
  }
 }

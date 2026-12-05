@@ -1843,6 +1843,11 @@ struct GraphKeyBuckets {
 		const idx_t b = edges[e].bucket_of[x][m];
 		return b == DConstants::INVALID_INDEX ? 0 : edges[e].live_in[1 - x][b];
 	}
+	//! the live members of m's bucket on m's own axis (m among them while it lives); none for a NULL key
+	idx_t LiveBeside(idx_t e, int x, idx_t m) const {
+		const idx_t b = edges[e].bucket_of[x][m];
+		return b == DConstants::INVALID_INDEX ? 0 : edges[e].live_in[x][b];
+	}
 	//! is the pair (i on axis 0, j on axis 1) one bucket, i.e. true on an exact edge?
 	bool SameBucket(idx_t e, idx_t i, idx_t j) const {
 		const idx_t b = edges[e].bucket_of[0][i];
@@ -1902,6 +1907,12 @@ static vector<vector<char>> GraphJoinableMembers(const PhysicalAIFactorGraph &op
 			}
 			const int x = edge.t == gone.first ? 1 : 0;
 			buckets.OnKill(e, x, gone.second);
+			// The rows of its key on the other side lose their partner only with the LAST row of that key on this
+			// side: one visit per bucket. (Told at every removal, 20,000 rows a side under one key were 400
+			// million visits for nothing.)
+			if (buckets.LiveBeside(e, x, gone.second) > 0) {
+				continue;
+			}
 			for (const auto partner : buckets.Partners(e, x, gone.second)) {
 				check(e, 1 - x, partner);
 			}

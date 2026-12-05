@@ -1,0 +1,119 @@
+# name: test/sql/factor_join/keyed_removal_cost.test
+# description: Removing the rows a join's key leaves no partner for costs one visit per row, not one per pair of a key bucket
+# group: [factor_join]
+
+#              (before its first call the graph removes the rows that have no partner on a join's key, and with
+#              them the rows whose every partner is gone. A removed row used to tell every row of its key bucket
+#              on the other side, although those rows lose nothing while another row with that key remains: with
+#              20,000 rows a side under one key and nothing for them in a third table, 400 million visits and
+#              1.5 seconds for a query that returns 0 without a call. A bucket's other side is visited once, when
+#              its last row goes.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# the rows reach the graph as they are: the reduction below it would remove them first
+statement ok
+SET ai_semi_reduce=false;
+
+# 60,000 rows a side under one key. c has no row for any j of b (odd against even; its range covers b's, or
+# DuckDB cuts b off at the scan), so every row of b goes, and every row of a with it.
+statement ok
+CREATE TABLE a AS SELECT 1 AS k, 'a ' || i AS x FROM range(60000) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT 1 AS k, (i % 50) * 2 AS j, 'b ' || i AS y FROM range(60000) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT (i * 2 + 1) AS j, 'c ' || i AS z FROM range(60) r(i);
+
+query II
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.k = b.k JOIN c ON b.j = c.j WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || b.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 3.*Join Keys.*
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE started AS SELECT epoch_ms(now()) AS ms;
+
+query I
+SELECT count(*) FROM a JOIN b ON a.k = b.k JOIN c ON b.j = c.j WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || b.y);
+----
+0
+
+# a tenth of a second where it is one visit per row; with one per pair, 3.6 billion visits, more than ten seconds
+query I
+SELECT epoch_ms(now()) - ms < 5000 FROM started;
+----
+true
+
+query I
+SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+----
+0
+
+# ---- the rows that stay are the rows of the join: buckets of several rows, some emptied and some not, along
+#      a chain of three joins
+statement ok
+CREATE TABLE ta AS SELECT (i % 6)::INTEGER AS k, 'ta ' || i AS x FROM range(48) r(i);
+
+statement ok
+CREATE TABLE tb AS SELECT (i % 6)::INTEGER AS k, (i % 9)::INTEGER AS j, 'tb ' || i AS y FROM range(54) r(i) WHERE i % 6 <> 4;
+
+statement ok
+CREATE TABLE tc AS SELECT (i % 9)::INTEGER AS j, (i % 4)::INTEGER AS h, 'tc ' || i AS z FROM range(36) r(i) WHERE i % 9 NOT IN (2, 5);
+
+statement ok
+CREATE TABLE td AS SELECT (i % 4)::INTEGER AS h, 'td ' || i AS w FROM range(8) r(i) WHERE i % 4 <> 3;
+
+statement ok
+RESET ai_semi_reduce;
+
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+statement ok
+SET ai_join_factorize = 'pushdown';
+
+statement ok
+CREATE TABLE ref_chain AS SELECT ta.x, count(*) AS n FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON tb.j = tc.j JOIN td ON tc.h = td.h
+WHERE ai_filter('[p=50] ab? ' || ta.x || ' / ' || tb.y) GROUP BY ta.x;
+
+statement ok
+RESET ai_join_factorize;
+
+statement ok
+SET ai_semi_reduce=false;
+
+query II
+EXPLAIN SELECT ta.x, count(*) AS n FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON tb.j = tc.j JOIN td ON tc.h = td.h
+WHERE ai_filter('[p=50] ab? ' || ta.x || ' / ' || tb.y) GROUP BY ta.x;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 4.*Join Keys.*
+
+query I
+SELECT count(*) FROM ((SELECT ta.x, count(*) AS n FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON tb.j = tc.j JOIN td ON tc.h = td.h
+                       WHERE ai_filter('[p=50] ab? ' || ta.x || ' / ' || tb.y) GROUP BY ta.x EXCEPT SELECT * FROM ref_chain)
+                      UNION ALL
+                      (SELECT * FROM ref_chain EXCEPT SELECT ta.x, count(*) AS n FROM ta JOIN tb ON ta.k = tb.k JOIN tc ON tb.j = tc.j JOIN td ON tc.h = td.h
+                       WHERE ai_filter('[p=50] ab? ' || ta.x || ' / ' || tb.y) GROUP BY ta.x));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM ref_chain;
+----
+true
+
+statement ok
+RESET ai_semi_reduce;
+
+statement ok
+CALL ai_mock_stop();

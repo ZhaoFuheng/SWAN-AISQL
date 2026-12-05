@@ -1,10 +1,10 @@
 {
  "model": "gpt-5.6-luna",
  "concurrency": "20",
- "updated": "2026-12-03 12:02:09 MST",
+ "updated": "2026-12-05 03:07:52 MST",
  "per_query": {
   "q1": {
-   "latency_s": 13.6,
+   "latency_s": 13.7,
    "llm_calls_fresh": 0,
    "llm_calls": 500,
    "cache_hits": 0,
@@ -18,10 +18,10 @@
    "metric": "f1",
    "quality": 0.737,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q2": {
-   "latency_s": 43.0,
+   "latency_s": 43.1,
    "llm_calls_fresh": 0,
    "llm_calls": 500,
    "cache_hits": 0,
@@ -35,10 +35,10 @@
    "metric": "f1",
    "quality": 0.526,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q3": {
-   "latency_s": 23.5,
+   "latency_s": 23.6,
    "llm_calls_fresh": 0,
    "llm_calls": 500,
    "cache_hits": 0,
@@ -52,10 +52,10 @@
    "metric": "ari",
    "quality": 0.937,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q4": {
-   "latency_s": 18.2,
+   "latency_s": 18.3,
    "llm_calls_fresh": 0,
    "llm_calls": 294,
    "cache_hits": 0,
@@ -69,7 +69,7 @@
    "metric": "ari",
    "quality": 0.69,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q5": {
    "latency_s": 6.6,
@@ -86,7 +86,7 @@
    "metric": "ari",
    "quality": 0.983,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q6": {
    "latency_s": 14.9,
@@ -103,10 +103,10 @@
    "metric": "ari",
    "quality": 0.753,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q7": {
-   "latency_s": 214.9,
+   "latency_s": 216.2,
    "llm_calls_fresh": 0,
    "llm_calls": 7921,
    "cache_hits": 0,
@@ -120,10 +120,10 @@
    "metric": "f1",
    "quality": 0.926,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q8": {
-   "latency_s": 42.9,
+   "latency_s": 43.1,
    "llm_calls_fresh": 0,
    "llm_calls": 500,
    "cache_hits": 0,
@@ -137,10 +137,10 @@
    "metric": "f1",
    "quality": 0.667,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q9": {
-   "latency_s": 76.2,
+   "latency_s": 76.4,
    "llm_calls_fresh": 0,
    "llm_calls": 756,
    "cache_hits": 0,
@@ -154,10 +154,10 @@
    "metric": "f1",
    "quality": 0.884,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q10": {
-   "latency_s": 85.7,
+   "latency_s": 86.3,
    "llm_calls_fresh": 0,
    "llm_calls": 804,
    "cache_hits": 14,
@@ -171,10 +171,10 @@
    "metric": "f1",
    "quality": 0.889,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q11": {
-   "latency_s": 168.3,
+   "latency_s": 168.6,
    "llm_calls_fresh": 0,
    "llm_calls": 1862,
    "cache_hits": 0,
@@ -188,7 +188,7 @@
    "metric": "f1",
    "quality": 0.667,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q12": {
    "latency_s": 23.2,
@@ -205,7 +205,7 @@
    "metric": "f1",
    "quality": 0.909,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q13": {
    "latency_s": 45.8,
@@ -222,7 +222,7 @@
    "metric": "f1",
    "quality": 0.833,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   },
   "q14": {
    "latency_s": 51.0,
@@ -239,13 +239,13 @@
    "metric": "f1",
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-12-03 12:02:09 MST"
+   "ran_at": "2026-12-05 03:07:52 MST"
   }
  },
  "total": {
   "n_queries": 14,
-  "latency_s": 827.8,
-  "sweep_wall_s": 828.1,
+  "latency_s": 830.8,
+  "sweep_wall_s": 831.0,
   "cost_usd": 5.7726,
   "tokens": 35001985,
   "llm_calls_fresh": 0,

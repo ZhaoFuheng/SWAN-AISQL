@@ -110,9 +110,13 @@ SELECT (SELECT count(DISTINCT uc.y) FROM ua, uc WHERE ai_filter('[p=50] m? ' || 
 ----
 true
 
+statement ok
+CREATE TABLE got_by_x AS SELECT ua.x, count(*) AS n FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100 GROUP BY ua.x;
+
+# the same groups with the same counts: none more, none missing
 query I
-SELECT count(*) FROM ((SELECT ua.x, count(*) AS n FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100 GROUP BY ua.x)
-                      EXCEPT (SELECT x, count(*) FROM ref_rows GROUP BY x));
+SELECT count(*) FROM ((SELECT * FROM got_by_x EXCEPT SELECT x, count(*) FROM ref_rows GROUP BY x)
+                      UNION ALL (SELECT x, count(*) FROM ref_rows GROUP BY x EXCEPT SELECT * FROM got_by_x));
 ----
 0
 
@@ -199,9 +203,12 @@ SELECT (SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / 
 ----
 true
 
+statement ok
+CREATE TABLE got_by_y AS SELECT uc.y, count(*) AS n FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100 GROUP BY uc.y;
+
 query I
-SELECT count(*) FROM ((SELECT uc.y, count(*) AS n FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100 GROUP BY uc.y)
-                      EXCEPT (SELECT y, count(*) FROM ref_rows GROUP BY y));
+SELECT count(*) FROM ((SELECT * FROM got_by_y EXCEPT SELECT y, count(*) FROM ref_rows GROUP BY y)
+                      UNION ALL (SELECT y, count(*) FROM ref_rows GROUP BY y EXCEPT SELECT * FROM got_by_y));
 ----
 0
 
