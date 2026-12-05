@@ -16,6 +16,8 @@
 #include "duckdb/parallel/meta_pipeline.hpp"
 #include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
@@ -1954,12 +1956,58 @@ struct GraphPairMatrices {
 				ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { compact(child); });
 			};
 			compact(*predicate);
-			ExpressionExecutor executor(context, *predicate);
+			// The predicate's conjuncts in the order a join would meet them. DuckDB joins the two tables on the
+			// comparisons between them (an equi-join's keys came to this filter as such comparisons) and evaluates
+			// whatever else the condition holds for the pairs those comparisons keep. So does this: first the
+			// comparisons of one side with the other, equalities ahead, then the conjuncts that cannot raise an
+			// error, then the rest, each for the pairs every earlier one holds for. Evaluated for every pair,
+			// l.v + r.v > 0 overflowed on a pair whose keys differ, and a query that had an answer raised an
+			// error. (One Select over the whole AND would not do: its adaptive order puts any conjunct first.)
+			vector<unique_ptr<Expression>> conjuncts;
+			std::function<void(unique_ptr<Expression>)> flatten = [&](unique_ptr<Expression> expr) {
+				if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+					for (auto &child : expr->Cast<BoundConjunctionExpression>().GetChildrenMutable()) {
+						flatten(std::move(child));
+					}
+					return;
+				}
+				conjuncts.push_back(std::move(expr));
+			};
+			flatten(std::move(predicate));
+			// which of the two sides an expression reads: 1 = side s, 2 = side t, 3 = both
+			std::function<int(const Expression &)> sides_read = [&](const Expression &expr) -> int {
+				if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+					return expr.Cast<BoundReferenceExpression>().Index() < cols[0].size() ? 1 : 2;
+				}
+				int mask = 0;
+				ExpressionIterator::EnumerateChildren(expr,
+				                                      [&](const Expression &child) { mask |= sides_read(child); });
+				return mask;
+			};
+			auto rank = [&](const Expression &expr) {
+				if (BoundComparisonExpression::IsComparison(expr)) {
+					auto &comparison = expr.Cast<BoundFunctionExpression>();
+					const int left = sides_read(BoundComparisonExpression::Left(comparison));
+					const int right = sides_read(BoundComparisonExpression::Right(comparison));
+					if ((left == 1 && right == 2) || (left == 2 && right == 1)) {
+						return expr.GetExpressionType() == ExpressionType::COMPARE_EQUAL ? 0 : 1;
+					}
+				}
+				return expr.CanThrow() ? 3 : 2;
+			};
+			std::stable_sort(
+			    conjuncts.begin(), conjuncts.end(),
+			    [&](const unique_ptr<Expression> &a, const unique_ptr<Expression> &b) { return rank(*a) < rank(*b); });
+			vector<unique_ptr<ExpressionExecutor>> executors;
+			for (auto &conjunct : conjuncts) {
+				executors.push_back(make_uniq<ExpressionExecutor>(context, *conjunct));
+			}
 			DataChunk t_values;
 			t_values.Initialize(BufferAllocator::Get(context), t_types);
 			DataChunk input;
 			input.InitializeEmpty(layout);
-			SelectionVector passing(STANDARD_VECTOR_SIZE);
+			SelectionVector selections[2] = {SelectionVector(STANDARD_VECTOR_SIZE),
+			                                 SelectionVector(STANDARD_VECTOR_SIZE)};
 			for (idx_t first = 0; first < matrix.n[1]; first += STANDARD_VECTOR_SIZE) {
 				const idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, matrix.n[1] - first);
 				t_values.Reset();
@@ -1977,10 +2025,23 @@ struct GraphPairMatrices {
 						input.data[cols[0].size() + c].Reference(t_values.data[c]);
 					}
 					input.SetCardinalityUnsafe(count);
-					// NULL is not TRUE: a pair the predicate cannot decide is left out, as the filter left it out
-					const idx_t hits = executor.SelectExpression(input, passing);
+					// NULL is not TRUE: a pair a conjunct cannot decide is left out, as the filter left it out
+					optional_ptr<SelectionVector> kept; // the pairs every conjunct so far holds for; none yet = all
+					idx_t hits = count;
+					idx_t next = 0;
+					for (auto &executor : executors) {
+						const idx_t passed = executor->SelectExpression(input, selections[next], kept, hits);
+						if (passed < hits) {
+							kept = &selections[next];
+							next = 1 - next;
+						}
+						hits = passed;
+						if (hits == 0) {
+							break;
+						}
+					}
 					for (idx_t h = 0; h < hits; h++) {
-						matrix.Set(i, first + (hits == count ? h : passing.get_index(h)));
+						matrix.Set(i, first + (kept ? kept->get_index(h) : h));
 					}
 				}
 			}

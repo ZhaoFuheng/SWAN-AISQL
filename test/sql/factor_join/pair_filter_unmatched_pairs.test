@@ -1,0 +1,153 @@
+# name: test/sql/factor_join/pair_filter_unmatched_pairs.test
+# description: A plain condition between two joined tables is not evaluated for pairs the join key keeps apart
+# group: [factor_join]
+
+#              (under an aggregate or a DISTINCT, a semantic join takes a plain condition between its two tables
+#              as the set of pairs it holds for. With an equality between the same two tables DuckDB joins on the
+#              key first and evaluates the rest for matching pairs only, so a condition that cannot be computed
+#              for some other pair never sees it. The graph evaluated the whole condition for every pair of rows:
+#              l.v + r.v overflowed on a pair whose keys differ, and a query that returns 2 raised an error.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# the keys match on (1, 1) and (2, 2); l.v + r.v fits an INTEGER there and overflows for l's second row with
+# r's first one
+statement ok
+CREATE TABLE l AS SELECT * FROM (VALUES (1, 1, 'l one'), (2, 2147483647, 'l two')) v(k, v, x);
+
+statement ok
+CREATE TABLE r AS SELECT * FROM (VALUES (1, 1, 'r one'), (2, 0, 'r two')) v(k, v, y);
+
+# plain DuckDB, no AI predicate
+query I
+SELECT count(*) FROM l JOIN r ON l.k = r.k AND l.v + r.v > 0;
+----
+2
+
+# the join stays a factor graph with the condition as its pair domain
+query II
+EXPLAIN SELECT count(*) FROM l JOIN r ON l.k = r.k AND l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*pair domains confined.*
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM l JOIN r ON l.k = r.k AND l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+2
+
+# and the model is asked for the two matching pairs only
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+2
+
+# written in the WHERE clause
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l, r WHERE l.k = r.k AND l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+2
+
+# under the other consumers that give the graph its pair domains
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT DISTINCT l.x FROM l JOIN r ON l.k = r.k AND l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y) ORDER BY 1;
+----
+l one
+l two
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(DISTINCT r.y) FROM l JOIN r ON l.k = r.k AND l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+2
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.k = r.k AND l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y));
+----
+2
+
+# two conditions that cannot be computed for an unmatched pair, and a second key
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l JOIN r ON l.k = r.k AND l.k + 0 = r.k + 0 AND l.v + r.v > 0 AND l.v - (0 - r.v) > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+2
+
+# a condition that fails for one matching pair removes that pair only
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l JOIN r ON l.k = r.k AND l.v + r.v > 2 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+1
+
+# the rows themselves (no consumer above: the join is not a graph with pair domains) were right before
+statement ok
+SELECT ai_local_cache_clear();
+
+query II
+SELECT l.x, r.y FROM l JOIN r ON l.k = r.k AND l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y) ORDER BY 1;
+----
+l one	r one
+l two	r two
+
+# the key reaches the two tables through a third one
+statement ok
+CREATE TABLE m AS SELECT * FROM (VALUES (1, 1), (2, 2)) v(k, j);
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l JOIN m ON l.k = m.k JOIN r ON m.j = r.k WHERE l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+2
+
+# more rows per key: every pair inside a key is judged, no pair across keys
+statement ok
+CREATE TABLE lb AS SELECT (i % 4)::INTEGER AS k, CASE WHEN i % 4 = 3 THEN 2147483647 ELSE i END::INTEGER AS v, 'left ' || i AS x FROM range(40) t(i);
+
+statement ok
+CREATE TABLE rb AS SELECT (i % 4)::INTEGER AS k, CASE WHEN i % 4 = 3 THEN 0 ELSE 1 END::INTEGER AS v, 'right ' || i AS y FROM range(20) t(i);
+
+statement ok
+SET ai_join_factorize = 'pushdown';
+
+statement ok
+CREATE TABLE ref_big AS SELECT count(*) AS n FROM lb JOIN rb ON lb.k = rb.k AND lb.v + rb.v > 5 AND ai_filter('[p=50] m? ' || lb.x || ' / ' || rb.y);
+
+statement ok
+RESET ai_join_factorize;
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT (SELECT count(*) FROM lb JOIN rb ON lb.k = rb.k AND lb.v + rb.v > 5 AND ai_filter('[p=50] m? ' || lb.x || ' / ' || rb.y)) = (SELECT n FROM ref_big);
+----
+true
+
+statement ok
+CALL ai_mock_stop();

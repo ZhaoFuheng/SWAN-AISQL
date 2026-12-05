@@ -93,9 +93,12 @@ Three consequences follow.
   `ai_filter(a.x, c.y) AND a.k + c.h > 2`, in a join `ON p1.id <> p2.id` or `ON a.g = c.h AND a.k > c.h`,
   a predicate that calls nothing decides which pairs may reach the model at all. Where an aggregate, a
   DISTINCT or an `EXISTS` reads the join, the graph takes such a predicate as a *pair filter* of the
-  semantic edge between its two sides: it evaluates it once, before any call, for every pair of
-  members, into a bit matrix, and a member's partners on that edge are the ones the predicate holds
-  for (NULL is not true). The pairs asked are the pairs the filter keeps and nothing else, as in the
+  semantic edge between its two sides: it evaluates it once, before any call, into a bit matrix over
+  the pairs of members, and a member's partners on that edge are the ones the predicate holds
+  for (NULL is not true). It evaluates it as a join does: the comparisons of one side with the other
+  first, an equi-join's keys among them, and the rest for the pairs those keep, so a condition that
+  cannot be computed for a pair the key keeps apart (`l.v + r.v > 0` overflows there) never meets it.
+  The pairs asked are the pairs the filter keeps and nothing else, as in the
   plan the query writes; what the graph adds is what it adds to any semantic join: a side that only
   has to exist stops at its first match, and a count reads multiplicities in place of rows. An
   equality on the same two sides becomes part of the filter, and a predicate that turns out to read
@@ -105,7 +108,7 @@ Three consequences follow.
   about as a pair, where the pair domain is past `ai_factor_pair_limit` (the matrix is two bits per
   pair), and where the rows are the query's own result: there the region asks the same pairs and
   hands rows on as they are decided, while the graph answers only once every pair is
-  (`test/sql/factor_join/pair_filter.test`).
+  (`test/sql/factor_join/pair_filter.test`, `pair_filter_unmatched_pairs.test`).
 
 ---
 
