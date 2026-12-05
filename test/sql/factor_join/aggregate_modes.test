@@ -1,0 +1,338 @@
+# name: test/sql/factor_join/aggregate_modes.test
+# description: Aggregates over a semantic join give the same rows under every planner mode, as prepared statements, and at the edges of the output
+# group: [factor_join]
+
+#              (the other aggregate tests run at the default settings. Here the same queries run with the factor
+#              graph off, under the dense scheduler, on one thread, with one request in flight, with regions over
+#              joins only, as prepared statements with a parameter in the plain predicate, over a join that yields
+#              more distinct tuples than one vector holds, over a cyclic join, and over an empty side. Each result
+#              is compared, by label, with the one the plan as written gives.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# the same prompt is asked under every mode: answer it once (the mock gives a prompt one answer anyway)
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+# a: 10 rows; c: 40 rows, 20 distinct texts, each twice; d: 6 rows
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS k, (i % 2)::INTEGER AS g, 'item ' || i AS x FROM range(10) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || (i % 20) AS y, ((i % 20) % 5)::INTEGER AS h FROM range(40) r(i);
+
+statement ok
+CREATE TABLE d AS SELECT 'tag ' || i AS z, i::INTEGER AS n FROM range(6) r(i);
+
+# p: 70 rows, 60 distinct; q: 65 rows, all distinct: 3,900 distinct pairs, more than one vector
+statement ok
+CREATE TABLE p AS SELECT 'left ' || (i % 60) AS s, (i % 60)::INTEGER AS v FROM range(70) r(i);
+
+statement ok
+CREATE TABLE q AS SELECT 'right ' || i AS t, i::INTEGER AS w FROM range(65) r(i);
+
+# the queries, each a view the planner inlines: counting aggregates, a grouping with a DISTINCT aggregate, a
+# DISTINCT, a plain predicate between the tables (in WHERE and as a join condition), an equi-join with a
+# predicate on each side, two AI predicates with aggregates that share the join, and a cycle of three tables
+statement ok
+CREATE VIEW q_count AS SELECT count(*) AS n, sum(a.k) AS s, avg(c.h) AS m FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE VIEW q_grouped AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS dy, min(a.x) AS lo FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+statement ok
+CREATE VIEW q_distinct AS SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE VIEW q_pair AS SELECT count(*) AS n, sum(c.h) AS s, count(DISTINCT a.x) AS dx FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+
+statement ok
+CREATE VIEW q_pair_join AS SELECT DISTINCT c.y FROM a JOIN c ON a.k <> c.h WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE VIEW q_keyed AS SELECT a.g, count(*) AS n, sum(c.h) AS s FROM a JOIN c ON a.g = c.h
+WHERE ai_filter('[p=60] a fine? ' || a.x) AND ai_filter('[p=60] c fine? ' || c.y) GROUP BY a.g;
+
+statement ok
+CREATE VIEW q_shared AS SELECT count(*) AS n, count(DISTINCT a.x) AS dx, max(c.h) AS hi FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=70] a ok? ' || a.x) AND a.k + c.h > 3;
+
+statement ok
+CREATE VIEW q_exists AS SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7);
+
+statement ok
+CREATE VIEW q_cycle AS SELECT count(*) AS n, sum(a.k + d.n) AS s, count(DISTINCT c.y) AS dy FROM a, c, d
+WHERE ai_filter('[p=50] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] cd? ' || c.y || ' / ' || d.z)
+  AND ai_filter('[p=50] ad? ' || a.x || ' / ' || d.z);
+
+statement ok
+CREATE VIEW q_empty AS SELECT count(*) AS n, sum(a.k) AS s, min(c.y) AS lo FROM a, (SELECT * FROM c WHERE h > 100) c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+
+statement ok
+CREATE VIEW q_empty_grouped AS SELECT a.g, count(*) AS n FROM a, (SELECT * FROM c WHERE h > 100) c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 1: every query under every mode
+# ---------------------------------------------------------------------------------------------------------
+foreach view q_count q_grouped q_distinct q_pair q_pair_join q_keyed q_shared q_exists q_cycle q_empty q_empty_grouped
+
+# the plan as written
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I rowsort modes
+SELECT t::VARCHAR FROM {view} t;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+# the defaults
+query I rowsort modes
+SELECT t::VARCHAR FROM {view} t;
+----
+
+# no factor graph: regions pushed below joins, joins turned into semi joins for consumers that ignore copies
+statement ok
+SET ai_join_factorize='pushdown';
+
+query I rowsort modes
+SELECT t::VARCHAR FROM {view} t;
+----
+
+statement ok
+RESET ai_join_factorize;
+
+# the dense scheduler (and the plans it makes the graph decline)
+statement ok
+SET ai_factor_state='dense';
+
+query I rowsort modes
+SELECT t::VARCHAR FROM {view} t;
+----
+
+statement ok
+RESET ai_factor_state;
+
+# regions over joins only
+statement ok
+SET ai_factorize='filters';
+
+query I rowsort modes
+SELECT t::VARCHAR FROM {view} t;
+----
+
+statement ok
+RESET ai_factorize;
+
+# one thread, and one request in flight
+statement ok
+SET threads=1;
+
+statement ok
+SET ai_concurrency = 1;
+
+query I rowsort modes
+SELECT t::VARCHAR FROM {view} t;
+----
+
+statement ok
+RESET ai_concurrency;
+
+statement ok
+SET threads=2;
+
+# no pull-up, no semi-join reduction, no reorder, one at a time: the graph and the regions on their own
+statement ok
+SET ai_pullup=false;
+
+query I rowsort modes
+SELECT t::VARCHAR FROM {view} t;
+----
+
+statement ok
+RESET ai_pullup;
+
+statement ok
+SET ai_semi_reduce=false;
+
+query I rowsort modes
+SELECT t::VARCHAR FROM {view} t;
+----
+
+statement ok
+RESET ai_semi_reduce;
+
+statement ok
+SET ai_reorder=false;
+
+query I rowsort modes
+SELECT t::VARCHAR FROM {view} t;
+----
+
+statement ok
+RESET ai_reorder;
+
+reset label modes
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 2: prepared statements
+# ---------------------------------------------------------------------------------------------------------
+#              (a parameter in the plain predicate is part of the pair filter: each execution decides the pairs
+#              for its own value)
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III nosort count_gt7
+SELECT count(*), sum(c.h), count(DISTINCT a.x) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+
+query III nosort count_gt3
+SELECT count(*), sum(c.h), count(DISTINCT a.x) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 3;
+----
+
+query I rowsort distinct_gt7
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 7;
+----
+
+query I rowsort distinct_gt11
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 11;
+----
+
+query II rowsort grouped_h2
+SELECT a.g, count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND c.h >= 2 GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+statement ok
+PREPARE counted AS SELECT count(*), sum(c.h), count(DISTINCT a.x) FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > $1;
+
+query III nosort count_gt7
+EXECUTE counted(7);
+----
+
+query III nosort count_gt3
+EXECUTE counted(3);
+----
+
+# again, the first value: nothing of the second execution is left over
+query III nosort count_gt7
+EXECUTE counted(7);
+----
+
+statement ok
+PREPARE distinct_a AS SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > $1;
+
+query I rowsort distinct_gt7
+EXECUTE distinct_a(7);
+----
+
+query I rowsort distinct_gt11
+EXECUTE distinct_a(11);
+----
+
+# a parameter in a predicate on one side: no pair filter, a multiplicity all the same
+statement ok
+PREPARE grouped AS SELECT a.g, count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND c.h >= $1 GROUP BY a.g;
+
+query II rowsort grouped_h2
+EXECUTE grouped(2);
+----
+
+statement ok
+DEALLOCATE counted;
+
+statement ok
+DEALLOCATE distinct_a;
+
+statement ok
+DEALLOCATE grouped;
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 3: more distinct tuples than one vector
+# ---------------------------------------------------------------------------------------------------------
+#              (every pair passes, so the answers are plain arithmetic over the two tables: 60 x 65 = 3,900
+#              distinct pairs, handed to the aggregate over two vectors, 70 x 65 = 4,550 rows)
+query II
+EXPLAIN SELECT count(*), sum(p.v), sum(q.w), count(DISTINCT p.s) FROM p, q WHERE ai_filter('[p=100] all? ' || p.s || ' / ' || q.t);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*with its multiplicity.*
+
+query IIII
+SELECT count(*), sum(p.v), sum(q.w), count(DISTINCT p.s) FROM p, q WHERE ai_filter('[p=100] all? ' || p.s || ' / ' || q.t);
+----
+4550	117975	145600	60
+
+query II
+SELECT (SELECT count(*) FROM p) * (SELECT count(*) FROM q), (SELECT sum(v) FROM p) * (SELECT count(*) FROM q);
+----
+4550	117975
+
+# the same join read as rows, one row per copy: the two vectors of distinct pairs fan out to three of rows
+query II
+SELECT count(*), count(DISTINCT s || t) FROM (SELECT p.s, q.t FROM p, q WHERE ai_filter('[p=100] all? ' || p.s || ' / ' || q.t));
+----
+4550	3900
+
+# with a pair filter that keeps more than one vector of pairs
+query II
+EXPLAIN SELECT count(*), sum(p.v + q.w) FROM p, q WHERE ai_filter('[p=100] all? ' || p.s || ' / ' || q.t) AND p.v + q.w > 40;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*with its multiplicity.*
+
+query II
+SELECT count(*), sum(p.v + q.w) FROM p, q WHERE ai_filter('[p=100] all? ' || p.s || ' / ' || q.t) AND p.v + q.w > 40;
+----
+3324	232535
+
+query II
+SELECT count(*), sum(p.v + q.w) FROM p, q WHERE p.v + q.w > 40;
+----
+3324	232535
+
+# a DISTINCT over both sides of it
+query I
+SELECT count(*) FROM (SELECT DISTINCT p.s, q.t FROM p, q WHERE ai_filter('[p=100] all? ' || p.s || ' / ' || q.t) AND p.v + q.w > 40);
+----
+3039
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT p.s, q.t FROM p, q WHERE p.v + q.w > 40);
+----
+3039
+
+# ---------------------------------------------------------------------------------------------------------
+# Part 4: where the region has to sit over a join that a plain filter covers
+# ---------------------------------------------------------------------------------------------------------
+#              (two AI predicates beside a plain one over an equi-join: the folded node stands above a filter
+#              of the plain predicate, and that filter must not hide the join from the region stage, or the node
+#              runs as a bare filter, row by row over the join's fan-out)
+query II
+EXPLAIN SELECT a.x, c.y FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=70] a ok? ' || a.x) AND a.g = c.h AND abs(a.k - c.h) < 6;
+----
+physical_plan	<REGEX>:(?s).*Ai (Region|Factor Graph).*
+
+query II
+EXPLAIN SELECT a.g, count(*) FROM a, c
+WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.g = c.h AND a.k + c.h > 2 GROUP BY a.g HAVING ai_filter('[p=50] group ok? ' || a.g);
+----
+physical_plan	<REGEX>:(?s).*Ai (Region|Factor Graph).*
+
+statement ok
+CALL ai_mock_stop();

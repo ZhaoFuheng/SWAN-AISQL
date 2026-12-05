@@ -25,7 +25,7 @@ SELECT CASE WHEN g=0 THEN ai_complete('branch A summarize: '||s)
 FROM t3;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 90
 
@@ -45,7 +45,7 @@ SELECT CASE WHEN ai_filter('[p=50] c1: '||s) THEN 'a'
 FROM t2;
 
 query I
-SELECT ((sum(llm_calls) - sum(embed_calls)) < 160)::BOOLEAN FROM ai_usage();
+SELECT (sum(llm_calls) < 160)::BOOLEAN FROM ai_usage();
 ----
 true
 
@@ -65,6 +65,6 @@ SELECT CASE WHEN g=0 THEN ai_complete('X: '||s)
 FROM td;
 
 query II
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT, sum(cache_hits)::BIGINT FROM ai_usage();
 ----
 30	270

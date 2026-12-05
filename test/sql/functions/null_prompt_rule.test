@@ -51,7 +51,7 @@ SELECT id, ai_classify('C '||a||' / '||b, ['red', 'blue']) IS NULL FROM t ORDER 
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -71,7 +71,7 @@ SELECT id, ai_complete('[p=100] w '||a||' / '||b) IS NULL FROM t ORDER BY id;
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -91,7 +91,7 @@ SELECT id, ai_score('[p=50] S '||a||' / '||b) IS NULL FROM t ORDER BY id;
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -111,7 +111,7 @@ SELECT id, ai_score(a||' / '||b, 'quality') IS NULL FROM t ORDER BY id;
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -130,7 +130,7 @@ SELECT id FROM t WHERE ai_score('[p=50] S '||a||' / '||b) >= 0 ORDER BY id;
 3
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -150,7 +150,7 @@ SELECT id, ai_filter('[p=100] keep? '||a) IS NULL FROM t ORDER BY id;
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 2
 
@@ -169,7 +169,7 @@ SELECT id, ai_score('[p=50] S '||a) IS NULL FROM t ORDER BY id;
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 2
 
@@ -193,7 +193,7 @@ SELECT id, ai_filter(concat('[p=100] keep? ', a, ' / ', b)) IS NULL FROM t ORDER
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -213,7 +213,7 @@ SELECT id, ai_score(concat('[p=50] S ', a, ' / ', b)) IS NULL FROM t ORDER BY id
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -233,7 +233,7 @@ SELECT id, ai_filter(concat_ws(' / ', '[p=100] keep?', a, b)) IS NULL FROM t ORD
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -253,7 +253,7 @@ SELECT id, ai_filter('[p=100] keep? '||a||' / '||n) IS NULL FROM t ORDER BY id;
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -273,7 +273,7 @@ SELECT id, ai_filter('[p=100] keep? '||a||' / '||n::VARCHAR) IS NULL FROM t ORDE
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -293,7 +293,7 @@ SELECT id, ai_filter('[p=100] keep? '||upper(a)||' / '||b) IS NULL FROM t ORDER 
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -312,7 +312,7 @@ SELECT id FROM t WHERE ai_filter('[p=100] keep? '||upper(a)||' / '||b) ORDER BY 
 3
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -332,7 +332,7 @@ SELECT id, ai_complete('[p=100] w '||substr(a, 1, 3)||' / '||b) IS NULL FROM t O
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -352,7 +352,7 @@ SELECT id, ai_filter('[p=100] keep? '||a||' / '||(n + 1)) IS NULL FROM t ORDER B
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -372,7 +372,7 @@ SELECT id, ai_filter(concat('[p=100] keep? ', upper(a), ' / ', b)) IS NULL FROM 
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -393,7 +393,7 @@ SELECT id, ai_filter('[p=100] keep? '||COALESCE(a, '')||' / '||upper(b)) IS NULL
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -436,7 +436,7 @@ SELECT id, ai_filter('[p=100] keep? '||CASE WHEN a IS NULL THEN 'unknown' ELSE a
 4	false
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -456,7 +456,7 @@ SELECT id, ai_filter('[p=100] keep? '||a||' '||ai_image(img)) IS NULL FROM t ORD
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 1
 
@@ -476,7 +476,7 @@ SELECT id, ai_filter('[p=100] keep? '||a||' / '||CASE WHEN random() < 2.0 THEN b
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 1
 
@@ -496,6 +496,6 @@ SELECT id, ai_filter(format('[p=100] keep? {} / {}', a, b)) IS NULL FROM t ORDER
 4	true
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 1

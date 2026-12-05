@@ -27,9 +27,18 @@ class PhysicalAIFactorGraph : public PhysicalOperator {
 public:
 	static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::EXTENSION;
 
+	//! A plain predicate between two sides (LogicalAIFactorGraph::pair_filter_sides), s < t. The constructor takes
+	//! `predicate` over the concatenated-sides layout and keeps it over the layout [side s's columns, side t's].
+	struct PairFilter {
+		idx_t s;
+		idx_t t;
+		unique_ptr<Expression> predicate;
+	};
+
 	PhysicalAIFactorGraph(PhysicalPlan &physical_plan, vector<LogicalType> types, unique_ptr<Expression> node,
-	                      vector<idx_t> side_widths, vector<AIExactEdge> exact_edges, int64_t limit,
-	                      idx_t existential_side, idx_t estimated_cardinality);
+	                      vector<idx_t> side_widths, vector<AIExactEdge> exact_edges, vector<PairFilter> pair_filters,
+	                      int64_t limit, const vector<idx_t> &limit_distinct_cols, idx_t existential_side,
+	                      bool emit_distinct, bool emit_weights, idx_t estimated_cardinality);
 
 	//! The folded AI node over the concatenated-sides layout: a conjunction of factors, each a one- or
 	//! two-side Boolean tree over its leaves.
@@ -42,6 +51,9 @@ public:
 	//! the join's key columns (`key_s`/`key_t`, positions within each side's row): its pair domain is the
 	//! equal-key buckets only. An edge with keys and NO leaves is exact: every bucket pair is true without
 	//! a call, so unary deaths cascade across the join exactly as the join would have dropped the rows.
+	//! An edge beside a plain predicate on its two sides (`pair_filter`, an index into `pair_filters`) has the
+	//! pairs that predicate holds for as its pair domain; it always has leaves and never keys (the rewrite folds
+	//! an equality between the same two sides into the predicate).
 	struct Edge {
 		idx_t s;
 		idx_t t;
@@ -49,11 +61,15 @@ public:
 		string tree;
 		vector<idx_t> key_s;
 		vector<idx_t> key_t;
+		idx_t pair_filter = DConstants::INVALID_INDEX;
 		bool Keyed() const {
 			return !key_s.empty();
 		}
 		bool Semantic() const {
 			return !leaf_ids.empty();
+		}
+		bool Filtered() const {
+			return pair_filter != DConstants::INVALID_INDEX;
 		}
 	};
 	//! One term of the node: a conjunctive factor graph. A node whose tree is a conjunction of factors has
@@ -75,11 +91,21 @@ public:
 	vector<TermPlan> terms;
 	//! The absorbed inner equi-joins (see LogicalAIFactorGraph::exact_edges); merged into every term's edges.
 	vector<AIExactEdge> exact_edges;
+	//! The absorbed plain predicates between two sides (see LogicalAIFactorGraph::pair_filter_sides); each narrows
+	//! the semantic edge on its two sides in every term.
+	vector<PairFilter> pair_filters;
 	//! LIMIT k pushed into the evaluation (-1 = none): the lazy/adaptive scheduler stops
 	//! dispatching once k output rows are confirmed.
 	int64_t limit;
+	//! The limit counts distinct values of these (side, column) keys, not rows (a DISTINCT sits between the LIMIT
+	//! and the graph): see LogicalAIFactorGraph::limit_distinct_cols. Empty = rows.
+	vector<std::pair<idx_t, idx_t>> limit_keys;
 	//! Existentially-consumed side (INVALID = none): see LogicalAIFactorGraph::existential_side.
 	idx_t existential_side;
+	//! One row per distinct surviving tuple in place of one row per copy, and (emit_weights) its multiplicity in
+	//! a last BIGINT column: see LogicalAIFactorGraph::emit_distinct / emit_weights.
+	bool emit_distinct;
+	bool emit_weights;
 	//! Pipeline-source operator -> side id, filled in BuildPipelines: each build pipeline's local
 	//! sink state resolves its side from its pipeline's source, independent of scheduling order.
 	std::unordered_map<const PhysicalOperator *, idx_t> source_to_side;

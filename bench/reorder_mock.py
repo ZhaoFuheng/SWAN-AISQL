@@ -18,7 +18,7 @@ LOAD = f"CREATE TABLE govreport AS SELECT id, summary, source FROM read_csv('{HE
 VARIANTS = [("OFF", "SET ai_reorder=false;"), ("ON-tuple", "SET ai_factorize='off';"), ("ON-leaf", "")]
 
 def run(sql, setting):
-    script = f"CALL ai_mock_start(); {setting}\n{LOAD}\nSELECT ai_usage_reset();\n.mode json\nCREATE TABLE r AS {sql}\nSELECT md5(string_agg(id::VARCHAR, ',' ORDER BY id)) AS ids FROM r;\nSELECT (sum(llm_calls)-sum(embed_calls))::BIGINT AS calls FROM ai_usage();\n"
+    script = f"CALL ai_mock_start(); {setting}\n{LOAD}\nSELECT ai_usage_reset();\n.mode json\nCREATE TABLE r AS {sql}\nSELECT md5(string_agg(id::VARCHAR, ',' ORDER BY id)) AS ids FROM r;\nSELECT sum(llm_calls)::BIGINT AS calls FROM ai_usage();\n"
     env = {**os.environ, "AI_MODEL": "mock", "AI_API_KEY": "x", "AI_MAX_CONCURRENCY": "20"}
     p = subprocess.run([BIN], input=script, env=env, capture_output=True, text=True, timeout=3600)
     if p.returncode != 0:

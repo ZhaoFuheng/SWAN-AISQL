@@ -46,7 +46,7 @@ ORDER BY speed DESC, driver_data.forename, driver_data.surname LIMIT 1;
 
 # one call per driver the join can admit, no more
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 822
 
@@ -88,7 +88,7 @@ WHERE c.zone = 3 AND r.fastestLapSpeed IS NOT NULL AND ai_filter('[p=30] german?
 GROUP BY d.forename;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT = (
+SELECT sum(llm_calls)::BIGINT = (
   SELECT count(DISTINCT r.driverId) FROM results r JOIN races2 ra ON ra.raceId = r.raceId
   JOIN circuits c ON c.circuitId = ra.circuitId WHERE c.zone = 3 AND r.fastestLapSpeed IS NOT NULL)
 FROM ai_usage();
@@ -107,7 +107,7 @@ WHERE ra.year >= 2014 AND r.fastestLapSpeed IS NOT NULL
   AND ai_filter('[p=30] german? '||d.forename) AND ai_filter('[p=50] wet race? '||ra.raceId::VARCHAR);
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT <= (
+SELECT sum(llm_calls)::BIGINT <= (
   SELECT count(DISTINCT r.driverId) + count(DISTINCT r.raceId) FROM results r JOIN races ra ON ra.raceId = r.raceId
   WHERE r.fastestLapSpeed IS NOT NULL AND ra.year >= 2014)
 FROM ai_usage();

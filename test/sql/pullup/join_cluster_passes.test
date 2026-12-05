@@ -29,7 +29,7 @@ SELECT count(*) FROM docs d, qs q WHERE ai_filter('does '||d.body||' answer '||q
 150
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 40
 

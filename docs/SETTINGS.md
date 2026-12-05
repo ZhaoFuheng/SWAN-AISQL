@@ -69,7 +69,7 @@ local cache, TypeSafe routing, logging) apply to the whole process however they 
 
 | setting | values | default | what it does |
 |---|---|---|---|
-| `ai_debug_log` | csv of `region`, `dispatch`, `spec`, `yann`, `leaftexts`, `mock` | *(empty)* | stderr diagnostics per subsystem (`region` prints the leaf-region timers, `dispatch` each batch of calls the region hands to its request pool) |
+| `ai_debug_log` | csv of `region`, `dispatch`, `limit`, `spec`, `yann`, `leaftexts`, `mock` | *(empty)* | stderr diagnostics per subsystem (`region` prints the leaf-region timers, `dispatch` each batch of calls the region hands to its request pool, `limit` every call a region sends or holds back under a LIMIT it serves by row, with the passers it expects of the calls in flight) |
 | (env) `AI_MLP_FIFO` / `AI_MLP_MIN_TRAIN` / `AI_MLP_TRAIN_EVERY` | integer | `256` / `16` / 3 × `ai_concurrency` | the selectivity model's training window (most recent labelled examples), the examples a step needs, and the calls between two full-batch training steps |
 | (env) `AI_LEAF_GATE_LABELS` | integer | `20` | verdicts every leaf needs before the region counts as warm by its model; the cold phase ends at this or at `ai_leaf_cold_slices`, whichever comes first |
 | `ai_debug_prompt_variant` | `strict` / `soft` / `plain` | `strict` | `ai_filter` system prompt; `plain` sends the bare prompt (cross-engine, prompt-identical comparisons) |

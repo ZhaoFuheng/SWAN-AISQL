@@ -41,7 +41,7 @@ SELECT id, ai_filter('[p=100] keep? '||a||' / '||b) AS verdict FROM t ORDER BY i
 
 # exactly three calls: the all-NULL row is never sent
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3
 
@@ -94,7 +94,7 @@ CREATE TABLE guarded AS SELECT k FROM nn WHERE ai_filter('[p=60] keep? '||nm);
 
 # one call per distinct prompt, exactly as before the guard existed
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 20
 

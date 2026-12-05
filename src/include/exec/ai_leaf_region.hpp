@@ -8,8 +8,11 @@
 // row's rep-level predictions and costs; the row then waits on that leaf's rep. A rep that some undecided
 // row waits on becomes `pending`. Without a LIMIT, pending reps are dispatched one at a time to an
 // asynchronous pool (exec/ai_async_dispatcher.hpp) as soon as they are known, and each verdict re-decides
-// the rows waiting on it the moment it lands -- no batch to fill, no batch to finish. Under a LIMIT the
-// region evaluates floor-sized waves inline instead, so it can stop as soon as k rows have passed. So a
+// the rows waiting on it the moment it lands -- no batch to fill, no batch to finish. A LIMIT pushed into
+// the region makes it count the passing rows and stop at k: it serves its calls by row from the same pool
+// (LimitByRow: the earliest waiting row first, so a row that passed one leaf asks its next before a new row
+// asks its first) and stops when the decided prefix of its input holds k passers, which are then the first
+// k in input order. So a
 // leaf is asked exactly for the reps some row still needed: Q17's customers all fail and its order leaf
 // is never asked. Single-owner: every method runs on the thread feeding the region; dispatched units
 // touch only their own copies.
@@ -17,6 +20,7 @@
 #pragma once
 
 #include "ai_dedup.hpp"
+#include "ai_distinct_tuples.hpp"
 #include "exec/ai_async_dispatcher.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -52,6 +56,8 @@ public:
 	//! warm (the earliest waiting row first, see RowOrder). A slot that frees while an earlier row's answer is out
 	//! still goes to a later row, so an early stop can waste answered calls as well as those in flight.
 	bool under_limit = false;
+	//! The rows are a join's rows (LogicalAIRegion::above_join), see LimitByRow.
+	bool above_join = false;
 
 	//! Fold a child chunk in slices of ai_leaf_slice_rows rows (default 20): each slice is deduped, its new
 	//! reps get texts + predictions (one batched embed per leaf), and each new row picks its first leaf.
@@ -62,8 +68,9 @@ public:
 	//! the chunk holds only when the LIMIT was met part-way (`limit_met`), after which the caller stops
 	//! feeding and must buffer only the ingested prefix, so the buffered rows and the results stay aligned.
 	idx_t Append(DataChunk &chunk, idx_t limit_floor, bool &limit_met);
-	//! Apply every landed verdict and dispatch every pending rep, without blocking; under a LIMIT, evaluate
-	//! inline waves of at least `limit_floor` reps instead. Returns true once the LIMIT is met.
+	//! Apply every landed verdict and dispatch every pending rep, without blocking; under a LIMIT, serve the
+	//! calls by row (PumpLimit) or, where the waves stay (LimitByRow), evaluate inline waves of at least
+	//! `limit_floor` reps. Returns true once the LIMIT is met.
 	bool Pump(idx_t limit_floor);
 	//! Settle every dispatched unit (before the state changes owner). Pending reps stay pending.
 	void Drain();
@@ -78,24 +85,33 @@ public:
 	//! The result of one decided row (see Results).
 	Value RowValue(idx_t row) const;
 	//! One result per appended row, in append order: BOOLEAN, NULL (a needed leaf had no verdict), or
-	//! FALSE for rows left undecided by a LIMIT early-stop.
+	//! FALSE for rows a LIMIT early-stop left undecided or that lie beyond the row that completed it.
 	void Results(vector<Value> &out) const;
+
+	//! Whether a region over `eval_call` serves a LIMIT pushed into it by row (see LimitByRow), for EXPLAIN.
+	static bool ServesLimitByRow(const BoundFunctionExpression &eval_call, bool above_join);
 
 	idx_t RowCount() const {
 		return row_result.size();
 	}
+	//! The rows this segment hands on as passing (see Results).
 	int64_t Passed() const {
-		return passed;
+		return limit_cut != DConstants::INVALID_INDEX ? limit_counted : passed;
 	}
-	//! The LIMIT is met: k passing rows, or k distinct passing tuples in distinct mode.
+	//! The LIMIT is met: k passing rows, or k distinct passing tuples in distinct mode. Served by row, the k
+	//! must lie in the DECIDED PREFIX of the input (AdvanceLimitFrontier): the answer is then the first k
+	//! passers in input order, whichever calls happened to land first.
 	bool LimitMet() const {
 		if (limit < 0) {
 			return false;
 		}
+		if (LimitByRow()) {
+			return limit_counted >= limit;
+		}
 		return distinct_cols.empty() ? passed >= limit : passed_keys.size() >= NumericCast<idx_t>(limit);
 	}
-	//! Distinct mode: add this segment's passing tuples (their key strings) to `out`.
-	void MergePassedKeys(std::unordered_set<string> &out) const;
+	//! Distinct mode: add this segment's passing tuples to `out` (numbered there by the same equality).
+	void MergePassedKeys(AIDistinctTuples &out) const;
 	//! Calls dispatched (or, under a LIMIT, reps evaluated in inline waves).
 	idx_t Dispatched() const {
 		return dispatched;
@@ -127,8 +143,11 @@ private:
 		uint32_t hint_row = 0;
 		bool has_hint_row = false;
 		bool async_inflight = false; //! submitted to the async dispatcher and not yet landed
-		uint32_t redecided = 0;      //! the DispatchBounded call that last re-decided its waiters
-		uint32_t kept = 0;           //! row order: the DispatchBounded call that last kept it in its pending list
+		double expect = 0.0;     //! LIMIT by row: the passers expected of the rows that waited when it was submitted
+		uint32_t first_row = 0;  //! LIMIT by row: the earliest of those rows
+		bool late_spent = false; //! LIMIT by row: it has counted as a passer for as long as a slow call may
+		uint32_t redecided = 0;  //! the DispatchBounded call that last re-decided its waiters
+		uint32_t kept = 0;       //! row order: the DispatchBounded call that last kept it in its pending list
 	};
 	struct Leaf {
 		vector<idx_t> key_cols;
@@ -177,6 +196,79 @@ private:
 	//! leaf-by-leaf order of DispatchBounded serves leaf 0's queue first; there the rows already half decided
 	//! wait while the region asks the first question of the whole input.
 	bool RowOrder() const;
+	//! A LIMIT pushed into the region (ai_leaf_lookahead on; see ServesLimitByRow for the one shape left out):
+	//! the region knows k, so it serves its calls by row from the asynchronous pool, as under an un-pushed
+	//! LIMIT, and counts the passers itself (PumpLimit). The inline waves it replaces asked one leaf at a time:
+	//! a row that had passed its first leaf waited until max(k, ai_concurrency) such rows had piled up, while
+	//! the first leaf went on with new rows (10% AND 80%, LIMIT 50: 1,200 calls where a row-by-row evaluation
+	//! makes 663, on one slot as on twenty). A region of one leaf has no second question to put first; by row
+	//! it asks exactly the rows up to the k-th passer on one slot, and with more slots than the LIMIT needs it
+	//! opens the rows it is expected to need and not the whole pool (see LimitNeedMargin).
+	bool LimitByRow() const;
+	//! Pending calls are served by row: RowOrder() or LimitByRow().
+	bool ServeByRow() const {
+		return RowOrder() || LimitByRow();
+	}
+	//! LimitByRow: apply what landed, hand free slots to the earliest waiting rows, and wait while the pool is
+	//! full or the rows that wait are held back (not needed, or not yet: DispatchBounded). Returns true once
+	//! the LIMIT is met; false when more input is wanted (with `final`: when nothing is left to ask).
+	bool PumpLimit(bool final);
+	//! LimitByRow: P(the row's tree comes out true) from its verdicts so far and the leaves' estimates.
+	double RowPassEstimate(uint32_t row) const;
+	//! LimitByRow: rows [0, limit_frontier) are decided, and limit_counted of them pass (distinct tuples under a
+	//! DISTINCT: prefix_keys). The LIMIT is met when that count reaches k, and limit_cut is then the row after
+	//! the k-th: the rows from there on are no part of the answer, even those a call has answered TRUE. So the
+	//! answer is the first k passers in input order -- what one request at a time returns, and what the plain
+	//! filter returns -- and does not depend on which answers landed first (stopping at the k-th answer to land
+	//! returned another k rows from run to run: a CTE read twice gave two samples).
+	idx_t limit_frontier = 0;
+	int64_t limit_counted = 0;
+	std::unordered_set<uint32_t> prefix_keys;
+	idx_t limit_cut = DConstants::INVALID_INDEX;
+	void AdvanceLimitFrontier();
+	idx_t row_decisions = 0; //! rows DecideRow has settled so far (DispatchBounded recounts when it moves)
+	//! LimitByRow: the passers expected of the calls in flight whose rows start before `row` (see Rep::expect).
+	double ExpectBefore(uint32_t row) const;
+	//! LimitByRow: the calls in flight, as (leaf, rep).
+	vector<std::pair<idx_t, uint32_t>> inflight_reps;
+	//! LimitByRow, a region of one plain ai_filter (SlowRule): the calls in flight for rows before `row` that
+	//! have been running for more than 1.5 and at most 2.5 times the median response time of the latest
+	//! answers. The rows such a call would bring if it answers true count as passers (`late`; distinct tuples
+	//! not yet in the answer under a DISTINCT), and what it was expected to bring leaves the sum
+	//! (`late_expect`): a slow answer is the model reasoning longer, which it does before it affirms. `ages`
+	//! is the dispatcher's list of running calls; `until` is when the first of them stops counting
+	//! (TraceSeconds; negative if none). See LimitSlowFactor.
+	void LateBefore(uint32_t row, const std::unordered_map<idx_t, double> &ages, double &late, double &late_expect,
+	                double &until);
+	//! The slow-call rule applies: one leaf, a plain ai_filter, not negated. A negated or wrapped call, a
+	//! comparison of a classification or a score passes on another answer than "true", and a slow answer says
+	//! nothing about it (-1 = not worked out yet).
+	bool SlowRule() const;
+	mutable int8_t slow_rule = -1;
+	//! The response times of the latest answers (a ring), as the workers measured them, and their median.
+	vector<double> answer_times;
+	idx_t answer_count = 0;
+	double answer_median = 0.0;
+	idx_t answer_median_of = 0;
+	void RecordAnswerTime(double seconds);
+	//! The last DispatchBounded held a call back with slow calls counted as passers: the moment (TraceSeconds)
+	//! the first of them stops counting, when the held rows are looked at again even if no answer has landed.
+	//! Negative: no such moment.
+	double late_until = -1.0;
+	//! Since when (TraceSeconds) calls have been held back on slow calls without one being sent; negative:
+	//! not held. Such a hold lasts one median response time at most, after which the slow calls that caused it
+	//! no longer count (Rep::late_spent).
+	double late_hold_since = -1.0;
+	//! LimitByRow: the last DispatchBounded held a call back: the calls in flight for the rows before it are
+	//! expected to bring the passers still missing (the gate), or k passers are already known before it.
+	bool need_gated = false;
+	//! LimitByRow's answer, worked out once (the region is told `above_join` after it is built): -1 = not yet.
+	mutable int8_t limit_by_row = -1;
+	//! SET ai_debug_log = 'limit': one stderr line per call sent or held back, per answer, per passing row.
+	bool LimitTrace() const;
+	double TraceSeconds() const {
+		return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+	}
 	//! Row order: every rep that turned pending, as (the row it turned pending for, leaf, rep), smallest row on
 	//! top. Entries are not removed when their rep is submitted or re-decided away; a popped entry whose rep is
 	//! no longer pending is dropped.
@@ -204,14 +296,17 @@ private:
 	shared_ptr<AIFilterTreeNode> tree;
 	const idx_t n;
 	const int64_t limit;
-	//! LIMIT path: reps per inline wave, max(k, ai_concurrency) (see AIRegionWaveSize): a wave fills the
-	//! pool once, and the next wave is asked only if the passers so far are fewer than k.
+	//! LIMIT in waves (ai_leaf_lookahead = 0, or the join shape ServesLimitByRow leaves out): reps per inline
+	//! wave, max(k, ai_concurrency) (see AIRegionWaveSize): a wave fills the pool once, and the next wave is
+	//! asked only if the passers so far are fewer than k.
 	const idx_t wave_cap;
 	const vector<idx_t> distinct_cols;
-	std::unordered_map<string, uint32_t> dkey_dict; //! distinct tuple -> id
-	vector<string> dkeys;                           //! id -> distinct tuple
-	vector<uint32_t> row_dkey;                      //! per row, its distinct tuple id (distinct mode only)
-	std::unordered_set<uint32_t> passed_keys;       //! distinct tuples of the rows decided TRUE
+	AIDistinctTuples dtuples;                 //! the distinct tuples, numbered as the DISTINCT above groups them
+	vector<uint32_t> row_dkey;                //! per row, its distinct tuple id (distinct mode only)
+	std::unordered_set<uint32_t> passed_keys; //! distinct tuples of the rows decided TRUE
+	//! Distinct mode: per tuple, the earliest row decided TRUE. A later row of the tuple adds nothing and is
+	//! not asked; an EARLIER one still is, since it moves the tuple forward in the input order.
+	std::unordered_map<uint32_t, uint32_t> key_first_pass;
 	const string query_text;
 	vector<LogicalType> child_types;
 	vector<Leaf> leaves;

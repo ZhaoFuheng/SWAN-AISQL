@@ -112,7 +112,7 @@ def run(query, env):
     res = next(r for r in rows if "n" in r)
     u = next(r for r in rows if "calls" in r)
     return {"surviving": int(res["n"]), "checksum": res["checksum"],
-            "chat_calls": int(u["calls"]) - int(u["emb"]), "latency_s": round(wall, 1)}
+            "chat_calls": int(u["calls"]), "latency_s": round(wall, 1)}
 
 
 # The three configs. YANN alone reduces the call COUNT but the reduced calls serialize per-chunk behind the

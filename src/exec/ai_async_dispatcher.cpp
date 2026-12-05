@@ -48,6 +48,7 @@ void AIAsyncDispatcher::WorkerLoop() {
 			unit = std::move(queue.front());
 			queue.pop_front();
 			running++;
+			started[unit.first] = std::chrono::steady_clock::now();
 		}
 		Value value;
 		ErrorData failure;
@@ -62,7 +63,13 @@ void AIAsyncDispatcher::WorkerLoop() {
 			if (failure.HasError() && !error.HasError()) {
 				error = std::move(failure);
 			}
-			landed.push_back(Landed {unit.first, std::move(value)});
+			double seconds = 0.0;
+			const auto it = started.find(unit.first);
+			if (it != started.end()) {
+				seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - it->second).count();
+				started.erase(it);
+			}
+			landed.push_back(Landed {unit.first, std::move(value), seconds});
 		}
 		landed_cv.notify_all();
 	}
@@ -90,6 +97,22 @@ double AIAsyncDispatcher::WaitAny() {
 	const auto t0 = std::chrono::steady_clock::now();
 	std::unique_lock<std::mutex> lock(mutex);
 	landed_cv.wait(lock, [&]() { return !landed.empty() || error.HasError() || outstanding == 0; });
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void AIAsyncDispatcher::Running(vector<std::pair<idx_t, double>> &out) {
+	const auto now = std::chrono::steady_clock::now();
+	std::lock_guard<std::mutex> lock(mutex);
+	for (auto &entry : started) {
+		out.emplace_back(entry.first, std::chrono::duration<double>(now - entry.second).count());
+	}
+}
+
+double AIAsyncDispatcher::WaitAny(double max_seconds) {
+	const auto t0 = std::chrono::steady_clock::now();
+	std::unique_lock<std::mutex> lock(mutex);
+	landed_cv.wait_for(lock, std::chrono::duration<double>(max_seconds),
+	                   [&]() { return !landed.empty() || error.HasError() || outstanding == 0; });
 	return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 

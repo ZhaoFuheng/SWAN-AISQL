@@ -65,7 +65,7 @@ SELECT (SELECT count(*) FROM lim), (SELECT count(*) FROM lim WHERE k NOT IN (SEL
 
 # and the region did not run ahead of the LIMIT
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT < 150 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 150 FROM ai_usage();
 ----
 true
 
@@ -92,7 +92,7 @@ SELECT (SELECT count(*) FROM lim3), (SELECT count(*) FROM lim3 WHERE k NOT IN (S
 
 # never more than every leaf of every row
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT <= 6000 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 6000 FROM ai_usage();
 ----
 true
 
@@ -158,7 +158,7 @@ SELECT (SELECT count(*) FROM limc0), (SELECT count(*) FROM limc0 WHERE k NOT IN 
 5	0
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT < 150 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 150 FROM ai_usage();
 ----
 true
 
@@ -179,7 +179,7 @@ SELECT (SELECT count(*) FROM limc2), (SELECT count(*) FROM limc2 WHERE k NOT IN 
 5	0
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT < 150 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 150 FROM ai_usage();
 ----
 true
 
@@ -203,7 +203,7 @@ SELECT (SELECT count(*) FROM limc20), (SELECT count(*) FROM limc20 WHERE k NOT I
 5	0
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT < 150 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 150 FROM ai_usage();
 ----
 true
 

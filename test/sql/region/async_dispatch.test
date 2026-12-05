@@ -110,7 +110,7 @@ statement ok
 CREATE TABLE lab_region AS SELECT id, ai_classify('item '||k::VARCHAR, ['x','y','z']) AS c FROM fan2;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 400
 

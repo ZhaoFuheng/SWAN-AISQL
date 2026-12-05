@@ -36,7 +36,7 @@ SELECT id, category FROM tok;
 
 # one call per business with a category to emit
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 77
 
@@ -55,7 +55,7 @@ SELECT id, category FROM tok;
 
 # without the lift every business is asked
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 100
 
@@ -87,7 +87,7 @@ WITH s AS (SELECT id, cats FROM biz WHERE ai_filter('[p=60] lists several servic
 SELECT id, category FROM tok;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 77
 
@@ -104,7 +104,7 @@ WITH s AS (SELECT id, cats FROM biz WHERE ai_filter('[p=60] lists several servic
 SELECT id, category FROM tok;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 77
 
@@ -126,7 +126,7 @@ WITH s AS (SELECT id, cats FROM biz WHERE ai_filter('[p=60] lists several servic
 SELECT id, category FROM tok;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 100
 

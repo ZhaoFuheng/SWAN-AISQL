@@ -25,7 +25,7 @@ SELECT count(*) > 0 FROM t1 WHERE ai_filter('keep '||d||'?');
 true
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT <= 300 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 300 FROM ai_usage();
 ----
 true
 
@@ -47,8 +47,8 @@ true
 # the distinct pair domain is 20x5 = 100. We must be <= the flat-evaluation envelope AND
 # in fact hit the factorized optimum here.
 query II
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT <= 1000,
-       (sum(llm_calls) - sum(embed_calls))::BIGINT = 100 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 1000,
+       sum(llm_calls)::BIGINT = 100 FROM ai_usage();
 ----
 true	true
 
@@ -66,7 +66,7 @@ SELECT count(*) FROM (SELECT d FROM t3 WHERE ai_filter('ok '||d||'?') LIMIT 5);
 5
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT <= 400 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 400 FROM ai_usage();
 ----
 true
 
@@ -86,8 +86,8 @@ true
 
 # joined rows = 160; distinct survivors' inputs = 8. Envelope <= 160, optimum = 8.
 query II
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT <= 160,
-       (sum(llm_calls) - sum(embed_calls))::BIGINT = 8 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 160,
+       sum(llm_calls)::BIGINT = 8 FROM ai_usage();
 ----
 true	true
 

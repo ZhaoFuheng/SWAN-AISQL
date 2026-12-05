@@ -508,6 +508,34 @@ static void AIGuardNullPrompt(ClientContext &context, unique_ptr<Expression> &pr
 	prompt = make_uniq<BoundCaseExpression>(std::move(all_null), std::move(null_value), std::move(guarded));
 }
 
+//! Which NULL handling a bound call declares to DuckDB. Under the default a call is NULL whenever one of its
+//! arguments is, and the executor acts on that without calling the function: an argument vector that is one
+//! constant NULL makes the whole chunk NULL. The key columns appended below are arguments too, and under the
+//! NULL rule a prompt outlives a missing input, so for such a call the default is false: where one side of a
+//! nested-loop join arrives as constant vectors (`a LEFT JOIN c ON ai_filter(a.x || c.y)`), every pair with one
+//! NULL input came back NULL instead of being judged on the other.
+//!
+//! The default stays where it is true: the prompt is NULL whenever one of its columns is (a bare column, plain
+//! SQL semantics), and no other argument can be NULL at run time and still leave an answer. The first `required`
+//! arguments give NULL when NULL (the prompt; ai_classify's categories); the declared ones after them are
+//! optional and a NULL there means "not given" (ai_classify's instruction, ai_score's criteria and bounds,
+//! ai_complete's schema), so they must be constants. Every other call handles NULLs itself. Keeping the default
+//! where it holds keeps what DuckDB's planner derives from it (a filter on the NULL-extended side of an outer
+//! join is still known to reject its rows).
+static void AIDeclareNullHandling(BoundScalarFunction &bound_function, const vector<unique_ptr<Expression>> &arguments,
+                                  idx_t required, idx_t declared) {
+	if (arguments.empty() || !arguments[0]) {
+		return;
+	}
+	bool handles_null = !arguments[0]->PropagatesNullValues();
+	for (idx_t i = required; i < declared && i < arguments.size() && !handles_null; i++) {
+		handles_null = !arguments[i] || !arguments[i]->IsFoldable();
+	}
+	if (handles_null) {
+		bound_function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	}
+}
+
 //! True when the tail of `arguments` already carries `key_exprs`: a RE-BIND. DuckDB re-binds a function whenever
 //! it duplicates a plan (LogicalOperator::Copy serializes and deserializes, CTE inlining copies the body per
 //! reference), and by then the argument list already ends with the key columns the first bind appended.
@@ -541,7 +569,10 @@ static unique_ptr<FunctionData> AIKeyBind(BindScalarFunctionInput &input) {
 	// IDEMPOTENCE: a re-bind returns the keys already in place (see AIKeysAlreadyAppended).
 	const idx_t n = key_exprs.size();
 	const bool head_fn = bound_function.GetName() == "ai_filter" || bound_function.GetName() == "ai_complete";
+	// arguments whose NULL gives a NULL result: the prompt, and ai_classify's categories (see AIDeclareNullHandling)
+	const idx_t required = bound_function.GetName() == "ai_classify" ? 2 : 1;
 	if (AIKeysAlreadyAppended(arguments, key_exprs, 1)) {
+		AIDeclareNullHandling(bound_function, arguments, required, arguments.size() - n);
 		return make_uniq<AIKeyBindData>(arguments.size() - n, n,
 		                                bound_function.GetName() == "ai_filter"
 		                                    ? AIBindPredText(input.GetClientContext(), *arguments[0])
@@ -561,6 +592,7 @@ static unique_ptr<FunctionData> AIKeyBind(BindScalarFunctionInput &input) {
 		AIGuardNullPrompt(input.GetClientContext(), arguments[0], key_exprs);
 	}
 	const idx_t key_start = arguments.size();
+	AIDeclareNullHandling(bound_function, arguments, required, key_start);
 	const string pred_text = bound_function.GetName() == "ai_filter" && !arguments.empty() && arguments[0]
 	                             ? AIBindPredText(input.GetClientContext(), *arguments[0])
 	                             : string();
@@ -932,6 +964,7 @@ static unique_ptr<FunctionData> AIScoreBind(BindScalarFunctionInput &input) {
 		}
 	}
 	if (rebind) {
+		AIDeclareNullHandling(bound_function, arguments, 1, declared);
 		return make_uniq<AIScoreBindData>(declared, key_exprs.size(), has_range, lo, hi, is_int);
 	}
 	// The NULL rule for the input, as for every other function (AIGuardNullPrompt): without it one missing
@@ -942,6 +975,7 @@ static unique_ptr<FunctionData> AIScoreBind(BindScalarFunctionInput &input) {
 		AIGuardNullPrompt(input.GetClientContext(), arguments[0], columns);
 	}
 	const idx_t key_start = arguments.size();
+	AIDeclareNullHandling(bound_function, arguments, 1, key_start);
 	for (auto &key_expr : key_exprs) {
 		bound_function.GetArguments().push_back(key_expr->GetReturnType());
 		arguments.push_back(std::move(key_expr));
@@ -1688,6 +1722,21 @@ static vector<shared_ptr<Expression>> AILeafWrappers(ClientContext &context, con
 
 static unique_ptr<FunctionData> AIFilterWithEmbedBindImpl(BindScalarFunctionInput &input, bool speculative) {
 	auto &arguments = input.GetArguments();
+	// DuckDB folds the constant arguments of a call only on the path it takes for a function with the default
+	// NULL handling, where it looks for a NULL among them. The node handles NULLs itself (MakeNode), so it folds
+	// them here: a leaf's predicate text is a concatenation of constants, and every reader of the node's
+	// arguments expects the one string. An argument that folds to NULL is a NULL input, as at run time.
+	for (auto &argument : arguments) {
+		if (!argument || argument->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT || !argument->IsFoldable()) {
+			continue;
+		}
+		Value folded;
+		if (ExpressionExecutor::TryEvaluateScalar(input.GetClientContext(), *argument, folded)) {
+			auto constant = make_uniq<BoundConstantExpression>(std::move(folded));
+			constant->SetAlias(argument->GetAlias());
+			argument = std::move(constant);
+		}
+	}
 	if (arguments.empty() || !arguments[0] || arguments[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		throw BinderException("ai_function_with_embed: first argument must be a constant tree string");
 	}
@@ -2432,10 +2481,13 @@ static void AIFilterEvaluateBatch(ClientContext &context, const AIFilterWithEmbe
 	const char *feat_env = std::getenv("AI_MLP_FEATURE");
 	const bool feature_prompt_mode = feat_env && string(feat_env) == "prompt";
 	// Features (one embed per leaf per row) only matter where a prediction can change behaviour: ordering
-	// the leaves of a tree with more than one, or a speculative gate. A one-leaf plain tree has nothing to
-	// order, so it embeds nothing and records no training example (MOVIE's LIMIT queries spent more time in
-	// these per-row embeds than in the model calls they could never influence).
-	const bool needs_features = n > 1 || bind_data.speculative;
+	// the leaves of a plain tree with more than one. A one-leaf plain tree has nothing to order, so it embeds
+	// nothing and records no training example (MOVIE's LIMIT queries spent more time in these per-row embeds
+	// than in the model calls they could never influence). A speculative node decides from the cache alone
+	// (the worker body below), whatever its leaf count, so it needs none either: with the flag set the
+	// prefetcher embedded its rows for features nothing read (one pulled-up predicate over a 10-row table sent
+	// embedding requests; SemBench ECOMM's single embedding request was q12's pre-filter).
+	const bool needs_features = n > 1 && !bind_data.speculative;
 	// Fixed LLM batch size (default 20, matching Sembench): each round's evaluations are sent in
 	// batches of this many and one MLP training step overlaps each batch, so the training cadence is
 	// ~1 step per `batch_size` calls. Reuses the fixed-concurrency knob so a batch runs in one wave.
@@ -3558,6 +3610,14 @@ char AILeafUnitEvaluator::LeafKind(idx_t leaf) const {
 	return leaf < impl->metas.size() ? impl->metas[leaf].kind : 'F';
 }
 
+bool AILeafUnitEvaluator::PlainFilter(idx_t leaf) const {
+	if (leaf >= impl->metas.size()) {
+		return true; // no meta: every leaf is an ai_filter
+	}
+	auto &m = impl->metas[leaf];
+	return m.kind == 'F' && m.op == 0 && !m.wrapper;
+}
+
 AITriState AILeafUnitEvaluator::NullOutcome(ClientContext &context, idx_t leaf) const {
 	if (leaf >= impl->metas.size()) {
 		return AITriState::TRI_NULL;
@@ -3829,6 +3889,14 @@ static ScalarFunction MakeVolatile(ScalarFunction function) {
 	return function;
 }
 
+//! The folded node reads a NULL per leaf: one leaf of an OR may have no input while another passes, and a leaf's
+//! input text is NULL as soon as one of its columns is. DuckDB must not answer NULL for it on a NULL argument
+//! (AIDeclareNullHandling has the mechanism). The node only exists after DuckDB's own passes have run.
+static ScalarFunction MakeNode(ScalarFunction function) {
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	return MakeVolatile(std::move(function));
+}
+
 void RegisterAIFunctions(ExtensionLoader &loader) {
 	const auto varchar = LogicalType::VARCHAR;
 	const auto varchar_list = LogicalType::LIST(LogicalType::VARCHAR);
@@ -3919,14 +3987,14 @@ void RegisterAIFunctions(ExtensionLoader &loader) {
 	// Per-row adaptive boolean predicate over ai_filter leaves (inserted by the DUCKDB_AI_REORDER
 	// rewrite; also directly callable for testing). It embeds internally and orders per row. varargs
 	// (all VARCHAR): the n full prompts, then n predicate texts, then n input texts; arg 0 = tree.
-	loader.RegisterFunction(MakeVolatile(ScalarFunction("ai_function_with_embed", {varchar}, LogicalType::BOOLEAN,
-	                                                    AIFilterWithEmbedFunction, AIFilterWithEmbedBind, nullptr,
-	                                                    nullptr, LogicalType::ANY, FunctionStability::VOLATILE)));
+	loader.RegisterFunction(MakeNode(ScalarFunction("ai_function_with_embed", {varchar}, LogicalType::BOOLEAN,
+	                                                AIFilterWithEmbedFunction, AIFilterWithEmbedBind, nullptr, nullptr,
+	                                                LogicalType::ANY, FunctionStability::VOLATILE)));
 
 	// Speculative variant: same node + arg contract, but row-adaptive partial pushdown -- pre-evaluates
 	// only likely-to-fail rows (MLP-gated) to prune before a join; likely-to-pass rows pass through for
 	// the pulled-up filter to re-check. Emitted at the pushed-down position by the semantic pull-up.
-	loader.RegisterFunction(MakeVolatile(ScalarFunction(
+	loader.RegisterFunction(MakeNode(ScalarFunction(
 	    "speculative_ai_function_with_embed", {varchar}, LogicalType::BOOLEAN, AIFilterWithEmbedFunction,
 	    AISpeculativeFilterWithEmbedBind, nullptr, nullptr, LogicalType::ANY, FunctionStability::VOLATILE)));
 

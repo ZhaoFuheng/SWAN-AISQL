@@ -7,8 +7,10 @@
 #include "ai_settings.hpp"
 
 #include "duckdb/common/enums/join_type.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -23,6 +25,7 @@
 #include "duckdb/planner/operator/logical_limit.hpp"
 
 #include <cstdlib>
+#include <functional>
 #include <set>
 #include <utility>
 
@@ -47,15 +50,35 @@ static bool IsJoinCluster(const LogicalOperator &op, bool allow_fanout) {
 	return allow_fanout && op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT;
 }
 
+static bool ContainsAnyAICall(const Expression &expr);
+
+//! A filter that holds no function of ours: the relational remainder the reorder pass leaves below the node it
+//! folds (`ai_filter(a.x, c.y) AND ai_filter(a.x) AND a.k + c.h > 2` above a join).
+static bool IsPlainFilter(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_FILTER) {
+		return false;
+	}
+	for (auto &expr : op.expressions) {
+		if (ContainsAnyAICall(*expr)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // The dedup needs a fan-out below the AI call. That child may be the join cluster directly, or reached through
 // a chain of row-preserving Projections above it -- the planner inserts a Projection between the pulled-up
 // Filter and the join. Deduping above such projections stays result-preserving (they don't change which rows
 // exist, only their columns), and the AI call's key columns are the projection's output that the dedup sees.
+// A filter of plain predicates between the AI filter and the join does not hide the fan-out either: it drops rows
+// of the join's output, and the ones it keeps are still the join's duplicates. Taken for a filter over a scan, the
+// AI filter above it got a region only where no runtime join filter reaches the scans below, and none at all
+// over an equi-join, so the node ran row by row over the join's fan-out.
 static bool HasJoinClusterBelow(const LogicalOperator &op, bool allow_fanout) {
 	if (IsJoinCluster(op, allow_fanout)) {
 		return true;
 	}
-	return op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.children.size() == 1 &&
+	return (op.type == LogicalOperatorType::LOGICAL_PROJECTION || IsPlainFilter(op)) && op.children.size() == 1 &&
 	       HasJoinClusterBelow(*op.children[0], allow_fanout);
 }
 
@@ -117,26 +140,46 @@ bool AIRegionRewrite::HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<Logi
 	unique_ptr<Expression> unit; // what the region evaluates once per distinct input: `expr` itself, or a node
 	bool hoist_expr = false;
 	bool is_node = false;
+	// Under a LIMIT only a NODE can stop early while deduping: its region counts the rows that pass and stops
+	// at the k-th (AILeafRegionState::LimitByRow). A filter's sole predicate that can be a node of one leaf
+	// becomes one here, so that a LIMIT over a single predicate is served like one over several; where it
+	// cannot (or with ai_limit off) the scalar stays in place and streams to the limit, since a region that
+	// deduped it without the limit would ask for rows the query never reads.
+	const bool limit_leaf = limit_k >= 0 && sole_predicate && AIBoolSetting(optimizer.context, "ai_limit", true);
 	if (IsDedupableAICall(*expr)) {
-		// Under a LIMIT, only an ai_function_with_embed NODE can early-stop while deduping (the count-weighted
-		// stop in AIFilterEvaluateBatch). A scalar AI call can't, and a blocking dedup would
-		// defeat the limit's streaming early-stop -- so leave the scalar in place to stream to the limit.
 		const auto &name = expr->Cast<BoundFunctionExpression>().Function().GetName();
 		is_node = name == "ai_function_with_embed" || name == "speculative_ai_function_with_embed";
 		if (limit_k >= 0 && !is_node) {
-			return false;
+			AIMixedLeaf leaf;
+			if (limit_leaf && AIDetectMixedLeaf(*expr, leaf)) {
+				vector<AIMixedLeaf> leaves {leaf};
+				unit = AIBuildMixedNode(optimizer.context, *AIFilterTreeNode::Leaf(0), leaves);
+			}
+			if (!unit) {
+				return false;
+			}
+			is_node = true;
+		} else {
+			hoist_expr = true;
 		}
-		hoist_expr = true;
-	} else if (!lazy_guard) {
+	} else if (!lazy_guard || limit_leaf) {
 		// On the join path a wrapped predicate (`lower(ai_complete(x)) IN (...)`) is hoisted whole, as a
 		// single-leaf node: the region answers the call once per distinct input and applies the wrapper, and
 		// the join cluster below sees a node the factor graph can take. Not bakeable -> fall through and hoist
 		// the call inside it. (On the scan path the call alone is hoisted, as for a bare scalar call: a lone
-		// predicate has nothing to order, so the node's per-row features would be pure overhead.)
+		// predicate has nothing to order, so the node's per-row features would be pure overhead. Under a LIMIT
+		// the node is what makes the early stop possible, on either path and for any predicate of one call.)
 		AIMixedLeaf leaf;
-		if (AIDetectMixedLeaf(*expr, leaf) && leaf.op == 'w') {
+		if (AIDetectMixedLeaf(*expr, leaf) && (leaf.op == 'w' || limit_leaf)) {
 			vector<AIMixedLeaf> leaves {leaf};
 			unit = AIBuildMixedNode(optimizer.context, *AIFilterTreeNode::Leaf(0), leaves);
+			is_node = unit != nullptr;
+		} else if (limit_leaf && AIIsMixedBoolean(*expr) && AICountMixedLeaves(*expr) > 0) {
+			// a boolean tree the fold left alone because it holds one call (`NOT ai_filter(x)`): the same node
+			// AILimitPushdown would build inside the filter, built here so that the region serves it by row
+			vector<AIMixedLeaf> leaves;
+			const auto tree = AIBuildMixedTree(*expr, leaves);
+			unit = AIBuildMixedNode(optimizer.context, *tree, leaves);
 			is_node = unit != nullptr;
 		}
 	}
@@ -154,6 +197,7 @@ bool AIRegionRewrite::HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<Logi
 		auto dedup = make_uniq<LogicalAIRegion>(dedup_index, hoist_expr ? std::move(expr) : std::move(unit));
 		dedup->limit =
 		    is_node && sole_predicate ? limit_k : -1; // count-weighted early-stop: node AND sole filter predicate
+		dedup->above_join = !lazy_guard; // the caller's scan path (no join below) is the one that sets lazy_guard
 		dedup->children.push_back(std::move(child_slot));
 		dedup->ResolveOperatorTypes();
 		child_slot = std::move(dedup);
@@ -178,6 +222,14 @@ bool AIRegionRewrite::HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<Logi
 		}
 		return HoistAICalls(case_checks[0].when_expr, child_slot, limit_k, lazy_guard, false);
 	}
+	// COALESCE is lazy the same way: an argument is evaluated for the rows whose earlier arguments are all NULL,
+	// so only the first one runs on every row. A call lifted out of a later argument was asked for the rows that
+	// already had their value, and the cast inside its prompt raised an error on them: in a projection, and, since
+	// the calls of an aggregate's arguments, GROUP BY keys and ORDER BY keys go to regions, there as well.
+	if (cls == ExpressionClass::BOUND_OPERATOR && expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &arguments = expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+		return !arguments.empty() && HoistAICalls(arguments[0], child_slot, limit_k, lazy_guard, false);
+	}
 	bool hoisted = false;
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		if (HoistAICalls(child, child_slot, limit_k, lazy_guard, false)) {
@@ -185,6 +237,67 @@ bool AIRegionRewrite::HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<Logi
 		}
 	});
 	return hoisted;
+}
+
+//! Any function of ours in the expression: the calls a region can fold and the ones it leaves alone (ai_agg,
+//! ai_embed, a speculative copy).
+static bool ContainsAnyAICall(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		const auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		if (StringUtil::StartsWith(name, "ai_") || StringUtil::StartsWith(name, "speculative_ai_")) {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!found && ContainsAnyAICall(child)) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+//! A filter over a join whose conjuncts are part AI calls and part plain predicates that could not become join
+//! conditions (`ai_filter(a.x || c.y) AND abs(a.d - c.d) <= 3`): the plain ones move into a filter of their own
+//! below. The region built for the AI calls then folds only the rows they keep, so the model is never asked
+//! about a pair a free predicate rejects (the row-by-row plan would not ask either: DuckDB runs the cheap
+//! conjunct first). Only where a region is about to be built: a filter that holds no call a region folds (a
+//! speculative copy beside a plain predicate) keeps its shape. The filter keeps its positional map; the new one
+//! passes its input's columns on.
+static void SplitPlainConjunctsBelow(LogicalOperator &filter) {
+	// Decide on the conjuncts as they are, an AND taken apart: a filter that keeps them all keeps its shape too.
+	bool has_plain = false;
+	bool has_ai = false;
+	bool has_draw = false;
+	std::function<void(const Expression &)> scan = [&](const Expression &expr) {
+		if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+			ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { scan(child); });
+		} else if (ContainsDedupableAICall(expr)) {
+			has_ai = true; // a call a region will fold: the reason to move the plain conjuncts out of its way
+		} else if (!ContainsAnyAICall(expr)) {
+			has_plain = true;
+			has_draw = has_draw || expr.IsVolatile();
+		}
+	};
+	for (auto &expr : filter.expressions) {
+		scan(*expr);
+	}
+	if (!has_plain || !has_ai || has_draw) {
+		return; // has_draw: where a draw runs decides how often it draws, so the filter stays as written
+	}
+	LogicalFilter::SplitPredicates(filter.expressions);
+	auto lower = make_uniq<LogicalFilter>();
+	for (idx_t i = 0; i < filter.expressions.size();) {
+		if (ContainsAnyAICall(*filter.expressions[i])) {
+			i++;
+			continue;
+		}
+		lower->expressions.push_back(std::move(filter.expressions[i]));
+		filter.expressions.erase(filter.expressions.begin() + NumericCast<int64_t>(i));
+	}
+	lower->children.push_back(std::move(filter.children[0]));
+	lower->ResolveOperatorTypes();
+	filter.children[0] = std::move(lower);
 }
 
 // A plain constant `LIMIT k` with offset 0 -> returns k; -1 otherwise. An ORDER BY ... LIMIT is a TOP_N (not
@@ -223,13 +336,21 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 	// stacked below, so each runs once per distinct input over the whole join output. The predicate / select
 	// list then references the deduplicated result column. (Reorder stays ai_filter-specific; this is the
 	// operator handling AI functions in a WHERE / SELECT above a join.)
+	// An AGGREGATE holds AI calls of its own: a GROUP BY key (GROUP BY ai_classify(x)), an aggregate's argument
+	// (sum(ai_score(x)), sum(CASE WHEN ai_filter(x) ...)) or its FILTER clause. The planner keeps them inside the
+	// operator; only its physical plan makes the projection that computes them, for every input row, after this
+	// pass. So they are hoisted here like a projection's calls -- the same expressions, evaluated on the same rows.
 	const bool is_filter = op->type == LogicalOperatorType::LOGICAL_FILTER;
 	const bool is_projection = op->type == LogicalOperatorType::LOGICAL_PROJECTION;
-	if ((!is_filter && !is_projection) || op->children.size() != 1) {
+	const bool is_aggregate = op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+	if ((!is_filter && !is_projection && !is_aggregate) || op->children.size() != 1) {
 		return;
 	}
 	const bool above_join = HasJoinClusterBelow(*op->children[0], allow_fanout_dedup);
 	bool lazy_guard = false;
+	if (above_join && is_filter && allow_fanout_dedup) {
+		SplitPlainConjunctsBelow(*op);
+	}
 	if (!above_join) {
 		// STAGE 3 (scan-level factorization): the same fold -> evaluate-per-rep -> fan-out applies over ANY
 		// child. A base table can hold many duplicate inputs (the fold collapses them globally, across chunks,
@@ -238,8 +359,9 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 		// call-safe: (a) a FILTER is factorized only when EVERY conjunct carries a dedupable AI call -- a mixed
 		// relational+AI filter keeps native adaptive short-circuit order (base-column predicates were already
 		// pushed into the scan; hoisting the AI part would evaluate rows a remaining relational conjunct
-		// discards); (b) lazily-evaluated positions never hoist (lazy_guard in HoistAICalls); (c) the LIMIT
-		// deferral applies unchanged (scalars under a constant LIMIT stream to the limit's early-stop).
+		// discards); (b) lazily-evaluated positions never hoist (lazy_guard in HoistAICalls); (c) under a constant
+		// LIMIT a scalar call is hoisted only where its region can take the LIMIT (the filter's sole predicate,
+		// as a node of one leaf); elsewhere it stays in place and streams to the limit's early stop.
 		if (!allow_fanout_dedup || !scan_regions) {
 			return;
 		}
@@ -255,16 +377,26 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 		}
 		lazy_guard = true;
 	}
-	// Under a constant LIMIT k, push k INTO the dedup so it early-stops the distinct-input evaluation once the
-	// PASSING inputs' fan-out counts sum to >= k (count-weighted) -- this is the one shape where dedup and LIMIT
-	// COMPOSE: the dedup already keeps the per-input count for its broadcast. HoistAICalls only does this for an
-	// ai_function_with_embed node (which supports the count-weighted stop); a scalar AI call is left in place to
-	// stream to the limit's natural early-stop (a blocking scalar dedup would defeat it).
+	// Under a constant LIMIT k, push k INTO the dedup so it stops the distinct-input evaluation once the first k
+	// rows that pass are known -- this is the one shape where dedup and LIMIT COMPOSE: the dedup already keeps
+	// the rows of each input for its broadcast. HoistAICalls does this for an ai_function_with_embed node (the
+	// region that counts passers evaluates nodes), and turns a filter's sole scalar predicate into a node of one
+	// leaf for it; any other scalar AI call is left in place to stream to the limit's natural early stop (a
+	// blocking scalar dedup would defeat it).
 	bool changed = false;
 	const bool sole_predicate = is_filter && op->expressions.size() == 1;
+	// an aggregate reads its whole input whatever LIMIT sits above it: no early stop reaches below it
+	const int64_t hoist_limit = is_aggregate ? -1 : limit_k;
 	for (auto &expr : op->expressions) {
-		if (HoistAICalls(expr, op->children[0], limit_k, lazy_guard, sole_predicate)) {
+		if (HoistAICalls(expr, op->children[0], hoist_limit, lazy_guard, sole_predicate)) {
 			changed = true;
+		}
+	}
+	if (is_aggregate) {
+		for (auto &group : op->Cast<LogicalAggregate>().groups) {
+			if (HoistAICalls(group, op->children[0], -1, lazy_guard, false)) {
+				changed = true;
+			}
 		}
 	}
 	if (changed) {

@@ -234,6 +234,8 @@ public:
 	               const string *lead_span = nullptr, const string *head = nullptr, double head_reads = 0.0) const;
 	//! The leaf's function kind ('F' = ai_filter; classify/score/complete otherwise), from its meta.
 	char LeafKind(idx_t leaf) const;
+	//! The leaf is an ai_filter call taken as it answers: no comparison, no wrapper around it.
+	bool PlainFilter(idx_t leaf) const;
 	//! The leaf's verdict when its prompt is NULL (the call answers NULL): its wrapper over NULL, else NULL.
 	AITriState NullOutcome(ClientContext &context, idx_t leaf) const;
 

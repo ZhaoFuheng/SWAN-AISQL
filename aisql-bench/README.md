@@ -1,8 +1,8 @@
 # SemBench / agent_bench harnesses
 
-The numbers are in the main README and in docs/DESIGN.md §9; this file is the operating protocol: where the
-queries come from, how to rerun every system, and the notes behind each table. First, the rules for recording
-a new run:
+The numbers are in [docs/RESULTS.md](../docs/RESULTS.md) and in docs/DESIGN.md §9; this file is the operating
+protocol: where the queries come from, how to rerun every system, and the notes behind each table. First, the
+rules for recording a new run:
 
 0. **Record SemBench one query at a time** (`swan_ecomm.py --serial`, `swan_movie.py --serial`; MMQA's runner is
    serial already). The concurrent default launches every query at once -- up to 14 x 20 in-flight two-image
@@ -101,7 +101,7 @@ recordings only under the versions that made them, lotus-ai 1.2.4 with litellm 1
 request body differently, so the same prompts miss the cache and run fresh. `setup_lotus.sh` builds that environment
 in `aisql-bench/.venv-lotus` (from `requirements-lotus.txt`); run the LOTUS runners with its interpreter.
 
-## Reproducing the README tables
+## Reproducing the tables
 
 **Python environment.** The serving stack and the harnesses are Python; `.python-version` pins **3.12** (any
 ≥ 3.11 works). With [uv](https://docs.astral.sh/uv/) the pin is honoured automatically and the interpreter is
@@ -187,9 +187,9 @@ python3 compare.py MOVIE
 ```
 
 It prints one row per query with each recorded system's quality (SemBench's own metric per query: F1,
-count/ratio accuracy, Spearman for the ranking queries), calls, latency and cost, and a macro row that is the
-README's MOVIE table (for BlendSQL, PLOP and Palimpzest the README's quality is the mean over replays; see the
-protocol notes).
+count/ratio accuracy, Spearman for the ranking queries), calls, latency and cost, and a macro row: one replay,
+which the MOVIE table of docs/RESULTS.md (the mean of three) matches within its standard deviation; see the protocol
+notes.
 
 **ECOMM and MMQA** (the image suites: ECOMM sf500, 14 queries over fashion product listings with photos; MMQA
 sf200, 11 queries over tables that mix text and images; quality = macro F1 / count accuracy / ARI) run the same
@@ -221,7 +221,7 @@ python3 palimpzest_agentbench.py               # Palimpzest Q1..Q30 (the LOTUS p
 python3 sema_agentbench.py                     # Sema Q1..Q30 (translate_to_sema.py; ../setup_sema.sh first; ~3.6 h replayed, $20 recorded)
 python3 eval_agentbench.py swan lotus plop blendsql palimpzest sema   # quality of each vs the LIMIT-free ground truth
 SWAN_TAG=swan python3 report_three_way.py      # per-query table of every system -> results/agentbench_comparison_three_way.md
-                                               # (the committed table is SWAN_TAG=swan_20261111, the run behind the README row)
+                                               # (the committed table is SWAN_TAG=swan_20261111, the run behind the published row)
 ```
 
 The SWAN translations are `swan_queries/Q*.sql` (`translate_to_swan.py` documents the mapping). Runs are tagged
@@ -235,13 +235,16 @@ the LLM calls. Its `scripts/run_swan_aisql.sh` clones and builds this repository
 runs all 120 questions; the per-question answers, scores and seconds are under `results/gpt-5.6-luna/` in that
 repository. The 120 queries are also kept here under `SWAN2/`.
 
-## Protocol notes behind the README tables
+## Protocol notes behind the tables
 
-- **Every table.** A row is one full pass of one system over the suite on one machine (a MacBook Air M5,
-  November 2026), replayed: the cache proxy answers each request from `serve/.llm_cache.duckdb` after its
-  recorded response time and has no provider behind it (`CACHE_UPSTREAM=http://127.0.0.1:9`), so a prompt that
-  was never recorded fails instead of being asked. Quality, calls and cost come from the store alone; latency
-  is the recorded response times plus the system's own work on that machine.
+- **Every table.** A cell is the mean ± standard deviation of three full passes of one system over the suite
+  on one machine (a MacBook Air M5, 2026-11-29), replayed: the cache proxy answers each request from
+  `serve/.llm_cache.duckdb` after its recorded response time and has no provider behind it
+  (`CACHE_UPSTREAM=http://127.0.0.1:9`), so a prompt that was never recorded fails instead of being asked.
+  Quality, calls and cost come from the store alone; latency is the recorded response times plus the system's
+  own work on that machine. Several systems replayed at once; LOTUS, PLOP and Palimpzest, which count their calls
+  from the proxy's totals, each had a proxy of their own over a copy of the store. The three passes, per system
+  and suite, are in `replays_20261129.json`; no pass had a request the store could not answer.
 - **LOTUS** runs with its own response cache on, emptied before each query (`LOTUS_CACHE=0` turns it off); it
   served no request on any of the five benchmarks.
 - **Palimpzest** runs with three pins that keep its prompts identical from run to run, so they match the
@@ -259,9 +262,9 @@ repository. The 120 queries are also kept here under `SWAN2/`.
   Palimpzest programs under its Abacus optimizer; its latency is the execution time it reports per query,
   without the start-up of its own interpreter. Four queries (q1, q2, q5, q6) end in a LIMIT with no ORDER BY.
   BlendSQL, PLOP and Palimpzest return the first rows whose answers arrive, so their score on those queries
-  changes from one replay to the next; the table gives their quality as the mean of eleven replays
-  (`python3 MOVIE/limit_draws.py` prints it with the range; `run N` records more). The other systems return
-  the same rows every time.
+  changes from one replay to the next; the table gives its mean and standard deviation over the three replays
+  (`python3 MOVIE/limit_draws.py` prints the range over earlier replays of those queries; `run N` records more).
+  The other systems return the same rows every time.
 - **Hybrid bench.** Quality = row-multiset F1 against the LIMIT-free ground truth, i.e. the public Morrila
   fork's un-rewritten execution (`AGENTBENCH/results/plop_gt`, `plop_gt_queries/`). SWAN and PLOP consume
   the same prompt template, and every system's prompts are answered from one recorded cache, so a verdict

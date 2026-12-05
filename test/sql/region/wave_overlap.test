@@ -31,7 +31,7 @@ statement ok
 CREATE TABLE serial_res AS SELECT k FROM fan WHERE ai_filter('[p=50] is '||k::VARCHAR||' ok?');
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 2500
 
@@ -47,7 +47,7 @@ CREATE TABLE overlap_res AS SELECT k FROM fan WHERE ai_filter('[p=50] is '||k::V
 
 # exactly the same work: one call per distinct prompt, no more and no fewer
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 2500
 
@@ -83,7 +83,7 @@ CREATE TABLE xs AS SELECT a, b FROM big CROSS JOIN small
   WHERE ai_filter('[p=20] cust '||b::VARCHAR||'?') AND ai_filter('[p=50] ord '||a::VARCHAR||'?');
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 1120
 
@@ -98,7 +98,7 @@ CREATE TABLE xo AS SELECT a, b FROM big CROSS JOIN small
   WHERE ai_filter('[p=20] cust '||b::VARCHAR||'?') AND ai_filter('[p=50] ord '||a::VARCHAR||'?');
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 1120
 
@@ -149,7 +149,7 @@ SELECT k FROM (SELECT k FROM fan UNION ALL SELECT k FROM fan) u WHERE ai_filter(
 
 # one call per distinct prompt, across both segments
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 2500
 

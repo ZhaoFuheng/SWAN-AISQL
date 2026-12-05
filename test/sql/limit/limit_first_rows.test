@@ -1,0 +1,276 @@
+# name: test/sql/limit/limit_first_rows.test
+# description: A LIMIT pushed into a region returns the first k passing rows in input order, on one slot as on twenty and whichever answers land first
+# group: [limit]
+
+#              (a LIMIT without ORDER BY may return any k rows of the answer, and DuckDB returns the first k in
+#              input order. A region that serves a pushed LIMIT by row asks for several rows at once, and their
+#              answers land in any order: stopping at the k-th answer to land would return other rows from run
+#              to run -- a CTE read twice gave two different samples -- and other rows than one slot does. The
+#              region therefore stops when the DECIDED PREFIX of its input holds k passers. Here every answer
+#              takes 0 to 5 ms by its text, so on twenty slots the answers of later rows land before those of
+#              earlier ones, and each statement is compared with the first k rows of the full answer, computed
+#              by plain SQL from a table of every passing row.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE t AS SELECT i AS id, 'row ' || lpad(i::VARCHAR, 4, '0') AS x, 'g' || (i % 23) AS g, i % 7 AS m
+FROM range(300) r(i);
+
+# every text five times
+statement ok
+CREATE TABLE td AS SELECT i AS id, 'row ' || lpad((i % 60)::VARCHAR, 4, '0') AS x FROM range(300) r(i);
+
+# every fifth text is NULL
+statement ok
+CREATE TABLE tn AS SELECT i AS id, CASE WHEN i % 5 = 0 THEN NULL ELSE 'row ' || lpad(i::VARCHAR, 4, '0') END AS x
+FROM range(300) r(i);
+
+statement ok
+CREATE TABLE a AS SELECT i AS k, 'item ' || i AS x FROM range(20) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT i AS h, i % 20 AS k, 'note ' || i AS y FROM range(60) r(i);
+
+# ---- the shapes: each a view of (id, x) the planner inlines under the LIMIT
+statement ok
+CREATE VIEW v_plain AS SELECT id, x FROM t WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] ok? ' || x);
+
+statement ok
+CREATE VIEW v_rare AS SELECT id, x FROM t WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=8] rare? ' || x);
+
+statement ok
+CREATE VIEW v_common AS SELECT id, x FROM t WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=90] common? ' || x);
+
+statement ok
+CREATE VIEW v_dups AS SELECT id, x FROM td WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] ok? ' || x);
+
+statement ok
+CREATE VIEW v_negated AS SELECT id, x FROM t WHERE NOT ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=70] ok? ' || x);
+
+# a NULL text passes without a call, wherever it stands in the input
+statement ok
+CREATE VIEW v_null_passes AS SELECT id, x FROM tn
+WHERE coalesce(ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] ok? ' || x), true);
+
+statement ok
+CREATE VIEW v_null_fails AS SELECT id, x FROM tn WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] ok? ' || x);
+
+statement ok
+CREATE VIEW v_plain_and AS SELECT id, x FROM t
+WHERE m <> 3 AND ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] ok? ' || x);
+
+statement ok
+CREATE VIEW v_classify AS SELECT id, x FROM t
+WHERE ai_classify('[sleep=' || (hash(x) % 6)::VARCHAR || '] kind of ' || x, ['red', 'blue', 'green']) = 'red';
+
+statement ok
+CREATE VIEW v_two_and AS SELECT id, x FROM t
+WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] ok? ' || x)
+  AND ai_filter('[sleep=' || (hash(x) % 5)::VARCHAR || '] [p=70] second? ' || x);
+
+statement ok
+CREATE VIEW v_two_or AS SELECT id, x FROM t
+WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=20] ok? ' || x)
+   OR ai_filter('[sleep=' || (hash(x) % 5)::VARCHAR || '] [p=20] second? ' || x);
+
+statement ok
+CREATE VIEW v_two_columns AS SELECT id, x FROM t
+WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=40] ok? ' || x)
+  AND ai_filter('[sleep=' || (hash(g) % 5)::VARCHAR || '] [p=50] group? ' || g);
+
+statement ok
+CREATE VIEW v_three AS SELECT id, x FROM t
+WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=40] ok? ' || x)
+  AND (ai_filter('[sleep=' || (hash(x) % 5)::VARCHAR || '] [p=30] second? ' || x)
+       OR NOT ai_filter('[sleep=' || (hash(g) % 5)::VARCHAR || '] [p=50] group? ' || g));
+
+# ---- the first k rows of the full answer, against the statement on twenty slots (twice) and on one
+foreach v plain rare common dups negated null_passes null_fails plain_and classify two_and two_or two_columns three
+
+statement ok
+SET ai_concurrency = 20;
+
+statement ok
+CREATE TABLE full_{v} AS SELECT * FROM v_{v};
+
+foreach k 1 3 10 40
+
+query IT nosort rows
+SELECT id, x FROM full_{v} ORDER BY id LIMIT {k};
+----
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query IT nosort rows
+SELECT id, x FROM v_{v} LIMIT {k};
+----
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query IT nosort rows
+SELECT id, x FROM v_{v} LIMIT {k};
+----
+
+reset label rows
+
+endloop
+
+# one slot, where every answer is in before the next row is asked
+statement ok
+SET ai_concurrency = 1;
+
+query IT nosort one_slot
+SELECT id, x FROM full_{v} ORDER BY id LIMIT 3;
+----
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query IT nosort one_slot
+SELECT id, x FROM v_{v} LIMIT 3;
+----
+
+reset label one_slot
+
+endloop
+
+# ---- through a DISTINCT: the first k distinct tuples to pass, in the order of their first passing row
+statement ok
+SET ai_concurrency = 20;
+
+foreach v dups plain two_and
+
+foreach k 1 3 10 40
+
+query T rowsort distinct_rows
+SELECT x FROM (SELECT x, min(id) AS first FROM full_{v} GROUP BY x) ORDER BY first LIMIT {k};
+----
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query T rowsort distinct_rows
+SELECT DISTINCT x FROM v_{v} LIMIT {k};
+----
+
+reset label distinct_rows
+
+endloop
+
+endloop
+
+# ---- through a DISTINCT when the first row answers last
+# twenty tuples, every row passes, the first answer takes 300 ms: the tuple wanted is the first row's, and the
+# nineteen that were answered before it are no part of the answer (handed on, the DISTINCT would choose among twenty)
+statement ok
+CREATE TABLE slow_first AS SELECT i AS id, 'entry ' || i AS x, 'tuple ' || i AS g, CASE WHEN i = 0 THEN 300 ELSE 0 END AS ms
+FROM range(20) r(i);
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query T
+SELECT DISTINCT g FROM slow_first WHERE ai_filter('[sleep=' || ms::VARCHAR || '] [p=100] ok? ' || x) LIMIT 1;
+----
+tuple 0
+
+# a tuple that passes on a later row first: the earlier row of the tuple is still what places it. Rows in order:
+# A (300 ms), B (100 ms), A again (at once); the first tuple to pass in input order is A
+statement ok
+CREATE TABLE later_first AS SELECT * FROM (VALUES (0, 'a first', 'A', 300), (1, 'b', 'B', 100), (2, 'a again', 'A', 0)) v(id, x, g, ms);
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query T
+SELECT DISTINCT g FROM later_first WHERE ai_filter('[sleep=' || ms::VARCHAR || '] [p=100] ok? ' || x) LIMIT 1;
+----
+A
+
+# two rows of one tuple both pass: one tuple, not two. Rows in order: A (300 ms), A again, B, C (at once); the
+# first two tuples are A and B
+statement ok
+CREATE TABLE twice_one AS SELECT * FROM (VALUES (0, 'a first', 'A', 300), (1, 'a again', 'A', 0), (2, 'b', 'B', 0), (3, 'c', 'C', 0)) v(id, x, g, ms);
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query T rowsort
+SELECT DISTINCT g FROM twice_one WHERE ai_filter('[sleep=' || ms::VARCHAR || '] [p=100] ok? ' || x) LIMIT 2;
+----
+A
+B
+
+# ---- a statement that reads the limited rows twice sees the same rows twice (DuckDB inlines the CTE: two regions)
+foreach k 1 3 10
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (
+    WITH s AS (SELECT x FROM v_plain LIMIT {k})
+    SELECT x FROM (SELECT 1 AS half, x FROM s UNION ALL SELECT 2, x FROM s) GROUP BY x HAVING count(*) <> 2);
+----
+0
+
+endloop
+
+# ---- above a join the input order is the join's: the same rows on twenty slots as on one
+statement ok
+CREATE VIEW j_pair AS SELECT a.x, c.y FROM a, c
+WHERE ai_filter('[sleep=' || (hash(a.x || c.y) % 6)::VARCHAR || '] [p=30] m? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE VIEW j_side AS SELECT a.x, c.y FROM a JOIN c ON a.k = c.k
+WHERE ai_filter('[sleep=' || (hash(a.x) % 6)::VARCHAR || '] [p=40] a ok? ' || a.x);
+
+statement ok
+CREATE VIEW j_pair_side AS SELECT a.x, c.y FROM a, c
+WHERE ai_filter('[sleep=' || (hash(a.x || c.y) % 6)::VARCHAR || '] [p=30] m? ' || a.x || ' / ' || c.y)
+  AND ai_filter('[sleep=' || (hash(a.x) % 5)::VARCHAR || '] [p=50] a ok? ' || a.x);
+
+foreach v pair side pair_side
+
+foreach k 1 3 10
+
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query TT nosort join_rows
+SELECT x, y FROM j_{v} LIMIT {k};
+----
+
+statement ok
+SET ai_concurrency = 20;
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query TT nosort join_rows
+SELECT x, y FROM j_{v} LIMIT {k};
+----
+
+reset label join_rows
+
+endloop
+
+endloop
+
+statement ok
+RESET ai_concurrency;
+
+statement ok
+CALL ai_mock_stop();

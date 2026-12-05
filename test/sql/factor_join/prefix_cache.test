@@ -25,7 +25,7 @@ statement ok
 CREATE TABLE r_on AS SELECT d, it FROM docs, items WHERE ai_filter('[p=40] compat? ' || d || ' :: ' || it);
 
 statement ok
-CREATE TABLE u_on AS SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT AS chat FROM ai_usage();
+CREATE TABLE u_on AS SELECT sum(llm_calls)::BIGINT AS chat FROM ai_usage();
 
 # hinted policy: every member has 7 partners (>= 2), so ALL 35 pair calls carry the breakpoint
 # (per member: 1 write + 6 parked-then-released reads)
@@ -48,7 +48,7 @@ statement ok
 CREATE TABLE r_off AS SELECT d, it FROM docs, items WHERE ai_filter('[p=40] compat? ' || d || ' :: ' || it);
 
 statement ok
-CREATE TABLE u_off AS SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT AS chat FROM ai_usage();
+CREATE TABLE u_off AS SELECT sum(llm_calls)::BIGINT AS chat FROM ai_usage();
 
 # identical results (the split changes the wire form, never the visible tokens)
 query I

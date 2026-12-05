@@ -7,6 +7,7 @@
 #include "duckdb/function/function_binder.hpp"
 #include "filter_tree_order.hpp"
 #include "ai_dedup.hpp"
+#include "ai_weighted_aggregates.hpp"
 #include "optimizer/ai_filter_tree_build.hpp"
 #include "plan/logical_ai_factor_graph.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
@@ -19,16 +20,21 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 
 #include "duckdb/common/enums/join_type.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/projection_index.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "plan/logical_ai_region.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 
 #include <algorithm>
@@ -294,6 +300,9 @@ void AIJoinRewrite::Rewrite(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalO
 		Rewrite(child, root);
 	}
 	TryMarkExistential(*op);
+	TryMarkExistentialForConsumer(*op); // the graphs below `op` exist by now
+	TryWeighConsumer(*op);
+	TryWeighCTEReaders(*op);
 	TryPushBelowJoin(op, root);
 }
 
@@ -375,9 +384,19 @@ void AIJoinRewrite::TryMarkExistential(LogicalOperator &op) {
 	}
 }
 
-//! Is `op` an INNER join the factor graph can absorb as exact edges: every condition an equality between a column
-//! of one input and a column of the other (DuckDB's planner computes any key expression in a projection below
-//! the join, so after column pruning the conditions are column references)?
+//! A join condition the graph takes as part of an exact edge: an equality between a column of one input and a
+//! column of the other (DuckDB's planner computes any key expression in a projection below the join, so after
+//! column pruning the conditions are column references).
+static bool IsKeyEquality(const JoinCondition &cond) {
+	// IS NOT DISTINCT FROM would match two NULL keys, which no bucket does: only plain equality. The bucket
+	// equality compares values of one type (the binder casts in a projection below).
+	return cond.IsComparison() && cond.GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
+	       cond.GetLHS().GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       cond.GetRHS().GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       cond.GetLHS().GetReturnType() == cond.GetRHS().GetReturnType();
+}
+
+//! Is `op` an INNER join the factor graph can absorb as exact edges: every condition a key equality?
 static bool IsAbsorbableEquiJoin(const LogicalOperator &op) {
 	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.children.size() != 2) {
 		return false;
@@ -387,12 +406,68 @@ static bool IsAbsorbableEquiJoin(const LogicalOperator &op) {
 		return false;
 	}
 	for (auto &cond : join.conditions) {
-		// IS NOT DISTINCT FROM would match two NULL keys, which no bucket does: only plain equality
-		if (!cond.IsComparison() || cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
-		    cond.GetLHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-		    cond.GetRHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-		    cond.GetLHS().GetReturnType() != cond.GetRHS().GetReturnType()) {
-			return false; // the bucket equality compares values of one type (the binder casts in a projection below)
+		if (!IsKeyEquality(cond)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Any function of ours in the expression, the speculative copies included.
+static bool ExprHasAnyAIFunction(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		const auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		if (StringUtil::StartsWith(name, "ai_") || StringUtil::StartsWith(name, "speculative_ai_")) {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!found && ExprHasAnyAIFunction(child)) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+//! An expression the graph can evaluate by itself for a pair of members, before any verdict: it calls nothing of
+//! ours and draws nothing, and it cannot throw. The graph shows it every pair of members of its two sides, and the
+//! plan it replaces may have kept some of them from it (the rows of a side that an AI predicate below the join
+//! removed), so a predicate that can fail on a value keeps the plan as it is.
+static bool IsPlainAndSafe(const Expression &expr) {
+	return !expr.IsVolatile() && !ExprHasAnyAIFunction(expr) && !AIExpressionCanThrowNonAI(expr);
+}
+
+//! An INNER join the graph can absorb together with conditions that are no key equalities (a.k < c.h, a join
+//! predicate such as a.k + c.h > 2): those become pair filters, the plain predicates the graph decides itself for
+//! each pair of members.
+static bool IsAbsorbablePairJoin(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.children.size() != 2) {
+		return false;
+	}
+	auto &join = op.Cast<LogicalComparisonJoin>();
+	if (join.join_type != JoinType::INNER || join.conditions.empty()) {
+		return false;
+	}
+	for (auto &cond : join.conditions) {
+		const bool plain = cond.IsComparison() ? IsPlainAndSafe(cond.GetLHS()) && IsPlainAndSafe(cond.GetRHS())
+		                                       : IsPlainAndSafe(cond.GetJoinExpression());
+		if (!plain) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! A filter that holds plain predicates only. Over a join chain they are pair filters of the graph (the filter
+//! AIRegionRewrite splits off below a region: `ai_filter(a.x, c.y) AND a.k + c.h > 2`).
+static bool IsAbsorbablePairFilter(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_FILTER || op.children.size() != 1 || op.expressions.empty()) {
+		return false;
+	}
+	for (auto &expr : op.expressions) {
+		if (!IsPlainAndSafe(*expr)) {
+			return false;
 		}
 	}
 	return true;
@@ -414,19 +489,70 @@ static bool SubtreeThrowsOrDraws(const LogicalOperator &op) {
 	return false;
 }
 
+//! Is the filter `op` read, through operators that decide each row from its own values, by something a factor
+//! graph serves better than a region does: an aggregate or a DISTINCT (an existential side, one row per distinct
+//! tuple, multiplicities), a MARK join it is the right side of (EXISTS / IN), or a materialized CTE it defines
+//! (several aggregates over one join)? The graph is tried for a plain predicate between two sides only then. Where
+//! the rows are the query's own result the region over the join stays: it asks the same pairs and hands rows on
+//! as they are decided, while the graph answers only once every pair is.
+static bool GraphConsumerAbove(LogicalOperator &root, LogicalOperator &op) {
+	optional_ptr<LogicalOperator> cur = &op;
+	while (auto parent = ParentOf(root, *cur)) {
+		switch (parent->type) {
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+		case LogicalOperatorType::LOGICAL_FILTER:
+			break;
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			return true;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+			return parent->Cast<LogicalComparisonJoin>().join_type == JoinType::MARK && parent->children.size() == 2 &&
+			       parent->children[1].get() == cur.get();
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			return parent->children[0].get() == cur.get();
+		default:
+			if (!LogicalAIRegion::TryCast(*parent)) {
+				return false;
+			}
+			break;
+		}
+		cur = parent.get();
+	}
+	return false;
+}
+
 bool AIJoinRewrite::TryFactorGraph(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> &root) {
 	// Match: Filter(sole predicate == #region output) over AIRegion(folded conjunctive node) over a
 	// chain of cross products and INNER equi-joins. The folded node's leaves must each read one side
 	// (unary) or two sides (edge), with at least one edge -- a semantic pair leaf or an absorbed join --
 	// then the region collapses into an n-ary factor graph (member/pair domains with exact backward
 	// pruning; neither the cross product nor the join's fan-out ever materializes).
+	// Where a consumer above can use the graph (GraphConsumerAbove), the chain may also hold PLAIN predicates
+	// between two sides: a filter of them, or an inner join with conditions that are no key equalities. They
+	// become pair filters, decided by the graph itself for every pair of members before any call.
 	if (op->type != LogicalOperatorType::LOGICAL_FILTER || op->expressions.size() != 1 || op->children.size() != 1) {
 		return false;
 	}
 	auto *region = LogicalAIRegion::TryCast(*op->children[0]);
-	if (!region || region->limit >= 0 || region->children.size() != 1 ||
-	    (region->children[0]->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
-	     !IsAbsorbableEquiJoin(*region->children[0]))) {
+	if (!region || region->limit >= 0 || region->children.size() != 1) {
+		return false;
+	}
+	const bool sparse_state = AIVarcharSetting(optimizer.context, "ai_factor_state", "sparse") == "sparse";
+	// Pair filters exist only as the sparse scheduler's partner domains (as key buckets do).
+	const bool pair_filters_wanted = sparse_state && GraphConsumerAbove(*root, *op);
+	std::function<bool(const LogicalOperator &, bool)> chain_element = [&](const LogicalOperator &child,
+	                                                                       bool with_pair_filters) {
+		if (child.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || IsAbsorbableEquiJoin(child)) {
+			return true;
+		}
+		if (!with_pair_filters) {
+			return false;
+		}
+		// a filter is part of the chain only over more of the chain: over a base input it is that side's own
+		return IsAbsorbablePairJoin(child) ||
+		       (IsAbsorbablePairFilter(child) && chain_element(*child.children[0], true));
+	};
+	if (!chain_element(*region->children[0], pair_filters_wanted)) {
 		return false;
 	}
 	auto &pred_ref = *op->expressions[0];
@@ -504,202 +630,319 @@ bool AIJoinRewrite::TryFactorGraph(unique_ptr<LogicalOperator> &op, unique_ptr<L
 	if (fn.GetChildren().size() < 1 + 3 * n) {
 		return false;
 	}
-	// flatten the chain into its base sides; the equi-joins' conditions become exact edges once the sides are known
-	vector<unique_ptr<LogicalOperator> *> sides;
-	vector<std::pair<ColumnBinding, ColumnBinding>> equalities; // (left column, right column) of each join condition
-	std::function<void(unique_ptr<LogicalOperator> &)> flatten = [&](unique_ptr<LogicalOperator> &child) {
-		if (child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
-			flatten(child->children[0]);
-			flatten(child->children[1]);
-		} else if (IsAbsorbableEquiJoin(*child)) {
-			for (auto &cond : child->Cast<LogicalComparisonJoin>().conditions) {
-				equalities.emplace_back(cond.GetLHS().Cast<BoundColumnRefExpression>().Binding(),
-				                        cond.GetRHS().Cast<BoundColumnRefExpression>().Binding());
+	// One try at the graph over the chain: with the plain predicates between its sides as pair filters, or with
+	// the operators that hold them left as sides of their own (the shape before pair filters existed). Nothing in
+	// the plan is touched until every check has passed, so a failed try leaves the next one, or the fallbacks,
+	// the plan as it was.
+	auto attempt = [&](const bool with_pair_filters) -> bool {
+		// flatten the chain into its base sides; the joins' key equalities become exact edges and every other
+		// predicate a pair filter once the sides are known
+		struct KeyEquality {
+			ColumnBinding left;
+			ColumnBinding right;
+			LogicalType type;
+		};
+		vector<unique_ptr<LogicalOperator> *> sides;
+		vector<KeyEquality> equalities;                 // (left column, right column) of each key equality
+		vector<unique_ptr<Expression>> pair_predicates; // the other conjuncts, copied
+		std::function<void(unique_ptr<Expression>)> add_conjuncts = [&](unique_ptr<Expression> expr) {
+			if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				ExpressionIterator::EnumerateChildren(
+				    *expr, [&](unique_ptr<Expression> &child) { add_conjuncts(std::move(child)); });
+				return;
 			}
-			flatten(child->children[0]);
-			flatten(child->children[1]);
-		} else {
-			sides.push_back(&child);
-		}
-	};
-	flatten(region->children[0]);
-	if (sides.size() < 2) {
-		return false;
-	}
-	vector<vector<ColumnBinding>> side_bindings;
-	side_bindings.reserve(sides.size());
-	for (auto *side : sides) {
-		side_bindings.push_back((*side)->GetColumnBindings());
-	}
-	auto side_of_binding = [&](const ColumnBinding &b) -> idx_t {
-		for (idx_t s = 0; s < side_bindings.size(); s++) {
-			if (std::find(side_bindings[s].begin(), side_bindings[s].end(), b) != side_bindings[s].end()) {
-				return s;
+			pair_predicates.push_back(std::move(expr));
+		};
+		std::function<void(unique_ptr<LogicalOperator> &)> flatten = [&](unique_ptr<LogicalOperator> &child) {
+			if (child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+				flatten(child->children[0]);
+				flatten(child->children[1]);
+			} else if (IsAbsorbableEquiJoin(*child) || (with_pair_filters && IsAbsorbablePairJoin(*child))) {
+				for (auto &cond : child->Cast<LogicalComparisonJoin>().conditions) {
+					if (IsKeyEquality(cond)) {
+						equalities.push_back(KeyEquality {cond.GetLHS().Cast<BoundColumnRefExpression>().Binding(),
+						                                  cond.GetRHS().Cast<BoundColumnRefExpression>().Binding(),
+						                                  cond.GetLHS().GetReturnType()});
+					} else {
+						add_conjuncts(JoinCondition::CreateExpression(cond.Copy()));
+					}
+				}
+				flatten(child->children[0]);
+				flatten(child->children[1]);
+			} else if (with_pair_filters && IsAbsorbablePairFilter(*child) &&
+			           chain_element(*child->children[0], true)) {
+				for (auto &expr : child->expressions) {
+					add_conjuncts(expr->Copy());
+				}
+				flatten(child->children[0]);
+			} else {
+				sides.push_back(&child);
 			}
+		};
+		flatten(region->children[0]);
+		if (sides.size() < 2) {
+			return false;
 		}
-		return side_bindings.size();
-	};
-	// Exact edges: one per pair of sides an equality connects, its conditions' columns as key positions within
-	// each side's row (several conditions between the same two sides form one composite key).
-	vector<AIExactEdge> exact_edges;
-	for (auto &eq : equalities) {
-		idx_t a = side_of_binding(eq.first), b = side_of_binding(eq.second);
-		if (a >= sides.size() || b >= sides.size() || a == b) {
-			return false; // a key the chain does not own, or both keys on one side: not our shape
-		}
-		ColumnBinding ka = eq.first, kb = eq.second;
-		if (a > b) {
-			std::swap(a, b);
-			std::swap(ka, kb);
-		}
-		const idx_t pos_a = NumericCast<idx_t>(std::find(side_bindings[a].begin(), side_bindings[a].end(), ka) -
-		                                       side_bindings[a].begin());
-		const idx_t pos_b = NumericCast<idx_t>(std::find(side_bindings[b].begin(), side_bindings[b].end(), kb) -
-		                                       side_bindings[b].begin());
-		auto it = std::find_if(exact_edges.begin(), exact_edges.end(),
-		                       [&](const AIExactEdge &e) { return e.s == a && e.t == b; });
-		if (it == exact_edges.end()) {
-			exact_edges.push_back(AIExactEdge {a, b, {}, {}});
-			it = exact_edges.end() - 1;
-		}
-		it->s_cols.push_back(pos_a);
-		it->t_cols.push_back(pos_b);
-	}
-	// A keyed graph confines every pair domain to equal-key buckets, which only the sparse scheduler walks (the
-	// dense scheduler and the staged fallback enumerate whole pair domains).
-	if (!exact_edges.empty() && AIVarcharSetting(optimizer.context, "ai_factor_state", "sparse") != "sparse") {
-		return false;
-	}
-	// An absorbed join evaluates both inputs in full; a side that can throw or draw keeps the native join, whose
-	// empty build side would have cut the other side short.
-	if (!exact_edges.empty()) {
+		vector<vector<ColumnBinding>> side_bindings;
+		side_bindings.reserve(sides.size());
 		for (auto *side : sides) {
-			if (SubtreeThrowsOrDraws(**side)) {
+			side_bindings.push_back((*side)->GetColumnBindings());
+		}
+		auto side_of_binding = [&](const ColumnBinding &b) -> idx_t {
+			for (idx_t s = 0; s < side_bindings.size(); s++) {
+				if (std::find(side_bindings[s].begin(), side_bindings[s].end(), b) != side_bindings[s].end()) {
+					return s;
+				}
+			}
+			return side_bindings.size();
+		};
+		bool ok = true;
+		bool any_edge = false;
+		std::function<void(const Expression &, vector<idx_t> &)> collect_sides = [&](const Expression &e,
+		                                                                             vector<idx_t> &leaf_sides) {
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				const idx_t s = side_of_binding(e.Cast<BoundColumnRefExpression>().Binding());
+				if (s >= side_bindings.size()) {
+					ok = false; // references something outside the cross -> not our shape
+				} else if (std::find(leaf_sides.begin(), leaf_sides.end(), s) == leaf_sides.end()) {
+					leaf_sides.push_back(s);
+				}
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(e,
+			                                      [&](const Expression &child) { collect_sides(child, leaf_sides); });
+		};
+		// Pair filters: one per pair of sides a plain predicate reads, the AND of the predicates on that pair. A
+		// predicate that reads ONE side is that side's own filter and goes below the graph (DuckDB leaves one above
+		// the join when it has rewritten a.k + c.h > 2 to a.k + a.g > 2 on the strength of a.g = c.h); one that
+		// reads three sides, or none, is neither, and this try ends.
+		struct PairFilter {
+			idx_t s;
+			idx_t t;
+			unique_ptr<Expression> predicate;
+		};
+		vector<PairFilter> pair_filters;
+		vector<vector<unique_ptr<Expression>>> side_predicates(sides.size());
+		auto pair_filter_of = [&](idx_t a, idx_t b) {
+			return std::find_if(pair_filters.begin(), pair_filters.end(),
+			                    [&](const PairFilter &f) { return f.s == MinValue(a, b) && f.t == MaxValue(a, b); });
+		};
+		for (auto &predicate : pair_predicates) {
+			vector<idx_t> read;
+			collect_sides(*predicate, read);
+			if (!ok || read.empty() || read.size() > 2 || predicate->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+				return false;
+			}
+			if (read.size() == 1) {
+				side_predicates[read[0]].push_back(std::move(predicate));
+				continue;
+			}
+			auto it = pair_filter_of(read[0], read[1]);
+			if (it == pair_filters.end()) {
+				pair_filters.push_back(
+				    PairFilter {MinValue(read[0], read[1]), MaxValue(read[0], read[1]), std::move(predicate)});
+			} else {
+				it->predicate = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+				                                                      std::move(it->predicate), std::move(predicate));
+			}
+		}
+		// Exact edges: one per pair of sides an equality connects, its conditions' columns as key positions within
+		// each side's row (several conditions between the same two sides form one composite key). An equality
+		// between two sides that have a pair filter joins that filter instead: the edge's pair domain is then one
+		// bit matrix, not buckets cut down by a predicate.
+		vector<AIExactEdge> exact_edges;
+		for (auto &eq : equalities) {
+			idx_t a = side_of_binding(eq.left), b = side_of_binding(eq.right);
+			if (a >= sides.size() || b >= sides.size() || a == b) {
+				return false; // a key the chain does not own, or both keys on one side: not our shape
+			}
+			auto filter = pair_filter_of(a, b);
+			if (filter != pair_filters.end()) {
+				filter->predicate = make_uniq<BoundConjunctionExpression>(
+				    ExpressionType::CONJUNCTION_AND, std::move(filter->predicate),
+				    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+				                                      make_uniq<BoundColumnRefExpression>(eq.type, eq.left),
+				                                      make_uniq<BoundColumnRefExpression>(eq.type, eq.right)));
+				continue;
+			}
+			ColumnBinding ka = eq.left, kb = eq.right;
+			if (a > b) {
+				std::swap(a, b);
+				std::swap(ka, kb);
+			}
+			const idx_t pos_a = NumericCast<idx_t>(std::find(side_bindings[a].begin(), side_bindings[a].end(), ka) -
+			                                       side_bindings[a].begin());
+			const idx_t pos_b = NumericCast<idx_t>(std::find(side_bindings[b].begin(), side_bindings[b].end(), kb) -
+			                                       side_bindings[b].begin());
+			auto it = std::find_if(exact_edges.begin(), exact_edges.end(),
+			                       [&](const AIExactEdge &e) { return e.s == a && e.t == b; });
+			if (it == exact_edges.end()) {
+				exact_edges.push_back(AIExactEdge {a, b, {}, {}});
+				it = exact_edges.end() - 1;
+			}
+			it->s_cols.push_back(pos_a);
+			it->t_cols.push_back(pos_b);
+		}
+		// A keyed graph confines every pair domain to equal-key buckets, which only the sparse scheduler walks (the
+		// dense scheduler and the staged fallback enumerate whole pair domains). Pair filters likewise.
+		bool side_filtered = false;
+		for (auto &predicates : side_predicates) {
+			side_filtered = side_filtered || !predicates.empty();
+		}
+		const bool confined = !exact_edges.empty() || !pair_filters.empty() || side_filtered;
+		if (confined && !sparse_state) {
+			return false;
+		}
+		// An absorbed join evaluates both inputs in full; a side that can throw or draw keeps the native join, whose
+		// empty build side would have cut the other side short.
+		if (confined) {
+			for (auto *side : sides) {
+				if (SubtreeThrowsOrDraws(**side)) {
+					return false;
+				}
+			}
+		}
+		// Pair-domain guard. The sparse scheduler's state follows the calls made, not the domain, so it takes any
+		// forest of edges whatever the sides' sizes. The dense scheduler keeps one byte per (left, right) pair of
+		// each edge, and a cyclic edge graph takes the staged schedule, which materialises each edge's live pair
+		// list: for those, above ai_factor_pair_limit estimated pairs (the sides' cardinalities, an upper bound on
+		// their distinct inputs) the plan is left to the region over the cross product, which streams the pairs.
+		// A pair filter keeps two bits per pair of its two sides: the same limit.
+		const uint64_t pair_limit = AIUBigintSetting(optimizer.context, "ai_factor_pair_limit", 100000000ULL);
+		vector<idx_t> side_card(sides.size(), 0);
+		for (idx_t s = 0; s < sides.size(); s++) {
+			side_card[s] = (*sides[s])->EstimateCardinality(optimizer.context);
+		}
+		double largest_domain = 0;
+		vector<idx_t> uf(sides.size()); // union-find over sides: a cycle = an edge inside one component
+		for (idx_t s = 0; s < sides.size(); s++) {
+			uf[s] = s;
+		}
+		std::function<idx_t(idx_t)> find = [&](idx_t s) {
+			return uf[s] == s ? s : (uf[s] = find(uf[s]));
+		};
+		bool cyclic = false;
+		std::set<std::pair<idx_t, idx_t>> seen_edges; // leaves on the same two sides share one edge
+		// Each leaf's sides, then the tree's factors: the top-level conjuncts (ANDs flattened), each a leaf or an
+		// OR/NOT subtree whose leaves read one side or one pair of sides. A factor spanning three sides, or an
+		// OR/NOT at the top that spans three sides, is not a factor and the join stays a region.
+		vector<vector<idx_t>> all_leaf_sides(n);
+		std::set<idx_t> sides_read; // the sides any leaf reads
+		for (idx_t l = 0; l < n && ok; l++) {
+			for (idx_t part = 0; part < 3; part++) {
+				collect_sides(*fn.GetChildren()[1 + part * n + l], all_leaf_sides[l]);
+			}
+			std::sort(all_leaf_sides[l].begin(), all_leaf_sides[l].end());
+			sides_read.insert(all_leaf_sides[l].begin(), all_leaf_sides[l].end());
+		}
+		// Over an absorbed join, a node whose leaves all read ONE side is the push-below's case (a streaming region on
+		// the reduced side, no sink of both inputs); the graph takes the node only when its leaves span two sides.
+		if (!exact_edges.empty() && sides_read.size() < 2) {
+			return false;
+		}
+		// The node's terms: one when the tree is a conjunction of factors, else its disjunctive normal form
+		// (capped by ai_factor_max_terms), each term a conjunctive factor graph, results united.
+		const idx_t max_terms = NumericCast<idx_t>(AIUBigintSetting(optimizer.context, "ai_factor_max_terms", 16));
+		vector<vector<AIFactor>> terms;
+		if (!ok || !AIFactorTerms(*tree, all_leaf_sides, max_terms, terms)) {
+			return false;
+		}
+		// A pair filter narrows the pair domain of a semantic factor: every term has to hold one on the filter's two
+		// sides (a term without one would need the predicate as an edge of its own, which the graph does not have),
+		// and the pair domain has to fit the filter's bit matrix.
+		for (auto &filter : pair_filters) {
+			for (auto &factors : terms) {
+				const bool beside_a_factor = std::any_of(factors.begin(), factors.end(), [&](const AIFactor &factor) {
+					return factor.sides.size() == 2 && factor.sides[0] == filter.s && factor.sides[1] == filter.t;
+				});
+				if (!beside_a_factor) {
+					return false;
+				}
+			}
+			if (static_cast<double>(side_card[filter.s]) * static_cast<double>(side_card[filter.t]) >
+			    static_cast<double>(pair_limit)) {
 				return false;
 			}
 		}
-	}
-	bool ok = true;
-	bool any_edge = false;
-	std::function<void(const Expression &, vector<idx_t> &)> collect_sides = [&](const Expression &e,
-	                                                                             vector<idx_t> &leaf_sides) {
-		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			const idx_t s = side_of_binding(e.Cast<BoundColumnRefExpression>().Binding());
-			if (s >= side_bindings.size()) {
-				ok = false; // references something outside the cross -> not our shape
-			} else if (std::find(leaf_sides.begin(), leaf_sides.end(), s) == leaf_sides.end()) {
-				leaf_sides.push_back(s);
+		any_edge = terms.size() > 1 || !exact_edges.empty(); // several terms, or a join, are worth the graph even
+		                                                     // where every semantic factor is one-sided
+		for (auto &factors : terms) {
+			for (idx_t s = 0; s < sides.size(); s++) {
+				uf[s] = s; // the cycle check is per term
 			}
-			return;
-		}
-		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { collect_sides(child, leaf_sides); });
-	};
-	// Pair-domain guard. The sparse scheduler's state follows the calls made, not the domain, so it takes any
-	// forest of edges whatever the sides' sizes. The dense scheduler keeps one byte per (left, right) pair of
-	// each edge, and a cyclic edge graph takes the staged schedule, which materialises each edge's live pair
-	// list: for those, above ai_factor_pair_limit estimated pairs (the sides' cardinalities, an upper bound on
-	// their distinct inputs) the plan is left to the region over the cross product, which streams the pairs.
-	const uint64_t pair_limit = AIUBigintSetting(optimizer.context, "ai_factor_pair_limit", 100000000ULL);
-	const bool sparse_state = AIVarcharSetting(optimizer.context, "ai_factor_state", "sparse") == "sparse";
-	vector<idx_t> side_card(sides.size(), 0);
-	for (idx_t s = 0; s < sides.size(); s++) {
-		side_card[s] = (*sides[s])->EstimateCardinality(optimizer.context);
-	}
-	double largest_domain = 0;
-	vector<idx_t> uf(sides.size()); // union-find over sides: a cycle = an edge inside one component
-	for (idx_t s = 0; s < sides.size(); s++) {
-		uf[s] = s;
-	}
-	std::function<idx_t(idx_t)> find = [&](idx_t s) {
-		return uf[s] == s ? s : (uf[s] = find(uf[s]));
-	};
-	bool cyclic = false;
-	std::set<std::pair<idx_t, idx_t>> seen_edges; // leaves on the same two sides share one edge
-	// Each leaf's sides, then the tree's factors: the top-level conjuncts (ANDs flattened), each a leaf or an
-	// OR/NOT subtree whose leaves read one side or one pair of sides. A factor spanning three sides, or an
-	// OR/NOT at the top that spans three sides, is not a factor and the join stays a region.
-	vector<vector<idx_t>> all_leaf_sides(n);
-	std::set<idx_t> sides_read; // the sides any leaf reads
-	for (idx_t l = 0; l < n && ok; l++) {
-		for (idx_t part = 0; part < 3; part++) {
-			collect_sides(*fn.GetChildren()[1 + part * n + l], all_leaf_sides[l]);
-		}
-		std::sort(all_leaf_sides[l].begin(), all_leaf_sides[l].end());
-		sides_read.insert(all_leaf_sides[l].begin(), all_leaf_sides[l].end());
-	}
-	// Over an absorbed join, a node whose leaves all read ONE side is the push-below's case (a streaming region on
-	// the reduced side, no sink of both inputs); the graph takes the node only when its leaves span two sides.
-	if (!exact_edges.empty() && sides_read.size() < 2) {
-		return false;
-	}
-	// The node's terms: one when the tree is a conjunction of factors, else its disjunctive normal form
-	// (capped by ai_factor_max_terms), each term a conjunctive factor graph, results united.
-	const idx_t max_terms = NumericCast<idx_t>(AIUBigintSetting(optimizer.context, "ai_factor_max_terms", 16));
-	vector<vector<AIFactor>> terms;
-	if (!ok || !AIFactorTerms(*tree, all_leaf_sides, max_terms, terms)) {
-		return false;
-	}
-	any_edge = terms.size() > 1 || !exact_edges.empty(); // several terms, or a join, are worth the graph even
-	                                                     // where every semantic factor is one-sided
-	for (auto &factors : terms) {
-		for (idx_t s = 0; s < sides.size(); s++) {
-			uf[s] = s; // the cycle check is per term
-		}
-		seen_edges.clear();
-		// the absorbed joins connect their sides in every term; a semantic edge between the same two sides merges
-		// into that edge (one edge, keyed and semantic) rather than closing a cycle
-		for (auto &exact : exact_edges) {
-			seen_edges.insert(std::make_pair(exact.s, exact.t));
-			const idx_t a = find(exact.s), b = find(exact.t);
-			if (a == b) {
-				cyclic = true;
-			} else {
-				uf[a] = b;
-			}
-		}
-		for (auto &factor : factors) {
-			if (factor.sides.size() != 2) {
-				continue;
-			}
-			const double pairs =
-			    static_cast<double>(side_card[factor.sides[0]]) * static_cast<double>(side_card[factor.sides[1]]);
-			largest_domain = MaxValue<double>(largest_domain, pairs);
-			const auto key = std::make_pair(factor.sides[0], factor.sides[1]);
-			if (seen_edges.insert(key).second) {
-				const idx_t a = find(factor.sides[0]), b = find(factor.sides[1]);
+			seen_edges.clear();
+			// the absorbed joins connect their sides in every term; a semantic edge between the same two sides merges
+			// into that edge (one edge, keyed and semantic) rather than closing a cycle
+			for (auto &exact : exact_edges) {
+				seen_edges.insert(std::make_pair(exact.s, exact.t));
+				const idx_t a = find(exact.s), b = find(exact.t);
 				if (a == b) {
-					cyclic = true; // an edge between two already-connected sides closes a cycle
+					cyclic = true;
 				} else {
 					uf[a] = b;
 				}
 			}
-			any_edge = true;
+			for (auto &factor : factors) {
+				if (factor.sides.size() != 2) {
+					continue;
+				}
+				const double pairs =
+				    static_cast<double>(side_card[factor.sides[0]]) * static_cast<double>(side_card[factor.sides[1]]);
+				largest_domain = MaxValue<double>(largest_domain, pairs);
+				const auto key = std::make_pair(factor.sides[0], factor.sides[1]);
+				if (seen_edges.insert(key).second) {
+					const idx_t a = find(factor.sides[0]), b = find(factor.sides[1]);
+					if (a == b) {
+						cyclic = true; // an edge between two already-connected sides closes a cycle
+					} else {
+						uf[a] = b;
+					}
+				}
+				any_edge = true;
+			}
 		}
+		if ((!sparse_state || cyclic) && largest_domain > static_cast<double>(pair_limit)) {
+			ok = false; // too large a pair domain for per-pair state
+		}
+		if (cyclic && confined) {
+			ok = false; // the staged (cyclic) schedule walks whole pair domains: it has no keyed or filtered form
+		}
+		if (!ok || !any_edge) {
+			return false;
+		}
+		// The filter's output as its parents index it: an absorbed join may have projected side columns away, and
+		// the graph exposes every side column, so the positional maps above are remapped by binding identity (the
+		// consumers' column references re-resolve against the wider output on their own).
+		const auto filter_out = op->GetColumnBindings();
+		auto graph = make_uniq<LogicalAIFactorGraph>(
+		    region->region_index, folded_local ? std::move(folded_local) : std::move(region->expressions[0]));
+		graph->exact_edges = std::move(exact_edges);
+		for (auto &filter : pair_filters) {
+			graph->pair_filter_sides.emplace_back(filter.s, filter.t);
+			graph->expressions.push_back(std::move(filter.predicate));
+		}
+		for (idx_t s = 0; s < sides.size(); s++) {
+			StripSpeculativeBelow(*sides[s]);
+			if (!side_predicates[s].empty()) {
+				// the side's own plain predicates: a filter over it, so the rows they drop never become members
+				auto side_filter = make_uniq<LogicalFilter>();
+				side_filter->expressions = std::move(side_predicates[s]);
+				side_filter->children.push_back(std::move(*sides[s]));
+				side_filter->ResolveOperatorTypes();
+				graph->children.push_back(std::move(side_filter));
+			} else {
+				graph->children.push_back(std::move(*sides[s]));
+			}
+		}
+		graph->ResolveOperatorTypes();
+		op = std::move(graph);
+		RemapParentPositionalMaps(*root, *op, filter_out);
+		return true;
+	};
+	if (pair_filters_wanted && attempt(true)) {
+		return true;
 	}
-	if ((!sparse_state || cyclic) && largest_domain > static_cast<double>(pair_limit)) {
-		ok = false; // too large a pair domain for per-pair state
-	}
-	if (cyclic && !exact_edges.empty()) {
-		ok = false; // the staged (cyclic) schedule walks whole pair domains: it has no keyed form
-	}
-	if (!ok || !any_edge) {
-		return false;
-	}
-	// The filter's output as its parents index it: an absorbed join may have projected side columns away, and
-	// the graph exposes every side column, so the positional maps above are remapped by binding identity (the
-	// consumers' column references re-resolve against the wider output on their own).
-	const auto filter_out = op->GetColumnBindings();
-	auto graph = make_uniq<LogicalAIFactorGraph>(
-	    region->region_index, folded_local ? std::move(folded_local) : std::move(region->expressions[0]));
-	graph->exact_edges = std::move(exact_edges);
-	for (auto *side : sides) {
-		StripSpeculativeBelow(*side);
-		graph->children.push_back(std::move(*side));
-	}
-	graph->ResolveOperatorTypes();
-	op = std::move(graph);
-	RemapParentPositionalMaps(*root, *op, filter_out);
-	return true;
+	return chain_element(*region->children[0], false) && attempt(false);
 }
 
 //===--------------------------------------------------------------------===//
@@ -797,11 +1040,8 @@ static bool ConsumerIsDuplicateInsensitive(LogicalOperator &op, BindingSet &need
 				return false;
 			}
 			auto &ae = e->Cast<BoundAggregateExpression>();
-			const auto name = ae.Function().GetName();
-			const bool insensitive =
-			    ae.IsDistinct() || name == "min" || name == "max" || name == "bool_and" || name == "bool_or";
-			if (!insensitive) {
-				return false; // e.g. count(*)/sum: the fan-out multiplicity IS the answer
+			if (!AIAggregateIgnoresDuplicates(ae)) {
+				return false; // e.g. count(*)/sum, or max(x, n): the fan-out multiplicity IS the answer
 			}
 			for (auto &c : ae.GetChildren()) {
 				AddColumnRefs(*c, needed);
@@ -924,6 +1164,415 @@ bool AIJoinRewrite::TrySemiConvertForConsumer(LogicalOperator &consumer) {
 		}
 	}
 	return true;
+}
+
+// The same consumer over a SEMANTIC join. A factor graph cannot become a SEMI join (its sides are compared by the
+// model, not by a key), but it has the same lever: a side consumed existentially completes each member at its
+// first confirmed tuple. A duplicate-insensitive consumer that reads only side S sees the SET of S's rows that
+// have a surviving tuple, which is exactly what the existential graph emits (>= 1 tuple per such row, none for
+// the others); how many partners each row has, and which, reaches nothing above. So the side is tagged, as
+// TryMarkExistential tags it under a MARK join, and `SELECT DISTINCT a.x FROM a, c WHERE ai_filter(a.x, c.y)`
+// asks what `... WHERE EXISTS (SELECT 1 FROM c WHERE ai_filter(a.x, c.y))` asks instead of every pair.
+//! Follows `needed`, the columns read above `cur`, down a chain of operators that decide each row from its own
+//! values (projections, filters, regions), turning it into what is read below each of them: the walk of
+//! TrySemiConvertForConsumer. Returns the operator the chain ends at (one with no child, or several), or null
+//! where the chain holds another operator or a draw, which sees every duplicate.
+static LogicalOperator *FollowNeededDown(LogicalOperator *cur, BindingSet &needed) {
+	while (cur->children.size() == 1) {
+		if (AIOperatorHasVolatileNonAI(*cur)) {
+			return nullptr;
+		}
+		if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto &proj = cur->Cast<LogicalProjection>();
+			BindingSet below;
+			for (idx_t i = 0; i < proj.expressions.size(); i++) {
+				if (needed.Contains(ColumnBinding(proj.table_index, ProjectionIndex(i)))) {
+					AddColumnRefs(*proj.expressions[i], below);
+				}
+			}
+			needed = std::move(below);
+		} else if (LogicalAIRegion::TryCast(*cur)) {
+			auto &region = *LogicalAIRegion::TryCast(*cur);
+			needed.Remove(ColumnBinding(region.region_index, ProjectionIndex(0)));
+			for (auto &e : region.expressions) {
+				AddColumnRefs(*e, needed); // the region evaluates its call whoever reads it
+			}
+		} else if (cur->type == LogicalOperatorType::LOGICAL_FILTER) {
+			for (auto &e : cur->expressions) {
+				AddColumnRefs(*e, needed);
+			}
+		} else {
+			return nullptr;
+		}
+		cur = cur->children[0].get();
+	}
+	return cur;
+}
+
+//! Tags the side of `graph` that holds every column in `needed` existential; false when they come from two
+//! sides or more (every surviving pair is then part of what is read), or from none.
+static bool MarkExistentialSide(LogicalAIFactorGraph &graph, BindingSet &needed) {
+	if (graph.existential_side != DConstants::INVALID_INDEX || graph.limit >= 0) {
+		return false;
+	}
+	needed.Remove(ColumnBinding(graph.result_index, ProjectionIndex(0))); // the graph's constant-true column
+	if (needed.Empty()) {
+		return false; // nothing read from any side (DISTINCT over a constant): not this rule's case
+	}
+	for (idx_t s = 0; s < graph.children.size(); s++) {
+		if (AllContainedIn(needed.v, graph.children[s]->GetColumnBindings())) {
+			graph.existential_side = s;
+			return true;
+		}
+	}
+	return false;
+}
+
+void AIJoinRewrite::TryMarkExistentialForConsumer(LogicalOperator &consumer) {
+	BindingSet needed;
+	bool saw_ai = false;
+	if (consumer.children.size() != 1 || !ConsumerIsDuplicateInsensitive(consumer, needed, saw_ai) || needed.Empty()) {
+		return;
+	}
+	if (AIOperatorHasVolatileNonAI(consumer)) {
+		return; // DISTINCT id, nextval(): each duplicate draws, so the fan-out is the result
+	}
+	auto *bottom = FollowNeededDown(consumer.children[0].get(), needed);
+	auto *graph = bottom ? LogicalAIFactorGraph::TryCast(*bottom) : nullptr;
+	if (graph) {
+		MarkExistentialSide(*graph, needed);
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Aggregates over a factor graph: weigh each distinct tuple instead of reading every copy of it
+//===--------------------------------------------------------------------===//
+// The graph keeps one representative per distinct row of a side and how often it occurs; its source used to hand
+// every surviving tuple to its consumer once per copy (the product of its members' counts). An aggregate does not
+// need the copies, only how many there are. So for a consumer that can do without them the graph emits each
+// distinct tuple ONCE (LogicalAIFactorGraph::emit_distinct). Where an aggregate counts copies (count, sum, avg),
+// the multiplicity is added as a column (emit_weights), routed up to it, and the aggregate replaced in place by
+// its weighted form (ai_weighted_aggregates.hpp): the same aggregate, state and result type, adding a row `weight`
+// times in one step. One aggregate with no such form (list, string_agg, median ...) keeps the expanded rows for
+// the whole operator.
+
+namespace {
+//! What an aggregate needs from a graph that emits each distinct tuple once.
+enum class AIWeightUse : uint8_t {
+	NONE,     //! the copies of a row cannot change it (DISTINCT, min, max, any_value ...): nothing to do
+	WEIGHTED, //! count, sum, avg: reads the multiplicity
+	EXPANDED  //! anything else: it has to see every copy
+};
+} // namespace
+
+static AIWeightUse ClassifyAggregate(const BoundAggregateExpression &ae) {
+	if (AIAggregateIgnoresCopies(ae)) {
+		return AIWeightUse::NONE;
+	}
+	return AICanWeighAggregate(ae) ? AIWeightUse::WEIGHTED : AIWeightUse::EXPANDED;
+}
+
+//! Can `consumer` (a plain DISTINCT or an aggregate) do without the copies of its input rows? `uses` gets one
+//! entry per aggregate, `weighs` whether one of them counts the copies.
+static bool ClassifyConsumer(LogicalOperator &consumer, vector<AIWeightUse> &uses, bool &weighs) {
+	if (consumer.children.size() != 1) {
+		return false;
+	}
+	if (consumer.type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		if (consumer.Cast<LogicalDistinct>().distinct_type != DistinctType::DISTINCT) {
+			return false; // DISTINCT ON picks one row per key
+		}
+	} else if (consumer.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		for (auto &e : consumer.expressions) {
+			if (e->GetExpressionType() != ExpressionType::BOUND_AGGREGATE) {
+				return false;
+			}
+			const auto use = ClassifyAggregate(e->Cast<BoundAggregateExpression>());
+			if (use == AIWeightUse::EXPANDED) {
+				return false;
+			}
+			weighs = weighs || use != AIWeightUse::NONE;
+			uses.push_back(use);
+		}
+	} else {
+		return false;
+	}
+	return !AIOperatorHasVolatileNonAI(consumer); // a draw per row: every copy is a row of its own
+}
+
+//! The operators between a consumer and what it reads, top down, as long as each decides a row from the row's own
+//! values, so that all copies of a tuple fare alike: projections, filters and, where `regions`, regions. Returns
+//! the operator the chain ends at; null where it holds anything else (a LIMIT, a join, a window want the rows)
+//! or a draw.
+static LogicalOperator *RowWiseChain(LogicalOperator *cur, vector<LogicalOperator *> &chain, bool regions = true) {
+	while (cur->children.size() == 1) {
+		if (AIOperatorHasVolatileNonAI(*cur)) {
+			return nullptr;
+		}
+		if (cur->type != LogicalOperatorType::LOGICAL_PROJECTION && cur->type != LogicalOperatorType::LOGICAL_FILTER &&
+		    !(regions && LogicalAIRegion::TryCast(*cur))) {
+			return nullptr;
+		}
+		chain.push_back(cur);
+		cur = cur->children[0].get();
+	}
+	return cur;
+}
+
+//! Routes the weight column up `chain` (top down, as RowWiseChain collects it) from the binding it has below the
+//! chain's last operator, and returns its binding above the first. A projection gets a passthrough column; a
+//! region passes its child's columns on; a filter does too unless it selects columns by POSITION, and the region
+//! below it has just moved its own result column one place to the right. `child_out_before` holds, per operator,
+//! its child's columns before the weight was added below.
+static ColumnBinding RouteWeightUp(const vector<LogicalOperator *> &chain,
+                                   const vector<vector<ColumnBinding>> &child_out_before, ColumnBinding weight) {
+	for (idx_t i = chain.size(); i-- > 0;) {
+		auto &op = *chain[i];
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto &proj = op.Cast<LogicalProjection>();
+			proj.expressions.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, weight));
+			weight = ColumnBinding(proj.table_index, ProjectionIndex(proj.expressions.size() - 1));
+		} else if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+			auto &map = op.Cast<LogicalFilter>().projection_map;
+			if (!map.empty()) {
+				const auto child_out = op.children[0]->GetColumnBindings();
+				PositionalMapSnapshot::RemapByIdentity(map, child_out_before[i], child_out);
+				const auto at = std::find(child_out.begin(), child_out.end(), weight);
+				D_ASSERT(at != child_out.end());
+				map.emplace_back(NumericCast<idx_t>(at - child_out.begin()));
+			}
+		}
+		op.ResolveOperatorTypes();
+	}
+	return weight;
+}
+
+static vector<vector<ColumnBinding>> ChildColumns(const vector<LogicalOperator *> &chain) {
+	vector<vector<ColumnBinding>> out;
+	for (auto *op : chain) {
+		out.push_back(op->children[0]->GetColumnBindings());
+	}
+	return out;
+}
+
+//! Replaces the aggregates of `consumer` that count copies by their weighted forms over `weight`.
+static void WeighAggregates(ClientContext &context, LogicalOperator &consumer, const vector<AIWeightUse> &uses,
+                            ColumnBinding weight) {
+	for (idx_t i = 0; i < consumer.expressions.size(); i++) {
+		if (uses[i] != AIWeightUse::WEIGHTED) {
+			continue;
+		}
+		auto &old = consumer.expressions[i]->Cast<BoundAggregateExpression>();
+		consumer.expressions[i] =
+		    AIWeighAggregate(context, old, make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, weight));
+	}
+	consumer.ResolveOperatorTypes();
+}
+
+void AIJoinRewrite::TryWeighConsumer(LogicalOperator &consumer) {
+	vector<AIWeightUse> uses;
+	bool weighs = false;
+	if (!ClassifyConsumer(consumer, uses, weighs)) {
+		return;
+	}
+	vector<LogicalOperator *> chain;
+	auto *bottom = RowWiseChain(consumer.children[0].get(), chain);
+	auto *graph = bottom ? LogicalAIFactorGraph::TryCast(*bottom) : nullptr;
+	if (!graph || graph->emit_distinct || graph->limit >= 0) {
+		return;
+	}
+	graph->emit_distinct = true;
+	if (!weighs) {
+		// A DISTINCT, or aggregates that ignore copies: one row per distinct tuple is all there is to it. Nothing
+		// may be added to the columns on the way: a DISTINCT passes its child's columns on, so one more column
+		// under it would be one more column in its result (and one more to tell rows apart by).
+		return;
+	}
+	// the weight column joins the graph's output and is routed up
+	const auto child_out_before = ChildColumns(chain);
+	graph->emit_weights = true;
+	graph->ResolveOperatorTypes();
+	const auto weight = RouteWeightUp(chain, child_out_before, ColumnBinding(graph->result_index, ProjectionIndex(1)));
+	WeighAggregates(optimizer.context, consumer, uses, weight);
+}
+
+//===--------------------------------------------------------------------===//
+// Several consumers of one graph: the readers of a shared join output
+//===--------------------------------------------------------------------===//
+// `count(*), count(DISTINCT a.x)` has two consumers. DuckDB computes the join once, into a materialized CTE (it
+// names it __aggregate_cte_N), and gives each aggregate a reader: a grouping on x for the DISTINCT one, a plain
+// aggregate for the other. A graph under that CTE has no consumer above it that the rules above could read, so it
+// asked every pair and wrote every copy of every surviving tuple into the CTE, whatever the readers did with them.
+// Here the readers are read together, and the graph gets what ALL of them can live with:
+//   - each reads the set of its input rows (DISTINCT, min, max ...) and all of them read one side: that side is
+//     existential, as for one such consumer, and each of its members stops at its first confirmed tuple;
+//   - each ignores copies: one row per distinct tuple;
+//   - one counts copies (count, sum, avg): the multiplicity becomes one more column of the CTE, every reader's
+//     scan gains it, and the counting readers' aggregates take it;
+//   - one wants the rows themselves (list, a window, a join, the query's own output): nothing changes.
+// The same holds for a CTE the query declares MATERIALIZED when AI CTEs are not inlined.
+
+namespace {
+//! One reader of the CTE: its scan, the consumer of the scan's rows and the row-wise operators between them.
+struct AICTEReader {
+	LogicalCTERef *ref = nullptr;
+	LogicalOperator *consumer = nullptr;
+	vector<LogicalOperator *> chain; //! top down: the consumer's child first, the scan's parent last
+	vector<AIWeightUse> uses;
+	bool weighs = false;
+};
+} // namespace
+
+//! Every path from `op` down to a scan of the CTE `cte_index`.
+static void CollectCTEScans(LogicalOperator &op, TableIndex cte_index, vector<LogicalOperator *> &path,
+                            vector<vector<LogicalOperator *>> &found) {
+	path.push_back(&op);
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF && op.Cast<LogicalCTERef>().cte_index == cte_index) {
+		found.push_back(path);
+	}
+	for (auto &child : op.children) {
+		CollectCTEScans(*child, cte_index, path, found);
+	}
+	path.pop_back();
+}
+
+void AIJoinRewrite::TryWeighCTEReaders(LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_MATERIALIZED_CTE || op.children.size() != 2) {
+		return;
+	}
+	auto &cte = op.Cast<LogicalMaterializedCTE>();
+	// the definition: row-wise operators over a graph nothing has claimed yet
+	vector<LogicalOperator *> def_chain;
+	auto *def_bottom = RowWiseChain(op.children[0].get(), def_chain);
+	auto *graph = def_bottom ? LogicalAIFactorGraph::TryCast(*def_bottom) : nullptr;
+	if (!graph || graph->emit_distinct || graph->limit >= 0 || graph->existential_side != DConstants::INVALID_INDEX) {
+		return;
+	}
+	// the readers: each scan's rows must reach an aggregate or a DISTINCT through row-wise operators only
+	vector<LogicalOperator *> path;
+	vector<vector<LogicalOperator *>> scans;
+	CollectCTEScans(*op.children[1], cte.table_index, path, scans);
+	if (scans.empty()) {
+		return;
+	}
+	vector<AICTEReader> readers;
+	bool any_weighs = false;
+	for (auto &scan_path : scans) {
+		AICTEReader reader;
+		reader.ref = &scan_path.back()->Cast<LogicalCTERef>();
+		idx_t at = scan_path.size() - 1;
+		while (at > 0) {
+			auto &parent = *scan_path[at - 1];
+			if (parent.type != LogicalOperatorType::LOGICAL_PROJECTION &&
+			    parent.type != LogicalOperatorType::LOGICAL_FILTER) {
+				break;
+			}
+			if (AIOperatorHasVolatileNonAI(parent)) {
+				return;
+			}
+			reader.chain.insert(reader.chain.begin(), &parent);
+			at--;
+		}
+		if (at == 0) {
+			return; // the scan's rows are the query's own output
+		}
+		reader.consumer = scan_path[at - 1];
+		if (!ClassifyConsumer(*reader.consumer, reader.uses, reader.weighs)) {
+			return;
+		}
+		any_weighs = any_weighs || reader.weighs;
+		readers.push_back(std::move(reader));
+	}
+	// One side for all of them? Each reader has to read the SET of its rows (the stricter test of the SEMI
+	// conversion: an existential side hands over some surviving tuple per member, not each of them once), and what
+	// they read, followed down through the CTE's columns into the definition, has to come from that side alone.
+	{
+		const auto ref_width = readers[0].ref->chunk_types.size();
+		vector<bool> column_read(ref_width, false);
+		bool sets_only = true;
+		for (auto &reader : readers) {
+			BindingSet needed;
+			bool saw_ai = false;
+			if (!ConsumerIsDuplicateInsensitive(*reader.consumer, needed, saw_ai) || needed.Empty()) {
+				sets_only = false;
+				break;
+			}
+			auto *bottom = FollowNeededDown(reader.consumer->children[0].get(), needed);
+			if (bottom != reader.ref) {
+				sets_only = false;
+				break;
+			}
+			for (auto &binding : needed.v) {
+				if (binding.table_index != reader.ref->table_index || binding.column_index.GetIndex() >= ref_width) {
+					sets_only = false;
+					break;
+				}
+				column_read[binding.column_index.GetIndex()] = true;
+			}
+		}
+		const auto def_out = op.children[0]->GetColumnBindings();
+		if (sets_only && def_out.size() == ref_width) {
+			BindingSet needed;
+			for (idx_t i = 0; i < ref_width; i++) {
+				if (column_read[i]) {
+					needed.Add(def_out[i]);
+				}
+			}
+			if (FollowNeededDown(op.children[0].get(), needed) == graph && MarkExistentialSide(*graph, needed)) {
+				return;
+			}
+		}
+	}
+	if (!any_weighs) {
+		graph->emit_distinct = true; // every reader ignores copies: nothing is added to anyone's columns
+		return;
+	}
+	// The multiplicity becomes the CTE's last column. That needs the definition to end in it: a region in the
+	// chain puts its own result column behind its child's, and the readers address the CTE's columns by position.
+	// And no reader may pass the new column on as part of its result: a DISTINCT with no projection below it would.
+	for (auto *def_op : def_chain) {
+		if (LogicalAIRegion::TryCast(*def_op)) {
+			return;
+		}
+	}
+	const auto def_width = op.children[0]->GetColumnBindings().size();
+	for (auto &reader : readers) {
+		if (reader.ref->chunk_types.size() != def_width) {
+			return;
+		}
+		bool projected = false;
+		for (auto *chain_op : reader.chain) {
+			projected = projected || chain_op->type == LogicalOperatorType::LOGICAL_PROJECTION;
+		}
+		if (reader.consumer->type == LogicalOperatorType::LOGICAL_DISTINCT && !projected) {
+			return;
+		}
+	}
+	const auto def_before = ChildColumns(def_chain);
+	graph->emit_distinct = true;
+	graph->emit_weights = true;
+	graph->ResolveOperatorTypes();
+	const auto def_weight =
+	    RouteWeightUp(def_chain, def_before, ColumnBinding(graph->result_index, ProjectionIndex(1)));
+	D_ASSERT(op.children[0]->GetColumnBindings().back() == def_weight);
+	(void)def_weight;
+	cte.column_count++;
+	for (auto &reader : readers) {
+		const auto before = ChildColumns(reader.chain);
+		reader.ref->chunk_types.push_back(LogicalType::BIGINT);
+		reader.ref->bound_columns.push_back(Identifier("__ai_multiplicity"));
+		reader.ref->ResolveOperatorTypes();
+		const ColumnBinding scan_weight(reader.ref->table_index, ProjectionIndex(def_width));
+		if (!reader.weighs) {
+			for (idx_t i = reader.chain.size(); i-- > 0;) {
+				reader.chain[i]->ResolveOperatorTypes(); // a filter passes the new column on; the consumer ignores it
+			}
+			reader.consumer->ResolveOperatorTypes();
+			continue;
+		}
+		const auto weight = RouteWeightUp(reader.chain, before, scan_weight);
+		WeighAggregates(optimizer.context, *reader.consumer, reader.uses, weight);
+	}
 }
 
 void AIJoinRewrite::SemiConvertSweep(LogicalOperator &op) {

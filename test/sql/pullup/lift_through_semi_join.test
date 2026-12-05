@@ -33,7 +33,7 @@ CREATE TABLE r_in AS
 SELECT nm FROM t WHERE ai_filter('[p=50] ok? '||nm) AND id IN (SELECT id FROM attr WHERE cls = 7);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 
@@ -55,7 +55,7 @@ SELECT nm FROM t WHERE ai_filter('[p=50] ok? '||nm)
   AND EXISTS (SELECT 1 FROM attr a WHERE a.id = t.id AND a.cls = 7);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 
@@ -71,7 +71,7 @@ CREATE TABLE r_not_in AS
 SELECT nm FROM t WHERE ai_filter('[p=50] ok? '||nm) AND id NOT IN (SELECT id FROM attr WHERE cls = 7);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 190
 
@@ -123,7 +123,7 @@ CREATE TABLE r_in_spec AS
 SELECT nm FROM t WHERE ai_filter('[p=50] ok? '||nm) AND id IN (SELECT id FROM attr WHERE cls = 7);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT <= 200 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 200 FROM ai_usage();
 ----
 true
 

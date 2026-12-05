@@ -32,7 +32,7 @@ WITH extracted AS (
 SELECT s.id, e.name FROM sel s JOIN extracted e ON e.kid = s.id WHERE s.id IN (1, 50);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 2
 
@@ -54,7 +54,7 @@ WITH extracted AS (
 SELECT s.id, e.name FROM sel s JOIN extracted e ON e.kid = s.id WHERE s.id IN (1, 50);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 100
 
@@ -92,7 +92,7 @@ WHERE b.shelf = 3 AND ai_filter('[p=50] positive? ' || r.text);
 
 # 10 books on shelf 3 -> at most 10 review prompts, not 100
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT <= 10 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 10 FROM ai_usage();
 ----
 true
 

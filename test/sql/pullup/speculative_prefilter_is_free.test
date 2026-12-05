@@ -1,0 +1,109 @@
+# name: test/sql/pullup/speculative_prefilter_is_free.test
+# description: the pre-filter a pulled-up predicate leaves at its leaf makes no model call and no embedding request
+# group: [pullup]
+
+#              (it only drops rows whose verdict the cache already holds as false; it used to start the node's
+#              embedding prefetch all the same, for features nothing read)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# a: 10 rows; b: 10 join partners per row of a
+statement ok
+CREATE TABLE a AS SELECT i AS k, 'item ' || i AS x, 'label ' || (i % 4) AS y FROM range(10) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT i % 10 AS bid, i AS id FROM range(100) r(i);
+
+# ---- one predicate lifted above the join: its copy stays at the leaf
+query II
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.k = b.bid WHERE ai_filter('[p=50] keep? ' || a.x);
+----
+physical_plan	<REGEX>:(?s).*speculative_ai_function_with_embed.*
+
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_one AS SELECT a.k, b.id FROM a JOIN b ON a.k = b.bid WHERE ai_filter('[p=50] keep? ' || a.x);
+
+# ten distinct inputs, ten model calls, and nothing sent to the embedding endpoint (a lone predicate has
+# no order to plan, so the region embeds nothing either)
+query II
+SELECT sum(llm_calls)::BIGINT, sum(embed_calls)::BIGINT FROM ai_usage();
+----
+10	0
+
+# the copy changes no answer: the same rows with it switched off
+statement ok
+SET ai_speculative = false;
+
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE ref_one AS SELECT a.k, b.id FROM a JOIN b ON a.k = b.bid WHERE ai_filter('[p=50] keep? ' || a.x);
+
+query II
+SELECT sum(llm_calls)::BIGINT, sum(embed_calls)::BIGINT FROM ai_usage();
+----
+10	0
+
+statement ok
+RESET ai_speculative;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_one EXCEPT SELECT * FROM ref_one) UNION ALL (SELECT * FROM ref_one EXCEPT SELECT * FROM got_one));
+----
+0
+
+# ---- two predicates lifted together: the region above orders them and embeds its inputs for that; the copy adds
+# nothing, so the same number of inputs is embedded with the copy and without it (embed_tokens counts the inputs
+# sent to the embedding endpoint; how many requests carry them depends on how the rows arrive)
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE got_two AS SELECT a.k, b.id FROM a JOIN b ON a.k = b.bid
+WHERE ai_filter('[p=50] first? ' || a.x) AND ai_filter('[p=50] second? ' || a.y);
+
+statement ok
+CREATE TABLE embeds_with AS SELECT sum(embed_tokens)::BIGINT AS n FROM ai_usage();
+
+statement ok
+SET ai_speculative = false;
+
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE ref_two AS SELECT a.k, b.id FROM a JOIN b ON a.k = b.bid
+WHERE ai_filter('[p=50] first? ' || a.x) AND ai_filter('[p=50] second? ' || a.y);
+
+statement ok
+CREATE TABLE embeds_without AS SELECT sum(embed_tokens)::BIGINT AS n FROM ai_usage();
+
+statement ok
+RESET ai_speculative;
+
+query II
+SELECT (SELECT n FROM embeds_with) = (SELECT n FROM embeds_without), (SELECT n FROM embeds_without) > 0;
+----
+true	true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_two EXCEPT SELECT * FROM ref_two) UNION ALL (SELECT * FROM ref_two EXCEPT SELECT * FROM got_two));
+----
+0
+
+statement ok
+CALL ai_mock_stop();

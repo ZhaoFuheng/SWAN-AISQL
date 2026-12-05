@@ -41,10 +41,26 @@ private:
 	//! expressions are inlined into the call; consumers are rebound through the projection). No-op otherwise.
 	void TryPushBelowJoin(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> &root);
 	//! Filter(#region) over a folded region over a chain of cross products and INNER equi-joins -> one factor
-	//! graph over the chain's base sides; the joins' equalities become exact (call-free) edges. `root` is the
-	//! plan root, for the positional maps of operators above the replaced filter. False leaves `op` untouched.
+	//! graph over the chain's base sides; the joins' equalities become exact (call-free) edges. Under an
+	//! aggregate, a DISTINCT or a MARK join the chain may also hold plain predicates between two sides (a
+	//! filter of them, a join condition that is no equality): they become the graph's pair filters. `root` is
+	//! the plan root, for the consumer above and for the positional maps of operators above the replaced
+	//! filter. False leaves `op` untouched.
 	bool TryFactorGraph(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> &root);
 	void TryMarkExistential(LogicalOperator &op);
+	//! The duplicate-insensitive consumer of SemiConvertSweep above a FACTOR GRAPH: when everything it reads comes
+	//! from one side of the graph, that side is tagged existential (each of its members stops at its first
+	//! confirmed tuple), as a MARK join tags it. Called on the way up, once the graphs below `consumer` exist.
+	void TryMarkExistentialForConsumer(LogicalOperator &consumer);
+	//! An aggregate (or a plain DISTINCT) above a factor graph, through projections, filters and regions: the
+	//! graph emits each distinct surviving tuple once, and where count / sum / avg read the copies, with its
+	//! multiplicity as a column that their weighted forms take (ai_weighted_aggregates.hpp). Declined as a whole
+	//! when one aggregate needs every copy and has no weighted form.
+	void TryWeighConsumer(LogicalOperator &consumer);
+	//! The same for a graph that feeds a materialized CTE, where the consumers are the CTE's readers (DuckDB
+	//! plans `count(*), count(DISTINCT x)` that way): the graph gets what all of them can live with, an
+	//! existential side, one row per distinct tuple, or the multiplicity as one more column of the CTE.
+	void TryWeighCTEReaders(LogicalOperator &op);
 	//! Depth-first sweep for duplicate-insensitive consumers (DISTINCT / min/max/DISTINCT-agg GROUP BY) whose
 	//! whole input derives from ONE side of an INNER join below: converts the join to (RIGHT_)SEMI so the
 	//! fan-out is never produced and the expand disappears (each kept-side row flows exactly once).

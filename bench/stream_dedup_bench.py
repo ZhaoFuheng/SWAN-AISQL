@@ -14,7 +14,7 @@ Two shapes where the AI fires IN the dedup (genuine fan-out above the join):
                   overlap-only: SAME calls + identical rows, but the FIRST wave fires after ~WAVE distinct
                   keys (first_wave_at_rows << full), proving the overlap deterministically.
 
-blocking vs streaming on the same build. Metrics: chat_calls = llm_calls - embed_calls via ai_usage(); the
+blocking vs streaming on the same build. Metrics: chat_calls = llm_calls via ai_usage(); the
 [stream-dedup] AI_DEDUP_DEBUG stderr line gives distinct / rows / waves / first_wave_at_rows / floor /
 min_full_wave / last_flush. Correctness per shape: node_limit -> res subset of full AND n == min(k, full_passing);
 scalar_nolimit -> streaming rows == blocking rows (identical). PLUS the Stage-1 two-currency FLOOR INVARIANT
@@ -205,7 +205,7 @@ def run(body, k, cfg_env, full_n, oh):
     sig = next(r for r in rows if "sig" in r)["sig"]
     dbg = parse_dbg(stderr)
     ok = unsound == 0 and (n == min(k, full_n) if k >= 0 else n == full_n)
-    return {"n": n, "calls": int(u["llm"]) - int(u["emb"]), "lat": max(0.0, wall - oh), "ok": ok, "sig": sig,
+    return {"n": n, "calls": int(u["llm"]), "lat": max(0.0, wall - oh), "ok": ok, "sig": sig,
             "dbg": dbg}
 
 

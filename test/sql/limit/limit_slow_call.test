@@ -1,0 +1,220 @@
+# name: test/sql/limit/limit_slow_call.test
+# description: A LIMIT served by row: a call that is out for long counts as a passer for a bounded time, and the margin allows half a standard deviation of luck
+# group: [limit]
+
+#              (two rules of the gate that holds a row back while the calls in flight are expected to bring the
+#              passers still missing.
+#              1. A SLOW CALL COUNTS AS A PASSER. A model that reasons before it answers reasons longer before
+#              it affirms, so the row that completes a LIMIT is often the slow call in flight, and every row
+#              sent while it is out is asked for nothing. A call that has been running for more than 1.5 and
+#              at most 2.5 times the median response time of the answers so far has its rows taken off the
+#              rows missing; with nothing missing beyond them, the rows after it wait. The upper bound matters
+#              where slow answers are common for other reasons (a cache that answers most calls at once, long
+#              inputs, a stalled call): without it the pool would stay shut for as long as the slow call takes.
+#              The rule is for a plain ai_filter only: a negated or wrapped call passes on another answer.
+#              2. LUCK. With m rows missing the gate wants m x (1 + 0.5 / sqrt(m)) passers expected in flight
+#              once ten answers are in: 1.5 for the last row. With a weight of 1 it wanted 2.
+#              The table: 60 rows on 4 slots, LIMIT 2, rows 8 and 9 pass and no other. Every answer takes the
+#              same time except row 9's, so the answers land in rounds: rows 0-3, 4-7, then 8, 10 and 11, with
+#              row 9 still out. What happens then is counted below. The counts rest on answer times of 800 ms
+#              with gaps of 200 ms and more between the answers that decide them; where a late answer could
+#              move a count by a row, a range is asserted that still tells the rule from its absence. (At half
+#              these times a loaded macOS CI runner sent a row too late and counted 15 for 16.))
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=1;
+
+statement ok
+SET ai_concurrency = 4;
+
+statement ok
+CREATE TABLE t AS SELECT i AS id, 'row ' || lpad(i::VARCHAR, 4, '0') AS x FROM range(60) r(i);
+
+# every text twice: one call serves two rows
+statement ok
+CREATE TABLE t2 AS SELECT i AS id, 'row ' || lpad((i // 2)::VARCHAR, 4, '0') AS x, i // 2 AS k FROM range(120) r(i);
+
+# sixteen rows: the whole input is in before the first answer
+statement ok
+CREATE TABLE t16 AS SELECT * FROM t WHERE id < 16;
+
+# the plan: one predicate under a LIMIT, served by row
+query II
+EXPLAIN SELECT id FROM t WHERE ai_filter('[p=50] plan? ' || x) LIMIT 2;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 2.*Limit Served: by row.*
+
+# ---------------------------------------------------------------------------------------------------------
+# 1. the slow call is the passer, and lands inside the bound
+# ---------------------------------------------------------------------------------------------------------
+# Answers take 800 ms, row 9's 1,840 ms (2.3 times). Rows 8-11 go out at 1,600 ms; at 2,400 ms row 8 passes, rows
+# 10 and 11 fail and rows 12-14 take their slots (one passer missing, a tenth of a passer expected of row 9).
+# When those three fail at 3,200 ms, row 9 has been out for 1,600 ms, twice the median: it counts as the passer
+# missing and rows 15-17 wait. It lands at 3,440 ms and passes: 15 calls. Without the rule rows 15-17 go out at
+# 3,200 ms: 18.
+statement ok
+SELECT ai_usage_reset(), ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query I
+SELECT id FROM t
+WHERE ai_filter('[sleep=' || (CASE WHEN id = 9 THEN 1840 ELSE 800 END)::VARCHAR || '] [p=' ||
+                (CASE WHEN id IN (8, 9) THEN 100 ELSE 0 END)::VARCHAR || '] slow passer? ' || x)
+LIMIT 2;
+----
+8
+9
+
+query I
+SELECT sum(llm_calls) BETWEEN 15 AND 17 FROM ai_usage();
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# 2. the bound: a call out for longer than 2.5 medians no longer holds the rows after it
+# ---------------------------------------------------------------------------------------------------------
+# Row 9 takes 2,600 ms (3.25 times). At 3,200 ms it counts as the passer and rows 15-17 wait, as above. At
+# 3,600 ms it has been out for 2.5 medians and stops counting: the region looks again, though no answer has
+# landed (nothing else is in flight), and rows 15-17 go out. Row 9 lands at 4,200 ms: 18 calls. Without the
+# bound the region would wait for row 9 itself (15 calls, and for a stalled call a wait of its length); without
+# the rule rows 15-17 go out at 3,200 ms and rows 18-20 at 4,000 ms (21).
+statement ok
+SELECT ai_usage_reset(), ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query I
+SELECT id FROM t
+WHERE ai_filter('[sleep=' || (CASE WHEN id = 9 THEN 2600 ELSE 800 END)::VARCHAR || '] [p=' ||
+                (CASE WHEN id IN (8, 9) THEN 100 ELSE 0 END)::VARCHAR || '] very slow passer? ' || x)
+LIMIT 2;
+----
+8
+9
+
+query I
+SELECT sum(llm_calls) BETWEEN 16 AND 20 FROM ai_usage();
+----
+true
+
+# the same with the whole input in before the first answer (sixteen rows): the hold and its end happen while
+# the region finishes, not while it takes input. One row is left to send when row 9 stops counting: 16 calls
+# (15 if the region waited for row 9 itself). The count is exact, so that row has to go out before row 9
+# lands: row 9 takes 5,000 ms here, three seconds past the end of its bound.
+statement ok
+SELECT ai_usage_reset(), ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query I
+SELECT id FROM t16
+WHERE ai_filter('[sleep=' || (CASE WHEN id = 9 THEN 5000 ELSE 800 END)::VARCHAR || '] [p=' ||
+                (CASE WHEN id IN (8, 9) THEN 100 ELSE 0 END)::VARCHAR || '] very slow passer, short input? ' || x)
+LIMIT 2;
+----
+8
+9
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+16
+
+# ---------------------------------------------------------------------------------------------------------
+# 3. the rule is for a plain ai_filter: a negated or a wrapped call is not held on
+# ---------------------------------------------------------------------------------------------------------
+# NOT ai_filter(x): the rows that pass are the ones the model answers false for, so a slow answer says nothing
+# for the row. Row 9 answers false after 1,960 ms (2.45 times): rows 15-17 go out at 3,200 ms as if no call were
+# slow: 18 calls (15 if the slow call counted).
+statement ok
+SELECT ai_usage_reset(), ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query I
+SELECT id FROM t
+WHERE NOT ai_filter('[sleep=' || (CASE WHEN id = 9 THEN 1960 ELSE 800 END)::VARCHAR || '] [p=' ||
+                    (CASE WHEN id IN (8, 9) THEN 0 ELSE 100 END)::VARCHAR || '] negated? ' || x)
+LIMIT 2;
+----
+8
+9
+
+query I
+SELECT sum(llm_calls) BETWEEN 17 AND 18 FROM ai_usage();
+----
+true
+
+# coalesce(ai_filter(x), false): a wrapper decides, and the rule keeps out of it
+statement ok
+SELECT ai_usage_reset(), ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query I
+SELECT id FROM t
+WHERE coalesce(ai_filter('[sleep=' || (CASE WHEN id = 9 THEN 1960 ELSE 800 END)::VARCHAR || '] [p=' ||
+                         (CASE WHEN id IN (8, 9) THEN 100 ELSE 0 END)::VARCHAR || '] wrapped? ' || x), false)
+LIMIT 2;
+----
+8
+9
+
+query I
+SELECT sum(llm_calls) BETWEEN 17 AND 18 FROM ai_usage();
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# 4. a slow call that serves two rows counts for two
+# ---------------------------------------------------------------------------------------------------------
+# Every text stands twice, LIMIT 4: the texts of rows 16-17 and 18-19 pass. When the first has passed (two rows)
+# two rows are missing, and the slow call serves both: nothing is missing beyond it and the calls after it
+# wait: 15 calls. Counted as one row it would leave one row missing with nothing expected in flight, and the
+# next three calls would go out (18).
+statement ok
+SELECT ai_usage_reset(), ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query I
+SELECT id FROM t2
+WHERE ai_filter('[sleep=' || (CASE WHEN k = 9 THEN 1840 ELSE 800 END)::VARCHAR || '] [p=' ||
+                (CASE WHEN k IN (8, 9) THEN 100 ELSE 0 END)::VARCHAR || '] two rows a call? ' || x)
+LIMIT 4;
+----
+16
+17
+18
+19
+
+query I
+SELECT sum(llm_calls) BETWEEN 15 AND 17 FROM ai_usage();
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# 5. luck: 1.5 passers expected in flight for the last row missing
+# ---------------------------------------------------------------------------------------------------------
+# Every call is taken to pass with 0.6 ([sel=60]). Rows 0-7 answer in 800 ms; of the third round row 8
+# answers first (400 ms, a pass), rows 10 and 11 next (700 ms, fails) and row 9 last (1,000 ms, a pass; under 1.5
+# medians, so it never counts as slow). When row 8 has passed one row is missing and three calls are out: 1.8
+# expected, enough for 1 x 1.5. When row 10 has failed two are out (1.2): row 12 goes out (1.8). When row 11 has
+# failed, row 13 goes out the same way: 14 calls. With no luck term the gate wants 1 and one call fewer is
+# out (13); with a weight of 1 it wants 2 and the pool stays full (15).
+statement ok
+SELECT ai_usage_reset(), ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query I
+SELECT id FROM t
+WHERE ai_filter('[sleep=' || (CASE WHEN id < 8 THEN 800 WHEN id = 8 THEN 400 WHEN id = 9 THEN 1000 ELSE 700 END)::VARCHAR ||
+                '] [sel=60] [p=' || (CASE WHEN id IN (8, 9) THEN 100 ELSE 0 END)::VARCHAR || '] luck? ' || x)
+LIMIT 2;
+----
+8
+9
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+14
+
+statement ok
+RESET ai_concurrency;
+
+statement ok
+RESET threads;
