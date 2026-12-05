@@ -239,7 +239,10 @@ each row goes into a fresh state, and that state is combined into the group's `w
 DuckDB's eager aggregation uses for a join's multiplicity. State, arithmetic and result type are
 therefore the plain aggregate's: a DECIMAL sum stays exact, an average divides as it always does, and a
 state DuckDB hands to an operator above (the finest grouping of a ROLLUP, an aggregate it placed below
-a relational join) is still that aggregate's state. `count`, `sum` and `avg` of every type they accept,
+a relational join) is still that aggregate's state. One input is read wider: DuckDB adds up a value it
+stores in 16 bits (a SMALLINT, a DECIMAL of up to four digits) in 64 bits, enough for any number of
+rows and not for every multiplicity, so a sum or an average over one takes it as a BIGINT or as a
+DECIMAL of eighteen digits, with the same result type. `count`, `sum` and `avg` of every type they accept,
 `count_if` and the variance family are weighted, and so are the aggregates whose states merge without a
 repeat count of their own (covariance, correlation and the regression family, skewness, kurtosis, the
 compensated sums, `product`, `bit_xor`): DuckDB reaches a count of n by merging a state with itself,
@@ -249,8 +252,9 @@ tuples as they are, since a copy cannot change them. One aggregate with no such 
 does every consumer that wants rows (a window, DISTINCT ON). Seven aliases of a table of 256 identical
 rows, chained by six predicates, count 256^7 rows and sum a column over them from six calls and one
 emitted tuple; a count past BIGINT is an error, not a wrapped number. The tests are
-`aggregate_multiplicity.test`, `aggregate_weighted_forms.test` and, for the answers of every aggregate
-kind over every plan shape, `aggregate_parity_grid.test`, all in `test/sql/factor_join/`.
+`aggregate_multiplicity.test`, `aggregate_weighted_forms.test`, `aggregate_narrow_accumulators.test` and,
+for the answers of every aggregate kind over every plan shape, `aggregate_parity_grid.test`, all in
+`test/sql/factor_join/`.
 
 **Several aggregates may share one join.** For `count(*), count(DISTINCT a.x)` DuckDB computes the join
 once, into a shared intermediate, and gives each aggregate a reader of its own: a grouping on `x` for the

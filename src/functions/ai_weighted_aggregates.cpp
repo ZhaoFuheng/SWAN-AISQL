@@ -1,5 +1,6 @@
 #include "ai_weighted_aggregates.hpp"
 
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/common/vector/vector_writer.hpp"
@@ -203,22 +204,50 @@ bool AICanWeighAggregate(const BoundAggregateExpression &aggr) {
 	}
 }
 
-//! A sum over a 16-bit integer keeps a 64-bit state: enough for any number of rows a plan can read, not for every
-//! multiplicity a graph can hold. The same sum over the value as a BIGINT has a HUGEINT state and the same HUGEINT
-//! result, so it stays exact. Null when `aggr` is not such a sum, or hands its state on (the state's type is then
-//! part of the plan above).
-static unique_ptr<BoundAggregateExpression> WidenNarrowSum(ClientContext &context,
-                                                           const BoundAggregateExpression &aggr) {
-	if (aggr.StateExportMode() != AggregateStateExportMode::NONE || !NameIsOneOf(aggr, {"sum"}) ||
-	    aggr.GetChildren().size() != 1 || aggr.GetChildren()[0]->GetReturnType().id() != LogicalTypeId::SMALLINT) {
+//! DuckDB adds up the values it stores in 16 bits or fewer (a SMALLINT, a DECIMAL of up to four digits, a BOOLEAN)
+//! in a 64-bit accumulator: enough for any number of rows a plan can read, not for every multiplicity a graph can
+//! hold (seven aliases of 256 identical rows are one tuple with 256^7 copies, and 300 times that is past 64 bits).
+//! The same aggregate over the value as a BIGINT, or as a DECIMAL of eighteen digits with the same scale,
+//! accumulates in 128 bits and has the same result type, so it stays exact: a sum and an average. (A count's result
+//! is a BIGINT: past 64 bits it has no value to return.) Null when `aggr` is no such aggregate, or hands its state on
+//! (the state's type is then part of the plan above).
+static unique_ptr<BoundAggregateExpression> WidenNarrowAccumulator(ClientContext &context,
+                                                                   const BoundAggregateExpression &aggr) {
+	if (aggr.StateExportMode() != AggregateStateExportMode::NONE || aggr.GetChildren().size() != 1 ||
+	    !NameIsOneOf(aggr, {"sum", "avg"})) {
+		return nullptr;
+	}
+	auto &type = aggr.GetChildren()[0]->GetReturnType();
+	const bool average = NameIsOneOf(aggr, {"avg"});
+	LogicalType wide;
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+		if (average) {
+			return nullptr;
+		}
+		wide = LogicalType::BIGINT;
+		break;
+	case LogicalTypeId::SMALLINT:
+		wide = LogicalType::BIGINT;
+		break;
+	case LogicalTypeId::DECIMAL:
+		if (type.InternalType() != PhysicalType::INT16) {
+			return nullptr;
+		}
+		wide = LogicalType::DECIMAL(Decimal::MAX_WIDTH_INT64, DecimalType::GetScale(type));
+		break;
+	default:
+		return nullptr;
+	}
+	const auto function = TryGetBuiltinAggregateFunction(context, Identifier(average ? "avg" : "sum"), {wide});
+	if (!function) {
 		return nullptr;
 	}
 	vector<unique_ptr<Expression>> children;
-	children.push_back(BoundCastExpression::AddCastToType(context, aggr.GetChildren()[0]->Copy(), LogicalType::BIGINT));
+	children.push_back(BoundCastExpression::AddCastToType(context, aggr.GetChildren()[0]->Copy(), wide));
 	FunctionBinder binder(context);
-	auto widened =
-	    binder.BindAggregateFunction(GetBuiltinAggregateFunction(context, "sum", {LogicalType::BIGINT}),
-	                                 std::move(children), aggr.GetFilter() ? aggr.GetFilter()->Copy() : nullptr);
+	auto widened = binder.BindAggregateFunction(function, std::move(children),
+	                                            aggr.GetFilter() ? aggr.GetFilter()->Copy() : nullptr);
 	if (widened->GetReturnType() != aggr.GetReturnType() || !AICanWeighAggregate(*widened)) {
 		return nullptr;
 	}
@@ -229,7 +258,7 @@ unique_ptr<Expression> AIWeighAggregate(ClientContext &context, const BoundAggre
                                         unique_ptr<Expression> weight) {
 	D_ASSERT(AICanWeighAggregate(original));
 	D_ASSERT(weight->GetReturnType().id() == LogicalTypeId::BIGINT);
-	const auto widened = WidenNarrowSum(context, original);
+	const auto widened = WidenNarrowAccumulator(context, original);
 	auto &aggr = widened ? *widened : original;
 	auto &inner = aggr.Function();
 	auto arguments = inner.GetArguments();
