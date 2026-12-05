@@ -1,8 +1,8 @@
 # SemBench / agent_bench harnesses
 
-The numbers are in the main README and in docs/DESIGN.md §9; this file is the operating protocol: where the
-queries come from, how to rerun every system, and the notes behind each table. First, the rules for recording
-a new run:
+The numbers are in [docs/RESULTS.md](../docs/RESULTS.md) and in docs/DESIGN.md §9; this file is the operating
+protocol: where the queries come from, how to rerun every system, and the notes behind each table. First, the
+rules for recording a new run:
 
 0. **Record SemBench one query at a time** (`swan_ecomm.py --serial`, `swan_movie.py --serial`; MMQA's runner is
    serial already). The concurrent default launches every query at once -- up to 14 x 20 in-flight two-image
@@ -101,7 +101,7 @@ recordings only under the versions that made them, lotus-ai 1.2.4 with litellm 1
 request body differently, so the same prompts miss the cache and run fresh. `setup_lotus.sh` builds that environment
 in `aisql-bench/.venv-lotus` (from `requirements-lotus.txt`); run the LOTUS runners with its interpreter.
 
-## Reproducing the README tables
+## Reproducing the tables
 
 **Python environment.** The serving stack and the harnesses are Python; `.python-version` pins **3.12** (any
 ≥ 3.11 works). With [uv](https://docs.astral.sh/uv/) the pin is honoured automatically and the interpreter is
@@ -188,7 +188,8 @@ python3 compare.py MOVIE
 
 It prints one row per query with each recorded system's quality (SemBench's own metric per query: F1,
 count/ratio accuracy, Spearman for the ranking queries), calls, latency and cost, and a macro row: one replay,
-which the README's MOVIE table (the mean of three) matches within its standard deviation; see the protocol notes.
+which the MOVIE table of docs/RESULTS.md (the mean of three) matches within its standard deviation; see the protocol
+notes.
 
 **ECOMM and MMQA** (the image suites: ECOMM sf500, 14 queries over fashion product listings with photos; MMQA
 sf200, 11 queries over tables that mix text and images; quality = macro F1 / count accuracy / ARI) run the same
@@ -220,7 +221,7 @@ python3 palimpzest_agentbench.py               # Palimpzest Q1..Q30 (the LOTUS p
 python3 sema_agentbench.py                     # Sema Q1..Q30 (translate_to_sema.py; ../setup_sema.sh first; ~3.6 h replayed, $20 recorded)
 python3 eval_agentbench.py swan lotus plop blendsql palimpzest sema   # quality of each vs the LIMIT-free ground truth
 SWAN_TAG=swan python3 report_three_way.py      # per-query table of every system -> results/agentbench_comparison_three_way.md
-                                               # (the committed table is SWAN_TAG=swan_20261111, the run behind the README row)
+                                               # (the committed table is SWAN_TAG=swan_20261111, the run behind the published row)
 ```
 
 The SWAN translations are `swan_queries/Q*.sql` (`translate_to_swan.py` documents the mapping). Runs are tagged
@@ -234,7 +235,7 @@ the LLM calls. Its `scripts/run_swan_aisql.sh` clones and builds this repository
 runs all 120 questions; the per-question answers, scores and seconds are under `results/gpt-5.6-luna/` in that
 repository. The 120 queries are also kept here under `SWAN2/`.
 
-## Protocol notes behind the README tables
+## Protocol notes behind the tables
 
 - **Every table.** A cell is the mean ± standard deviation of three full passes of one system over the suite
   on one machine (a MacBook Air M5, 2026-11-29), replayed: the cache proxy answers each request from

@@ -6,7 +6,7 @@ Palimpzest return the first rows whose answers arrive, so which rows they return
 queries, changes from one replay to the next even though every answer comes from the same recorded store. One
 replay is therefore one draw. This table is the mean over replays: the full pass (<system>_movie_results.json)
 plus the replays of their order-dependent queries recorded next to it (<system>_movie_results_draw<k>.json).
-Calls, cost and latency are the full pass's. (The README's MOVIE table is the mean of three full replays.)
+Calls, cost and latency are the full pass's. (The MOVIE table in docs/RESULTS.md is the mean of three full replays.)
 
   python3 limit_draws.py            the table from the result files in this folder
   python3 limit_draws.py run 10     first replay those queries ten more times (tags _draw1 .. _draw10, a tag

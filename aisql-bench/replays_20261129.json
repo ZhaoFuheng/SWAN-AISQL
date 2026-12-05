@@ -1,5 +1,5 @@
 {
- "about": "Three offline replays (2026-11-29, MacBook Air M5) of every system x benchmark in the README tables, from the published cache (Zenodo 10.5281/zenodo.23112764, version 6). Per system: quality, calls (model requests), cost (USD) and latency (s, summed over the suite's queries): mean, sample standard deviation and the three values in pass order; failed = queries that ended in an error per pass (PLOP's SWAN 2.0 formula_1-02). SWAN-AISQL's entries are three replays of 2026-12-03/04 with the engine that serves a pushed LIMIT by row (same machine, same store, same protocol).",
+ "about": "Three offline replays (2026-11-29, MacBook Air M5) of every system x benchmark in the tables of docs/RESULTS.md, from the published cache (Zenodo 10.5281/zenodo.23112764, version 6). Per system: quality, calls (model requests), cost (USD) and latency (s, summed over the suite's queries): mean, sample standard deviation and the three values in pass order; failed = queries that ended in an error per pass (PLOP's SWAN 2.0 formula_1-02). SWAN-AISQL's entries are three replays of 2026-12-03/04 with the engine that serves a pushed LIMIT by row (same machine, same store, same protocol).",
  "MOVIE": {
   "LOTUS": {
    "passes": 3,
