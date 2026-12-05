@@ -440,33 +440,23 @@ void AILeafRegionState::DecideRow(uint32_t row) {
 }
 
 uint32_t AILeafRegionState::DistinctKeyOf(DataChunk &chunk, idx_t row) {
-	// The tuple's identity under SQL equality, as the DISTINCT above will see it: each column's DuckDB hash
-	// (equal values hash equal: -0.0 and 0.0, '30 days' and '1 month'), not its text, which told them apart
-	// and over-counted the distinct passers -- the early stop then left the DISTINCT short of k rows. A hash
-	// collision can only merge two tuples, which under-counts and asks more: never fewer rows out.
-	string key;
+	// The tuple's identity under SQL equality, as the DISTINCT above will see it (AIDistinctTuples): -0.0 and
+	// 0.0, '30 days' and '1 month' are one tuple, and two different values are two tuples whatever their hash.
+	// Told apart by their text, equal values over-counted the distinct passers and the early stop left the
+	// DISTINCT short of k rows; known by their hash alone, 1 and 2^64 as HUGEINT were one tuple, and the later
+	// row, taken for a tuple already in the answer, was never asked and was missing from it.
+	vector<Value> tuple;
+	tuple.reserve(distinct_cols.size());
 	for (const idx_t c : distinct_cols) {
-		const Value v = chunk.data[c].GetValue(row);
-		key.push_back(v.IsNull() ? '\x00' : '\x01');
-		if (!v.IsNull()) {
-			const hash_t h = v.Hash();
-			key.append(const_char_ptr_cast(&h), sizeof(h));
-		}
+		tuple.push_back(chunk.data[c].GetValue(row));
 	}
-	auto it = dkey_dict.find(key);
-	if (it != dkey_dict.end()) {
-		return it->second;
-	}
-	const auto id = NumericCast<uint32_t>(dkeys.size());
-	dkeys.push_back(key);
-	dkey_dict.emplace(std::move(key), id);
-	return id;
+	return dtuples.IdOf(std::move(tuple));
 }
 
-void AILeafRegionState::MergePassedKeys(std::unordered_set<string> &out) const {
+void AILeafRegionState::MergePassedKeys(AIDistinctTuples &out) const {
 	// served by row and met: the tuples of the answer (the rows before the cut), as Results hands them on
 	for (const uint32_t id : limit_cut != DConstants::INVALID_INDEX ? prefix_keys : passed_keys) {
-		out.insert(dkeys[id]);
+		out.IdOf(dtuples.Tuple(id));
 	}
 }
 

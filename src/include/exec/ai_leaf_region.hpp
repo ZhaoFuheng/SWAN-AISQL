@@ -20,6 +20,7 @@
 #pragma once
 
 #include "ai_dedup.hpp"
+#include "ai_distinct_tuples.hpp"
 #include "exec/ai_async_dispatcher.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -109,8 +110,8 @@ public:
 		}
 		return distinct_cols.empty() ? passed >= limit : passed_keys.size() >= NumericCast<idx_t>(limit);
 	}
-	//! Distinct mode: add this segment's passing tuples (their key strings) to `out`.
-	void MergePassedKeys(std::unordered_set<string> &out) const;
+	//! Distinct mode: add this segment's passing tuples to `out` (numbered there by the same equality).
+	void MergePassedKeys(AIDistinctTuples &out) const;
 	//! Calls dispatched (or, under a LIMIT, reps evaluated in inline waves).
 	idx_t Dispatched() const {
 		return dispatched;
@@ -300,10 +301,9 @@ private:
 	//! asked only if the passers so far are fewer than k.
 	const idx_t wave_cap;
 	const vector<idx_t> distinct_cols;
-	std::unordered_map<string, uint32_t> dkey_dict; //! distinct tuple -> id
-	vector<string> dkeys;                           //! id -> distinct tuple
-	vector<uint32_t> row_dkey;                      //! per row, its distinct tuple id (distinct mode only)
-	std::unordered_set<uint32_t> passed_keys;       //! distinct tuples of the rows decided TRUE
+	AIDistinctTuples dtuples;                 //! the distinct tuples, numbered as the DISTINCT above groups them
+	vector<uint32_t> row_dkey;                //! per row, its distinct tuple id (distinct mode only)
+	std::unordered_set<uint32_t> passed_keys; //! distinct tuples of the rows decided TRUE
 	//! Distinct mode: per tuple, the earliest row decided TRUE. A later row of the tuple adds nothing and is
 	//! not asked; an EARLIER one still is, since it moves the tuple forward in the input order.
 	std::unordered_map<uint32_t, uint32_t> key_first_pass;

@@ -295,7 +295,9 @@ the data allows.
   of the DISTINCT's key columns among its confirmed tuples, so `SELECT DISTINCT a.x FROM a, c WHERE
   ai_filter(...) LIMIT 3` stops a few waves after its third row (1,200 distinct pairs on the mock: about
   190 calls -> about 23, both moving with the timing; with one request at a time, 76 -> 5). A GROUP BY
-  that computes no aggregate is the same set and is treated alike.
+  that computes no aggregate is the same set and is treated alike. Both count the DISTINCT's rows as
+  DuckDB groups them, by value: `-0.0` and `0.0` are one row, and two different values are two rows
+  whatever their hash (`test/sql/limit/distinct_limit_value_equality.test`).
 * **Rows leave the region as they are decided.** Without a LIMIT the region does not wait for its
   whole input to be decided: once every input is known it puts every remaining call in flight and
   hands rows out in input order as their verdicts land. A consumer that stops early -- a LIMIT the

@@ -1,6 +1,7 @@
 #include "exec/physical_ai_factor_graph.hpp"
 
 #include "ai_client.hpp"
+#include "ai_distinct_tuples.hpp"
 #include "filter_tree_order.hpp"
 #include "optimizer/ai_filter_tree_build.hpp"
 #include "ai_prompt_cost.hpp"
@@ -328,13 +329,16 @@ public:
 			total = SaturatingAdd(total, TupleMultiplicity(sink, assignment));
 			return total;
 		}
-		string key;
+		// The DISTINCT's rows as DuckDB will group them (AIDistinctTuples). The members' own keys tell -0.0
+		// from 0.0 by their bits, which is right for a member (two inputs, two prompts) and wrong for this
+		// count: two zeros and 5.0 confirmed under LIMIT 2 were "two rows", and the DISTINCT returned one.
+		vector<Value> tuple;
+		tuple.reserve(op.limit_keys.size());
 		for (auto &side_col : op.limit_keys) {
-			AIAppendKeyPart(key, sink.sides[side_col.first].reps[assignment[side_col.first]][side_col.second]);
+			tuple.push_back(sink.sides[side_col.first].reps[assignment[side_col.first]][side_col.second]);
 		}
-		if (seen.insert(std::move(key)).second) {
-			total++;
-		}
+		seen.IdOf(std::move(tuple));
+		total = NumericCast<int64_t>(seen.Size());
 		return total;
 	}
 
@@ -342,7 +346,7 @@ private:
 	const PhysicalAIFactorGraph &op;
 	const FactorGraphSinkState &sink;
 	int64_t total = 0;
-	std::unordered_set<string> seen;
+	AIDistinctTuples seen;
 };
 
 static string FactorRowKey(DataChunk &chunk, idx_t row) {

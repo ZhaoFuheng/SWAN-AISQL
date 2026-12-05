@@ -320,14 +320,14 @@ SinkFinalizeType PhysicalAIRegion::Finalize(Pipeline &pipeline, Event &event, Cl
 	}
 	gstate.results.reserve(gstate.buffer.Count());
 	int64_t passed_total = 0;
-	std::unordered_set<string> passed_keys; // distinct mode: the union of passing tuples over the segments
+	AIDistinctTuples passed_keys; // distinct mode: the union of passing tuples over the segments
 	for (auto &st : gstate.segments) {
 		if (st.leaf) {
 			auto &leaf = *st.leaf;
 			// Segments are decided one after the other; a later one is skipped once the LIMIT is met by the
 			// earlier ones -- in distinct mode by the UNION of their passing tuples, never their sum.
 			const bool met_before =
-			    limit_distinct_cols.empty() ? passed_total >= limit : passed_keys.size() >= NumericCast<idx_t>(limit);
+			    limit_distinct_cols.empty() ? passed_total >= limit : passed_keys.Size() >= NumericCast<idx_t>(limit);
 			const bool done = limit >= 0 && (leaf.LimitMet() || met_before);
 			if (!done) {
 				leaf.Finish();
