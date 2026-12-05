@@ -10,6 +10,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -220,6 +221,14 @@ bool AIRegionRewrite::HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<Logi
 			return false;
 		}
 		return HoistAICalls(case_checks[0].when_expr, child_slot, limit_k, lazy_guard, false);
+	}
+	// COALESCE is lazy the same way: an argument is evaluated for the rows whose earlier arguments are all NULL,
+	// so only the first one runs on every row. A call lifted out of a later argument was asked for the rows that
+	// already had their value, and the cast inside its prompt raised an error on them: in a projection, and, since
+	// the calls of an aggregate's arguments, GROUP BY keys and ORDER BY keys go to regions, there as well.
+	if (cls == ExpressionClass::BOUND_OPERATOR && expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &arguments = expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+		return !arguments.empty() && HoistAICalls(arguments[0], child_slot, limit_k, lazy_guard, false);
 	}
 	bool hoisted = false;
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {

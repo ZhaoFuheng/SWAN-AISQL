@@ -179,7 +179,8 @@ duplicates.
 inside the aggregate operator: the projection that computes it, for every input row, only appears in the
 physical plan. The region stage therefore takes the calls out of the aggregate's keys, arguments and
 FILTER clauses itself, under the same rule as for a projection: only a call the aggregate evaluates on
-every row (the first WHEN of a CASE, never a later branch). The 6,000 rows of a table with 10 distinct
+every row (the first WHEN of a CASE, the first argument of a COALESCE; never a later branch or a
+fallback, which run for some of the rows only: `test/sql/functions/coalesce_fallback_laziness.test`). The 6,000 rows of a table with 10 distinct
 texts are then folded before anything is asked, and over a join the region folds the joined rows, where
 the call used to meet each of them through the local cache. The test is
 `test/sql/region/aggregate_ai_calls.test`.
