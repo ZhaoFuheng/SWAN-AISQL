@@ -1920,7 +1920,10 @@ static vector<vector<char>> GraphJoinableMembers(const PhysicalAIFactorGraph &op
 // joins on a key before it evaluates anything else, so `l.v + r.v > 0` never sees a row of l that has no row in m
 // under l JOIN m ON l.k = m.k), and its conjuncts run in a join's order: the comparisons of one side with the
 // other first, equalities ahead, then the conjuncts that cannot raise an error, then the rest, each for the pairs
-// every earlier one holds for.
+// every earlier one holds for. Where a conjunct still raises an error for a pair (the row is removed by something
+// this operator does not decide before its calls: another join's own condition, the model), the pair is kept and
+// marked, and the error is raised when the model would be asked about that pair -- when the plan the query writes
+// evaluates the predicate for it -- and never for a pair that is not asked.
 //
 // Where the two sides are small enough the answers are kept: a bit matrix in both orientations, two bits per pair
 // of members, filled once before any call. The rewrite admits a pair filter on the ESTIMATED sizes of its two
@@ -1935,6 +1938,11 @@ struct GraphPairMatrices {
 		idx_t words[2] = {0, 0}; // words in a row of axis 0 (bits over axis 1) and in a row of axis 1
 		bool dense = true;
 		vector<uint64_t> bits[2]; // dense: every row of axis 0, and of axis 1 (the transpose)
+		// The pairs the predicate cannot be decided for: evaluating it raises an error (l.v + r.v overflows).
+		// Such a pair stays in its members' rows, as one the predicate may hold for, and is marked here; the
+		// error is raised when the model would be asked about the pair (Raise), and not at all for a pair that
+		// is never asked. Dense: like `bits`, allocated at the first such pair.
+		vector<uint64_t> failed[2];
 
 		// ---- the predicate, to decide a row
 		const vector<vector<Value>> *reps[2] = {nullptr, nullptr};
@@ -1946,82 +1954,165 @@ struct GraphPairMatrices {
 		vector<unique_ptr<ExpressionExecutor>> executors;
 		DataChunk input;
 		SelectionVector selections[2] = {SelectionVector(STANDARD_VECTOR_SIZE), SelectionVector(STANDARD_VECTOR_SIZE)};
+		SelectionVector single = SelectionVector(STANDARD_VECTOR_SIZE); // one pair of a batch
 
 		// ---- without a matrix: the rows decided last
 		struct CachedRow {
 			idx_t key;
 			vector<uint64_t> row;
+			vector<uint64_t> failed; // the pairs of the row that raise an error; empty: none
 		};
 		std::list<CachedRow> cache; // most recently used first
 		std::unordered_map<idx_t, std::list<CachedRow>::iterator> cached;
 		idx_t cache_rows = 0;
 		vector<uint64_t> scratch;
+		vector<uint64_t> scratch_failed;
 
+		//! The predicate's input for member m of axis x with batch b of the other axis's members: m's values as
+		//! constants beside the batch's columns. Returns the batch's size.
+		idx_t Bind(int x, idx_t m, idx_t b) {
+			const int y = 1 - x;
+			auto &mine = (*reps[x])[m];
+			const idx_t offset[2] = {0, cols[0].size()}; // the layout: side s's columns read, then side t's
+			const idx_t first = b * STANDARD_VECTOR_SIZE;
+			const idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, members[y].size() - first);
+			for (idx_t c = 0; c < cols[x].size(); c++) {
+				input.data[offset[x] + c].Reference(mine[cols[x][c]], count_t(count));
+			}
+			for (idx_t c = 0; c < cols[y].size(); c++) {
+				input.data[offset[y] + c].Reference(batches[y][b]->data[c]);
+			}
+			input.SetCardinalityUnsafe(count);
+			return count;
+		}
+		//! An error of the data (a value out of range, a conversion that fails), which belongs to the pair it was
+		//! raised for; anything else (memory, an interrupt) is passed on at once.
+		static bool DataError(std::exception &ex) {
+			return Exception::IsExecutionError(ErrorData(ex).Type());
+		}
 		//! Set, in `row` (words[x] zeroed words), the bit of every member of the other axis the predicate holds for
-		//! with member m of axis x. One member is a constant for a whole batch of the other side's members, so
-		//! the predicate runs vectorized.
-		void Decide(int x, idx_t m, uint64_t *row) {
+		//! with member m of axis x, or cannot be decided for: those are set in `failed_row` as well (cleared by the
+		//! caller, sized here at the first one). One member is a constant for a whole batch of the other side's
+		//! members, so the predicate runs vectorized.
+		void Decide(int x, idx_t m, uint64_t *row, vector<uint64_t> &failed_row) {
 			if (!joinable[x][m]) {
 				return;
 			}
 			const int y = 1 - x;
-			auto &mine = (*reps[x])[m];
-			const idx_t offset[2] = {0, cols[0].size()}; // the layout: side s's columns read, then side t's
 			for (idx_t b = 0; b < batches[y].size(); b++) {
 				const idx_t first = b * STANDARD_VECTOR_SIZE;
-				const idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, members[y].size() - first);
-				for (idx_t c = 0; c < cols[x].size(); c++) {
-					input.data[offset[x] + c].Reference(mine[cols[x][c]], count_t(count));
-				}
-				for (idx_t c = 0; c < cols[y].size(); c++) {
-					input.data[offset[y] + c].Reference(batches[y][b]->data[c]);
-				}
-				input.SetCardinalityUnsafe(count);
+				const idx_t count = Bind(x, m, b);
 				// NULL is not TRUE: a pair a conjunct cannot decide is left out, as the filter left it out
 				optional_ptr<SelectionVector> kept; // the pairs every conjunct so far holds for; none yet = all
 				idx_t hits = count;
-				idx_t next = 0;
-				for (auto &executor : executors) {
-					const idx_t passed = executor->SelectExpression(input, selections[next], kept, hits);
-					if (passed < hits) {
-						kept = &selections[next];
-						next = 1 - next;
+				bool raised = false;
+				try {
+					idx_t next = 0;
+					for (auto &executor : executors) {
+						const idx_t passed = executor->SelectExpression(input, selections[next], kept, hits);
+						if (passed < hits) {
+							kept = &selections[next];
+							next = 1 - next;
+						}
+						hits = passed;
+						if (hits == 0) {
+							break;
+						}
 					}
-					hits = passed;
-					if (hits == 0) {
-						break;
+				} catch (std::exception &ex) {
+					if (!DataError(ex)) {
+						throw;
 					}
+					raised = true;
 				}
-				for (idx_t h = 0; h < hits; h++) {
-					const idx_t partner = members[y][first + (kept ? kept->get_index(h) : h)];
+				if (!raised) {
+					for (idx_t h = 0; h < hits; h++) {
+						const idx_t partner = members[y][first + (kept ? kept->get_index(h) : h)];
+						row[partner >> 6] |= uint64_t(1) << (partner & 63);
+					}
+					continue;
+				}
+				// A conjunct raised an error for one pair of the batch at least. Pair by pair then. A pair is out
+				// where a conjunct does not hold for it, whatever another conjunct raises (the query's own filter
+				// may meet that conjunct first); it is in where every conjunct holds; and where one raises and none
+				// rules the pair out, it stays in, marked.
+				for (idx_t r = 0; r < count; r++) {
+					single.set_index(0, r);
+					bool out = false;
+					bool fails = false;
+					for (auto &executor : executors) {
+						try {
+							if (executor->SelectExpression(input, selections[0], &single, 1) == 0) {
+								out = true;
+								break;
+							}
+						} catch (std::exception &ex) {
+							if (!DataError(ex)) {
+								throw;
+							}
+							fails = true;
+						}
+					}
+					if (out) {
+						continue;
+					}
+					const idx_t partner = members[y][first + r];
 					row[partner >> 6] |= uint64_t(1) << (partner & 63);
+					if (fails) {
+						if (failed_row.empty()) {
+							failed_row.assign(words[x], 0);
+						}
+						failed_row[partner >> 6] |= uint64_t(1) << (partner & 63);
+					}
 				}
 			}
 		}
-		//! Member m's row (axis x): bits over the members of the other axis. Without a matrix the pointer holds
-		//! until the next call.
-		const uint64_t *Row(int x, idx_t m) {
+		//! The pair (member m of axis x, member `partner` of the other axis) is one the predicate raises an error
+		//! for, and the model would now be asked about it: evaluate the predicate as the query would. Its error is
+		//! the query's.
+		[[noreturn]] void Raise(int x, idx_t m, idx_t partner) {
+			const int y = 1 - x;
+			const auto position = NumericCast<idx_t>(std::lower_bound(members[y].begin(), members[y].end(), partner) -
+			                                         members[y].begin());
+			const idx_t b = position / STANDARD_VECTOR_SIZE;
+			Bind(x, m, b);
+			single.set_index(0, position - b * STANDARD_VECTOR_SIZE);
+			for (auto &executor : executors) {
+				if (executor->SelectExpression(input, selections[0], &single, 1) == 0) {
+					break;
+				}
+			}
+			throw InternalException("AIFactorGraph: a pair marked as raising an error was decided without one");
+		}
+		//! Member m's row (axis x): bits over the members of the other axis; and its row of pairs that raise an
+		//! error, nullptr where it has none. Without a matrix the pointers hold until the next call.
+		void Rows(int x, idx_t m, const uint64_t *&row, const uint64_t *&failed_row) {
 			if (dense) {
-				return bits[x].data() + m * words[x];
+				row = bits[x].data() + m * words[x];
+				failed_row = failed[x].empty() ? nullptr : failed[x].data() + m * words[x];
+				return;
 			}
 			const idx_t key = m * 2 + NumericCast<idx_t>(x);
 			auto it = cached.find(key);
 			if (it != cached.end()) {
 				cache.splice(cache.begin(), cache, it->second);
-				return it->second->row.data();
-			}
-			if (cache.size() >= cache_rows) { // the row unused for longest makes room, and lends its words
-				cached.erase(cache.back().key);
-				cache.splice(cache.begin(), cache, std::prev(cache.end()));
 			} else {
-				cache.emplace_front();
+				if (cache.size() >= cache_rows) { // the row unused for longest makes room, and lends its words
+					cached.erase(cache.back().key);
+					cache.splice(cache.begin(), cache, std::prev(cache.end()));
+				} else {
+					cache.emplace_front();
+				}
+				auto &entry = cache.front();
+				entry.key = key;
+				entry.row.assign(words[x], 0);
+				entry.failed.clear();
+				Decide(x, m, entry.row.data(), entry.failed);
+				cached[key] = cache.begin();
 			}
 			auto &entry = cache.front();
-			entry.key = key;
-			entry.row.assign(words[x], 0);
-			Decide(x, m, entry.row.data());
-			cached[key] = cache.begin();
-			return entry.row.data();
+			row = entry.row.data();
+			failed_row = entry.failed.empty() ? nullptr : entry.failed.data();
 		}
 		//! fn(q) for every member q of the other axis the predicate pairs member m (axis x) with
 		template <class FN>
@@ -2031,7 +2122,8 @@ struct GraphPairMatrices {
 				row = bits[x].data() + m * words[x];
 			} else { // decided for this walk alone: a walk over every member must not empty the cache
 				scratch.assign(words[x], 0);
-				Decide(x, m, scratch.data());
+				scratch_failed.clear();
+				Decide(x, m, scratch.data(), scratch_failed);
 				row = scratch.data();
 			}
 			for (idx_t w = 0; w < words[x]; w++) {
@@ -2178,12 +2270,29 @@ struct GraphPairMatrices {
 			}
 			for (const auto i : matrix.members[0]) {
 				uint64_t *row = matrix.bits[0].data() + i * matrix.words[0];
-				matrix.Decide(0, i, row);
+				matrix.scratch_failed.clear();
+				matrix.Decide(0, i, row, matrix.scratch_failed);
 				for (idx_t w = 0; w < matrix.words[0]; w++) {
 					uint64_t word = row[w];
 					while (word) {
 						const idx_t j = w * 64 + CountZeros<uint64_t>::Trailing(word);
 						matrix.bits[1][j * matrix.words[1] + (i >> 6)] |= uint64_t(1) << (i & 63);
+						word &= word - 1;
+					}
+				}
+				if (matrix.scratch_failed.empty()) {
+					continue;
+				}
+				if (matrix.failed[0].empty()) {
+					matrix.failed[0].assign(matrix.n[0] * matrix.words[0], 0);
+					matrix.failed[1].assign(matrix.n[1] * matrix.words[1], 0);
+				}
+				for (idx_t w = 0; w < matrix.words[0]; w++) {
+					uint64_t word = matrix.scratch_failed[w];
+					matrix.failed[0][i * matrix.words[0] + w] = word;
+					while (word) {
+						const idx_t j = w * 64 + CountZeros<uint64_t>::Trailing(word);
+						matrix.failed[1][j * matrix.words[1] + (i >> 6)] |= uint64_t(1) << (i & 63);
 						word &= word - 1;
 					}
 				}
@@ -2234,9 +2343,14 @@ struct GraphPairFilterState {
 			}
 		}
 	}
-	//! member m's partners on the edge (axis x): a bit per member of the other axis, valid until the next call
-	const uint64_t *PartnerRow(idx_t e, int x, idx_t m) {
-		return all.matrices[plan.edges[e].pair_filter]->Row(x, m);
+	//! member m's partners on the edge (axis x), a bit per member of the other axis, and those of them the
+	//! predicate raises an error for (nullptr: none); valid until the next call
+	void PartnerRows(idx_t e, int x, idx_t m, const uint64_t *&admitted, const uint64_t *&failing) {
+		all.matrices[plan.edges[e].pair_filter]->Rows(x, m, admitted, failing);
+	}
+	//! the model would be asked about a pair the predicate raises an error for: raise it
+	[[noreturn]] void Raise(idx_t e, int x, idx_t m, idx_t partner) {
+		all.matrices[plan.edges[e].pair_filter]->Raise(x, m, partner);
 	}
 	//! the live members of the other axis the predicate pairs member m (axis x) with
 	idx_t LivePartners(idx_t e, int x, idx_t m) const {
@@ -3041,9 +3155,13 @@ static void SparseLazyFactorGraphEvaluation(ClientContext &context, const Physic
 		const vector<idx_t> *domain =
 		    plan.edges[e].Keyed() ? &bucket_partners(e, axis_of(e, parent_of[e]), pm) : nullptr;
 		const idx_t nt = domain ? domain->size() : sink.sides[cs].reps.size();
-		// the parent's partners under the edge's plain predicate, a bit per member of the child side
-		const uint64_t *admitted =
-		    plan.edges[e].Filtered() ? pair_filters.PartnerRow(e, axis_of(e, parent_of[e]), pm) : nullptr;
+		// the parent's partners under the edge's plain predicate, a bit per member of the child side, and those of
+		// them the predicate raises an error for
+		const uint64_t *admitted = nullptr;
+		const uint64_t *failing = nullptr;
+		if (plan.edges[e].Filtered()) {
+			pair_filters.PartnerRows(e, axis_of(e, parent_of[e]), pm, admitted, failing);
+		}
 		auto &cur = cursor[e][pm];
 		const idx_t start = nt == 0 ? 0 : (pm * 7919) % nt;
 		while (cur < nt) {
@@ -3066,6 +3184,12 @@ static void SparseLazyFactorGraphEvaluation(ClientContext &context, const Physic
 					wanted[cs].push_back(j);
 				}
 				return false; // wait for this child's verdict; the cursor stays on it
+			}
+			if (failing && ((failing[j >> 6] >> (j & 63)) & 1) != 0) {
+				// Both rows have passed what the query asks of each alone, and the model would now be asked about
+				// the pair: the plan the query writes evaluates the plain predicate for this pair, so the error
+				// is the query's. A pair that is never asked (a row another join or the model removes) raises none.
+				pair_filters.Raise(e, axis_of(e, parent_of[e]), pm, j);
 			}
 			cur++;
 			j_out = j;

@@ -99,7 +99,12 @@ Three consequences follow.
   joins leave (under `l JOIN m ON l.k = m.k` a row of `l` with no row in `m` meets no condition
   between `l` and `r`), the comparisons of one side with the other first, an equi-join's keys among
   them, and the rest for the pairs those keep, so a condition that cannot be computed for a row or a
-  pair the keys remove (`l.v + r.v > 0` overflows there) never meets it.
+  pair the keys remove (`l.v + r.v > 0` overflows there) never meets it. Where it cannot be computed
+  for a pair that is left, the graph does not stop there: the pair stays, as one the condition may hold
+  for, and the error is raised when both rows have passed everything else and the model would be
+  asked about the pair, which is when the plan the query writes evaluates the condition for it. A pair
+  that is never asked, because another join's condition or the model removes one of its rows, raises
+  nothing.
   The pairs asked are the pairs the filter keeps and nothing else, as in the
   plan the query writes; what the graph adds is what it adds to any semantic join: a side that only
   has to exist stops at its first match, and a count reads multiplicities in place of rows. An
@@ -115,7 +120,8 @@ Three consequences follow.
   again whenever it needs them and caches a bounded number of rows, which costs the predicate more
   than once per pair and changes neither the pairs asked nor the rows returned
   (`test/sql/factor_join/pair_filter.test`, `pair_filter_unmatched_pairs.test`,
-  `pair_filter_join_removed_rows.test`, `pair_filter_past_matrix_size.test`).
+  `pair_filter_join_removed_rows.test`, `pair_filter_error_when_reached.test`,
+  `pair_filter_past_matrix_size.test`).
 
 ---
 

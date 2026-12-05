@@ -1,0 +1,219 @@
+# name: test/sql/factor_join/pair_filter_error_when_reached.test
+# description: A plain condition that fails on a pair raises its error only when the model would be asked about that pair
+# group: [factor_join]
+
+#              (the graph decides a plain condition between two tables before any call. Where the condition cannot
+#              be computed for a pair, l.v + r.v overflowing on one row of l, the error used to be raised there and
+#              then, although the query may never have shown the condition that row: another join removes it. The
+#              graph followed join keys (pair_filter_unmatched_pairs.test, pair_filter_join_removed_rows.test) but
+#              not a join with one more condition, l JOIN m ON l.k = m.k AND l.w < m.w, nor a join on a condition
+#              alone. Now such a pair is kept as one the condition may hold for, and the error is raised when both
+#              rows have passed everything else and the model would be asked about the pair: the moment the plan
+#              the query writes evaluates the condition for it too. A pair never asked raises nothing.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# l's second row holds a value that overflows with any row of r. Its key has a row in m, and l.w < m.w fails for it.
+# (m.w varies: with one value DuckDB derives l.w < 5 for the scan of l and the row never reaches the graph.)
+statement ok
+CREATE TABLE l AS SELECT * FROM (VALUES (1, 1, 1, 'l one'), (2, 9, 2147483647, 'l two'), (3, 1, 1, 'l three')) v(k, w, v, x);
+
+statement ok
+CREATE TABLE m AS SELECT * FROM (VALUES (1, 5, 'm one'), (2, 5, 'm two'), (3, 20, 'm three')) v(k, w, z);
+
+statement ok
+CREATE TABLE r AS SELECT * FROM (VALUES (1, 1, 'r one')) v(k, v, y);
+
+# plain DuckDB, no AI predicate
+query I
+SELECT count(*) FROM l JOIN m ON l.k = m.k AND l.w < m.w, r WHERE l.v + r.v > 0;
+----
+2
+
+# ---------------------------------------------------------------------------------------------------------
+# 1. a join with one more condition removes the row
+# ---------------------------------------------------------------------------------------------------------
+# the graph holds both joins' conditions as pair conditions
+query II
+EXPLAIN SELECT count(*) FROM l JOIN m ON l.k = m.k AND l.w < m.w AND ai_filter('[p=100] lm? ' || l.x || ' / ' || m.z), r
+WHERE l.v + r.v > 0 AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 3.*Pair Conditions.*S0-S2.*S0-S1.*
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM l JOIN m ON l.k = m.k AND l.w < m.w AND ai_filter('[p=100] lm? ' || l.x || ' / ' || m.z), r
+WHERE l.v + r.v > 0 AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+2
+
+# the model is asked about the two rows that are left, each with its row of m and with r: four pairs
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+4
+
+# everything in the WHERE clause
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l, m, r WHERE l.k = m.k AND l.w < m.w AND l.v + r.v > 0
+  AND ai_filter('[p=100] lm? ' || l.x || ' / ' || m.z) AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+2
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query T
+SELECT DISTINCT l.x FROM l JOIN m ON l.k = m.k AND l.w < m.w AND ai_filter('[p=100] lm? ' || l.x || ' / ' || m.z), r
+WHERE l.v + r.v > 0 AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y) ORDER BY 1;
+----
+l one
+l three
+
+# ---------------------------------------------------------------------------------------------------------
+# 2. a join on a condition alone removes the row: l.w < m.w - 15 holds for no row of m
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l JOIN m ON l.w < m.w - 15 AND ai_filter('[p=100] lm? ' || l.x || ' / ' || m.z), r
+WHERE l.v + r.v > 0 AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+2
+
+# ---------------------------------------------------------------------------------------------------------
+# 3. the error is the query's own where the pair is reached: nothing removes the row, and the model would be
+#    asked about it with r
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SELECT ai_local_cache_clear();
+
+statement error
+SELECT count(*) FROM l, r WHERE l.v + r.v > 0 AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+<REGEX>:.*Overflow in addition of INT32 \(2147483647 \+ 1\).*
+
+# with the join in the graph as well, and the row kept by it
+statement error
+SELECT count(*) FROM l JOIN m ON l.k = m.k AND l.w < m.w + 100 AND ai_filter('[p=100] lm? ' || l.x || ' / ' || m.z), r
+WHERE l.v + r.v > 0 AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+<REGEX>:.*Overflow in addition of INT32 \(2147483647 \+ 1\).*
+
+# a second condition on the same pair that is false for it removes the pair, whichever is written first
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l, r WHERE l.v + r.v > 0 AND l.w * r.v < 5 AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+2
+
+# a row the model rejects on its own is never asked about with r, and its pair raises nothing
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l, r WHERE ai_filter('[p=' || (CASE WHEN l.k = 2 THEN 0 ELSE 100 END)::VARCHAR || '] keep? ' || l.x)
+  AND l.v + r.v > 0 AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+2
+
+# ---------------------------------------------------------------------------------------------------------
+# 4. more rows, beside the plan without the graph: every third row of lb holds the value and fails lb.w < mb.w
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE lb AS SELECT i::INTEGER AS k, (CASE WHEN i % 3 = 1 THEN 90 ELSE i % 7 END)::INTEGER AS w,
+                          (CASE WHEN i % 3 = 1 THEN 2147483647 ELSE i END)::INTEGER AS v, 'left ' || i AS x FROM range(60) t(i);
+
+statement ok
+CREATE TABLE mb AS SELECT i::INTEGER AS k, (10 + i % 5)::INTEGER AS w, 'mid ' || i AS z FROM range(60) t(i);
+
+statement ok
+CREATE TABLE rb AS SELECT (i + 1)::INTEGER AS v, 'right ' || i AS y FROM range(20) t(i);
+
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+statement ok
+SET ai_join_factorize = 'pushdown';
+
+statement ok
+CREATE TABLE ref_big AS SELECT lb.x, count(*) AS n FROM lb JOIN mb ON lb.k = mb.k AND lb.w < mb.w AND ai_filter('[p=70] lm? ' || lb.x || ' / ' || mb.z), rb
+WHERE lb.v + rb.v > 30 AND ai_filter('[p=50] lr? ' || lb.x || ' / ' || rb.y) GROUP BY lb.x;
+
+statement ok
+RESET ai_join_factorize;
+
+query II
+EXPLAIN SELECT lb.x, count(*) AS n FROM lb JOIN mb ON lb.k = mb.k AND lb.w < mb.w AND ai_filter('[p=70] lm? ' || lb.x || ' / ' || mb.z), rb
+WHERE lb.v + rb.v > 30 AND ai_filter('[p=50] lr? ' || lb.x || ' / ' || rb.y) GROUP BY lb.x;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*
+
+query I
+SELECT count(*) FROM ((SELECT lb.x, count(*) AS n FROM lb JOIN mb ON lb.k = mb.k AND lb.w < mb.w AND ai_filter('[p=70] lm? ' || lb.x || ' / ' || mb.z), rb
+                       WHERE lb.v + rb.v > 30 AND ai_filter('[p=50] lr? ' || lb.x || ' / ' || rb.y) GROUP BY lb.x)
+                      EXCEPT SELECT * FROM ref_big);
+----
+0
+
+query I
+SELECT count(*) > 0 FROM ref_big;
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# 5. without a matrix (rows unpacked from lists are estimated at one row; pair_filter_past_matrix_size.test)
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE packed AS SELECT (SELECT list(lb) FROM lb) AS l_rows, (SELECT list(mb) FROM mb) AS m_rows, (SELECT list(rb) FROM rb) AS r_rows;
+
+statement ok
+CREATE VIEW ul AS SELECT u.k AS k, u.w AS w, u.v AS v, u.x AS x FROM (SELECT unnest(l_rows) AS u FROM packed);
+
+statement ok
+CREATE VIEW um AS SELECT u.k AS k, u.w AS w, u.z AS z FROM (SELECT unnest(m_rows) AS u FROM packed);
+
+statement ok
+CREATE VIEW ur AS SELECT u.v AS v, u.y AS y FROM (SELECT unnest(r_rows) AS u FROM packed);
+
+statement ok
+SET ai_factor_pair_limit = 1;
+
+query II
+EXPLAIN SELECT ul.x, count(*) AS n FROM ul JOIN um ON ul.k = um.k AND ul.w < um.w AND ai_filter('[p=70] lm? ' || ul.x || ' / ' || um.z), ur
+WHERE ul.v + ur.v > 30 AND ai_filter('[p=50] lr? ' || ul.x || ' / ' || ur.y) GROUP BY ul.x;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*
+
+query I
+SELECT count(*) FROM ((SELECT ul.x, count(*) AS n FROM ul JOIN um ON ul.k = um.k AND ul.w < um.w AND ai_filter('[p=70] lm? ' || ul.x || ' / ' || um.z), ur
+                       WHERE ul.v + ur.v > 30 AND ai_filter('[p=50] lr? ' || ul.x || ' / ' || ur.y) GROUP BY ul.x)
+                      EXCEPT SELECT * FROM ref_big);
+----
+0
+
+# and there too the error is the query's own where the pair is reached
+statement error
+SELECT count(*) FROM ul, ur WHERE ul.v + ur.v > 30 AND ai_filter('[p=50] lr? ' || ul.x || ' / ' || ur.y);
+----
+<REGEX>:.*Overflow in addition of INT32.*
+
+statement ok
+RESET ai_factor_pair_limit;
+
+statement ok
+CALL ai_mock_stop();
