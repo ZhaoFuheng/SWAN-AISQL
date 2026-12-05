@@ -1,0 +1,258 @@
+# name: test/sql/factor_join/pair_filter_past_matrix_size.test
+# description: A plain condition between two tables is decided without a matrix where far more rows come than were estimated
+# group: [factor_join]
+
+#              (the rewrite takes a plain condition between two tables into the graph on the ESTIMATED sizes of the
+#              two sides, since the graph keeps the condition's answers in a matrix of two bits per pair. An UNNEST
+#              is estimated at one row. Where it gave 40,002 values on each side the matrix was past sixteen times
+#              ai_factor_pair_limit and the operator stopped with an error, although the query has an answer and
+#              the plan without the graph gives it. Past that size no matrix is kept: a row's partners are decided
+#              again whenever they are needed, a bounded number of rows held in a cache. The pairs asked and the
+#              rows returned are those of the matrix.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# ---------------------------------------------------------------------------------------------------------
+# 1. the reported query: 40,002 values a side, a condition no pair meets
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE src AS SELECT range(40002) AS vals;
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT unnest(vals) AS v FROM src) a, (SELECT unnest(vals) AS w FROM src) b
+WHERE a.v > b.w + 100000 AND ai_filter('[p=50] m? ' || a.v || ' / ' || b.w);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM (SELECT unnest(vals) AS v FROM src) a, (SELECT unnest(vals) AS w FROM src) b
+WHERE a.v > b.w + 100000 AND ai_filter('[p=50] m? ' || a.v || ' / ' || b.w);
+----
+0
+
+# no pair meets the condition: the model is not asked
+query I
+SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+----
+0
+
+# ---------------------------------------------------------------------------------------------------------
+# 2. sixty rows a side where one is estimated, under a small limit: every consumer, beside the plan without
+#    the graph and beside the matrix
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE VIEW ua AS SELECT u::INTEGER AS k, (u % 7)::INTEGER AS g, 'item ' || u AS x FROM (SELECT unnest(range(60)) AS u);
+
+statement ok
+CREATE VIEW uc AS SELECT u::INTEGER AS h, (u % 7)::INTEGER AS g, 'note ' || u AS y FROM (SELECT unnest(range(60)) AS u);
+
+# the same prompt is asked by many queries: answer it once (the mock gives a prompt one answer anyway)
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+statement ok
+SET ai_join_factorize = 'pushdown';
+
+statement ok
+CREATE TABLE ref_rows AS SELECT ua.x, uc.y FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100;
+
+statement ok
+CREATE TABLE ref_keyed AS SELECT ua.x, uc.y FROM ua, uc WHERE ua.g = uc.g AND ua.k + uc.h > 60 AND ai_filter('[p=50] k? ' || ua.x || ' / ' || uc.y);
+
+statement ok
+CREATE TABLE ref_or AS SELECT ua.x, uc.y FROM ua, uc
+WHERE (ai_filter('[p=30] o1? ' || ua.x || ' / ' || uc.y) OR ai_filter('[p=30] o2? ' || uc.y || ' / ' || ua.x)) AND ua.k + uc.h > 100;
+
+# uo's rows of g = 3 hold a value that overflows with any row of up but those of g = 3
+statement ok
+CREATE VIEW uo AS SELECT (u % 7)::INTEGER AS g, CASE WHEN u % 7 = 3 THEN 2147483647 ELSE u END::INTEGER AS v, 'item ' || u AS x FROM (SELECT unnest(range(60)) AS u);
+
+statement ok
+CREATE VIEW up AS SELECT (u % 7)::INTEGER AS g, CASE WHEN u % 7 = 3 THEN 0 ELSE 1 END::INTEGER AS w, 'note ' || u AS y FROM (SELECT unnest(range(60)) AS u);
+
+statement ok
+CREATE TABLE ref_apart AS SELECT count(*) AS n FROM uo JOIN up ON uo.g = up.g AND uo.v + up.w > 5 AND ai_filter('[p=50] o? ' || uo.x || ' / ' || up.y);
+
+statement ok
+RESET ai_join_factorize;
+
+# 3,600 pairs are past sixteen times 100: no matrix
+statement ok
+SET ai_factor_pair_limit = 100;
+
+query II
+EXPLAIN SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*
+
+query I
+SELECT (SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100) = (SELECT count(*) FROM ref_rows);
+----
+true
+
+query I
+SELECT (SELECT list(x ORDER BY x) FROM (SELECT DISTINCT ua.x FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100))
+     = (SELECT list(DISTINCT x ORDER BY x) FROM ref_rows);
+----
+true
+
+query I
+SELECT (SELECT count(DISTINCT uc.y) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100) = (SELECT count(DISTINCT y) FROM ref_rows);
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT ua.x, count(*) AS n FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100 GROUP BY ua.x)
+                      EXCEPT (SELECT x, count(*) FROM ref_rows GROUP BY x));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM ua WHERE EXISTS (SELECT 1 FROM uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100))
+     = (SELECT count(DISTINCT x) FROM ref_rows);
+----
+true
+
+# a LIMIT stops early on rows that are in the answer
+query I
+SELECT count(*) FROM (SELECT DISTINCT ua.x FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100 LIMIT 3) q
+WHERE q.x IN (SELECT x FROM ref_rows);
+----
+3
+
+# an equality between the two tables is part of the condition and still goes first: ua.k + uc.h is not computed
+# for a pair the equality keeps apart
+query I
+SELECT (SELECT count(*) FROM ua, uc WHERE ua.g = uc.g AND ua.k + uc.h > 60 AND ai_filter('[p=50] k? ' || ua.x || ' / ' || uc.y)) = (SELECT count(*) FROM ref_keyed);
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM uo JOIN up ON uo.g = up.g AND uo.v + up.w > 5 AND ai_filter('[p=50] o? ' || uo.x || ' / ' || up.y)) = (SELECT n FROM ref_apart);
+----
+true
+
+# two terms: each of them walks the condition's rows
+query I
+SELECT (SELECT count(*) FROM ua, uc WHERE (ai_filter('[p=30] o1? ' || ua.x || ' / ' || uc.y) OR ai_filter('[p=30] o2? ' || uc.y || ' / ' || ua.x)) AND ua.k + uc.h > 100)
+     = (SELECT count(*) FROM ref_or);
+----
+true
+
+# ---- the model is asked what it is asked with the matrix: one request at a time, the two counts are the same
+statement ok
+SET ai_local_cache_scope='query';
+
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+SELECT ai_usage_reset(), ai_local_cache_clear();
+
+query I
+SELECT (SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100) = (SELECT count(*) FROM ref_rows);
+----
+true
+
+statement ok
+CREATE TABLE calls_without AS SELECT sum(llm_calls)::BIGINT AS n FROM ai_usage();
+
+# 3,600 pairs are sixteen times 225: the matrix
+statement ok
+SET ai_factor_pair_limit = 225;
+
+statement ok
+SELECT ai_usage_reset(), ai_local_cache_clear();
+
+query I
+SELECT (SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100) = (SELECT count(*) FROM ref_rows);
+----
+true
+
+# every pair the condition holds for is asked once: the 171 pairs with k + h > 100
+query II
+SELECT (SELECT n FROM calls_without), sum(llm_calls)::BIGINT FROM ai_usage();
+----
+171	171
+
+statement ok
+RESET ai_concurrency;
+
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+# ---- a limit of 1: sixteen rows fit the cache, and sixty a side are walked
+statement ok
+SET ai_factor_pair_limit = 1;
+
+query I
+SELECT (SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100) = (SELECT count(*) FROM ref_rows);
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT uc.y, count(*) AS n FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100 GROUP BY uc.y)
+                      EXCEPT (SELECT y, count(*) FROM ref_rows GROUP BY y));
+----
+0
+
+# ---------------------------------------------------------------------------------------------------------
+# 3. another join's key removes rows before the condition meets them, without a matrix too
+#    (pair_filter_join_removed_rows.test). The sides are rows unpacked from lists: estimated at one row each.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE lb AS SELECT i::INTEGER AS k, CASE WHEN i % 3 = 1 THEN 2147483647 ELSE i END::INTEGER AS v, 'left ' || i AS x FROM range(60) t(i);
+
+statement ok
+CREATE TABLE mb AS SELECT i::INTEGER AS k FROM range(60) t(i) WHERE i % 3 <> 1;
+
+statement ok
+CREATE TABLE rb AS SELECT (i + 1)::INTEGER AS v, 'right ' || i AS y FROM range(40) t(i);
+
+statement ok
+CREATE TABLE packed AS SELECT (SELECT list(lb) FROM lb) AS l_rows, (SELECT list(rb) FROM rb) AS r_rows;
+
+statement ok
+CREATE VIEW ul AS SELECT r.k AS k, r.v AS v, r.x AS x FROM (SELECT unnest(l_rows) AS r FROM packed);
+
+statement ok
+CREATE VIEW ur AS SELECT r.v AS v, r.y AS y FROM (SELECT unnest(r_rows) AS r FROM packed);
+
+statement ok
+SET ai_join_factorize = 'pushdown';
+
+statement ok
+CREATE TABLE ref_removed AS SELECT count(*) AS n FROM ul JOIN mb ON ul.k = mb.k, ur WHERE ul.v + ur.v > 70 AND ai_filter('[p=50] r? ' || ul.x || ' / ' || ur.y);
+
+statement ok
+RESET ai_join_factorize;
+
+query II
+EXPLAIN SELECT count(*) FROM ul JOIN mb ON ul.k = mb.k, ur WHERE ul.v + ur.v > 70 AND ai_filter('[p=50] r? ' || ul.x || ' / ' || ur.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 3.*Join Keys.*Pair Conditions.*
+
+query I
+SELECT (SELECT count(*) FROM ul JOIN mb ON ul.k = mb.k, ur WHERE ul.v + ur.v > 70 AND ai_filter('[p=50] r? ' || ul.x || ' / ' || ur.y)) = (SELECT n FROM ref_removed);
+----
+true
+
+query I
+SELECT n FROM ref_removed;
+----
+144
+
+statement ok
+RESET ai_factor_pair_limit;
+
+statement ok
+CALL ai_mock_stop();

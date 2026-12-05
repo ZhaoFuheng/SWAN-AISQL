@@ -95,9 +95,11 @@ Three consequences follow.
   DISTINCT or an `EXISTS` reads the join, the graph takes such a predicate as a *pair filter* of the
   semantic edge between its two sides: it evaluates it once, before any call, into a bit matrix over
   the pairs of members, and a member's partners on that edge are the ones the predicate holds
-  for (NULL is not true). It evaluates it as a join does: the comparisons of one side with the other
-  first, an equi-join's keys among them, and the rest for the pairs those keep, so a condition that
-  cannot be computed for a pair the key keeps apart (`l.v + r.v > 0` overflows there) never meets it.
+  for (NULL is not true). It evaluates it as a join does: for the rows the keys of the graph's other
+  joins leave (under `l JOIN m ON l.k = m.k` a row of `l` with no row in `m` meets no condition
+  between `l` and `r`), the comparisons of one side with the other first, an equi-join's keys among
+  them, and the rest for the pairs those keep, so a condition that cannot be computed for a row or a
+  pair the keys remove (`l.v + r.v > 0` overflows there) never meets it.
   The pairs asked are the pairs the filter keeps and nothing else, as in the
   plan the query writes; what the graph adds is what it adds to any semantic join: a side that only
   has to exist stops at its first match, and a count reads multiplicities in place of rows. An
@@ -107,8 +109,13 @@ Three consequences follow.
   where the predicate can fail on a value or draws, where it joins two tables the model is not asked
   about as a pair, where the pair domain is past `ai_factor_pair_limit` (the matrix is two bits per
   pair), and where the rows are the query's own result: there the region asks the same pairs and
-  hands rows on as they are decided, while the graph answers only once every pair is
-  (`test/sql/factor_join/pair_filter.test`, `pair_filter_unmatched_pairs.test`).
+  hands rows on as they are decided, while the graph answers only once every pair is. The limit is
+  judged on estimated sizes. Where far more rows come than were estimated (an UNNEST is estimated at
+  one row), past sixteen times the limit the graph keeps no matrix: it decides a member's partners
+  again whenever it needs them and caches a bounded number of rows, which costs the predicate more
+  than once per pair and changes neither the pairs asked nor the rows returned
+  (`test/sql/factor_join/pair_filter.test`, `pair_filter_unmatched_pairs.test`,
+  `pair_filter_join_removed_rows.test`, `pair_filter_past_matrix_size.test`).
 
 ---
 

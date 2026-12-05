@@ -269,8 +269,9 @@ RESET ai_concurrency;
 # ---------------------------------------------------------------------------------------------------------
 #              (the rewrite takes a pair filter on the ESTIMATED sizes of its two sides: the filter's matrix costs
 #              two bits per pair. unnest is estimated at one row and gives sixty here on each side. Past sixteen
-#              times the limit the operator stops and names the way out, rather than take memory the planner would
-#              not have agreed to; up to there it runs, and the way out gives the same answer.)
+#              times the limit the operator keeps no matrix and decides a row's partners when it needs them
+#              (pair_filter_past_matrix_size.test); up to there it fills the matrix. The answer is the same, and
+#              the plan without the graph gives it too.)
 statement ok
 CREATE VIEW ua AS SELECT u::INTEGER AS k, 'item ' || u AS x FROM (SELECT unnest(range(60)) AS u);
 
@@ -285,10 +286,10 @@ EXPLAIN SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / 
 ----
 physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*S0-S1.*
 
-statement error
+query I
 SELECT count(*) FROM ua, uc WHERE ai_filter('[p=50] m? ' || ua.x || ' / ' || uc.y) AND ua.k + uc.h > 100;
 ----
-<REGEX>:.*60 x 60 distinct rows.*ai_join_factorize = 'pushdown'.*
+94
 
 # 3,600 pairs are sixteen times 225: not past it
 statement ok
