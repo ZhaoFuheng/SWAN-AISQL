@@ -1,0 +1,115 @@
+# name: test/sql/region/positional_maps_above_window.test
+# description: A region pushed below a join corrects the column positions of a filter that stands above a window
+# group: [region]
+
+#              (a correlated EXISTS over a join to a one-row or empty table: DuckDB decorrelates it with a row
+#              number, a window operator over the join, and a filter above that window selects its columns by
+#              position. The join rewrite pushes the region of a predicate on one table below the join, which
+#              moves the region's result column inside the join's output, and corrected the positions only in the
+#              filters it reached through filters and regions: the walk ended at the window, and the query failed
+#              with "INTERNAL Error: Failed to bind column reference". Now the correction passes every operator
+#              that hands its input's columns on. Each query is compared with the plan as written, both ways.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+statement ok
+CREATE TABLE c AS SELECT i::INTEGER AS k, (i % 4)::INTEGER AS g, 'c ' || i AS t FROM range(12) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT i::INTEGER AS k, (i % 2)::INTEGER AS g, 'b ' || i AS t FROM range(10) r(i);
+
+statement ok
+CREATE TABLE b_one AS SELECT 2::INTEGER AS k, 0::INTEGER AS g, 'b 2' AS t;
+
+statement ok
+CREATE TABLE b_none (k INTEGER, g INTEGER, t VARCHAR);
+
+statement ok
+CREATE TABLE d AS SELECT i::INTEGER AS k, (i % 2)::INTEGER AS g, 'd ' || i AS t FROM range(8) r(i);
+
+statement ok
+CREATE TABLE d_none (k INTEGER, g INTEGER, t VARCHAR);
+
+# the shape: a predicate on each table, a key join to a one-row table, a predicate on the pair inside EXISTS
+statement ok
+CREATE VIEW v_count AS SELECT count(*) AS n FROM (SELECT * FROM c WHERE ai_filter('[p=100] in? ' || t)) c, b_one b
+WHERE c.g = b.g AND EXISTS (SELECT 1 FROM d WHERE d.k = c.k AND ai_filter('[p=100] ep? ' || d.t || ' / ' || c.t))
+  AND ai_filter('[p=100] u b? ' || b.t);
+
+# as rows, with predicates that reject some
+statement ok
+CREATE VIEW v_rows AS SELECT c.k, c.t, b.t AS bt FROM (SELECT * FROM c WHERE ai_filter('[p=50] in? ' || t)) c, b_one b
+WHERE c.g = b.g AND EXISTS (SELECT 1 FROM d WHERE d.k = c.k AND ai_filter('[p=50] ep? ' || d.t || ' / ' || c.t))
+  AND ai_filter('[p=100] u b? ' || b.t);
+
+# NOT EXISTS
+statement ok
+CREATE VIEW v_not AS SELECT c.k, c.t, b.t AS bt FROM (SELECT * FROM c WHERE ai_filter('[p=100] in? ' || t)) c, b_one b
+WHERE c.g = b.g AND NOT EXISTS (SELECT 1 FROM d WHERE d.k = c.k AND ai_filter('[p=50] ep? ' || d.t || ' / ' || c.t))
+  AND ai_filter('[p=100] u b? ' || b.t);
+
+# the query the randomized check found: both other tables empty, grouped
+statement ok
+CREATE VIEW v_found AS SELECT b.g, count(*) AS n, min(c.k) AS lo, max(c.t) AS hi
+FROM (SELECT * FROM c WHERE ai_filter('[p=50] in? ' || t)) c, b_none b
+WHERE c.g = b.g AND ai_filter('[p=100] u c? ' || c.t)
+  AND EXISTS (SELECT 1 FROM d_none d WHERE d.k = c.k AND ai_filter('[p=100] ep? ' || d.t || ' / ' || c.t))
+  AND ai_filter('[p=50] u b? ' || b.t) GROUP BY b.g;
+
+# a table with rows in the one-row table's place (no window in that plan): as before
+statement ok
+CREATE VIEW v_many AS SELECT c.k, c.t, b.t AS bt FROM (SELECT * FROM c WHERE ai_filter('[p=50] in? ' || t)) c, b
+WHERE c.g = b.g AND EXISTS (SELECT 1 FROM d WHERE d.k = c.k AND ai_filter('[p=50] ep? ' || d.t || ' / ' || c.t))
+  AND ai_filter('[p=50] u b? ' || b.t);
+
+# the window is in the plan, under the filter, with a region below the join under it
+query II
+EXPLAIN SELECT * FROM v_count;
+----
+physical_plan	<REGEX>:(?s).*Filter.*Streaming Window.*Ai Region.*
+
+foreach shape v_count v_rows v_not v_found v_many
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+CREATE TABLE written_{shape} AS SELECT * FROM {shape};
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+foreach mode factor pushdown
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+statement ok
+CREATE TABLE {mode}_{shape} AS SELECT * FROM {shape};
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mode}_{shape} EXCEPT ALL SELECT * FROM written_{shape}) UNION ALL (SELECT * FROM written_{shape} EXCEPT ALL SELECT * FROM {mode}_{shape}));
+----
+0
+
+endloop
+
+statement ok
+RESET ai_join_factorize;
+
+endloop
+
+# the references are no empty tables where rows are expected
+query IIIII
+SELECT (SELECT n FROM written_v_count), (SELECT count(*) FROM written_v_rows), (SELECT count(*) FROM written_v_not), (SELECT count(*) FROM written_v_found), (SELECT count(*) FROM written_v_many);
+----
+2	1	1	0	4
+
+statement ok
+CALL ai_mock_stop();

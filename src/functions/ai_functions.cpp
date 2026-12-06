@@ -559,6 +559,37 @@ static bool AIKeysAlreadyAppended(const vector<unique_ptr<Expression>> &argument
 	return true;
 }
 
+//! Gives key columns of one name names of their own. DuckDB takes the aliases of a function's trailing arguments
+//! for argument names when it binds the function again for a plan it copies (a CTE that is read twice is inlined
+//! once per reference). Two key columns named alike -- a.t and b.t, the r1.text and r2.text of a self-join -- were
+//! then two arguments of one name, and the copy failed: such a query ended with "Duplicate named argument".
+static void AIDistinctKeyNames(vector<unique_ptr<Expression>> &key_exprs) {
+	vector<string> taken;
+	auto is_taken = [&](const string &name) {
+		for (auto &other : taken) {
+			if (StringUtil::CIEquals(other, name)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	for (auto &key_expr : key_exprs) {
+		string name = key_expr->GetAlias().GetIdentifierName();
+		if (name.empty()) {
+			continue; // no name: DuckDB does not take it for a named argument
+		}
+		if (is_taken(name)) {
+			idx_t n = 2;
+			while (is_taken(name + "_" + to_string(n))) {
+				n++;
+			}
+			name += "_" + to_string(n);
+			key_expr->SetAlias(Identifier(name));
+		}
+		taken.push_back(std::move(name));
+	}
+}
+
 static unique_ptr<FunctionData> AIKeyBind(BindScalarFunctionInput &input) {
 	auto &arguments = input.GetArguments();
 	auto &bound_function = input.GetBoundFunction();
@@ -599,6 +630,7 @@ static unique_ptr<FunctionData> AIKeyBind(BindScalarFunctionInput &input) {
 	const string head = head_fn && !arguments.empty() && arguments[0]
 	                        ? AIPromptHeadText(input.GetClientContext(), *arguments[0])
 	                        : string();
+	AIDistinctKeyNames(key_exprs);
 	for (auto &key_expr : key_exprs) {
 		bound_function.GetArguments().push_back(key_expr->GetReturnType());
 		arguments.push_back(std::move(key_expr));
@@ -976,6 +1008,7 @@ static unique_ptr<FunctionData> AIScoreBind(BindScalarFunctionInput &input) {
 	}
 	const idx_t key_start = arguments.size();
 	AIDeclareNullHandling(bound_function, arguments, 1, key_start);
+	AIDistinctKeyNames(key_exprs);
 	for (auto &key_expr : key_exprs) {
 		bound_function.GetArguments().push_back(key_expr->GetReturnType());
 		arguments.push_back(std::move(key_expr));

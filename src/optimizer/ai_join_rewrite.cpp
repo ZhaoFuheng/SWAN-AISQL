@@ -30,10 +30,15 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "plan/logical_ai_region.hpp"
+#include "duckdb/planner/logical_operator_deep_copy.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_cross_product.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
+#include "duckdb/planner/operator/logical_join.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 
@@ -150,32 +155,181 @@ static optional_ptr<LogicalOperator> ParentOf(LogicalOperator &root, LogicalOper
 //! A FILTER/ORDER_BY above `target` may carry a POSITIONAL projection_map built for `target`'s old output
 //! order. The push-below reshapes that order (the region result moves from the end into the pushed side);
 //! binding identities are preserved, only their sequence changes, so the map is remapped by identity.
-//! The map need not sit on `target`'s direct parent: a map-less filter/order passes its child's order through,
-//! and an AI region emits its child's columns in order and appends its own result, so the reshape is carried
-//! up through those until a map is reached. A region stacked above the pushed one is exactly the
-//! ai_reorder=false shape -- two unfolded filters over one join, the filter testing both results on top.
+//! The map need not sit on `target`'s direct parent. Every operator without a map of its own passes its child's
+//! columns on as one run of its output: a map-less filter or sort, a LIMIT or a DISTINCT as they are, a region,
+//! a window or an UNNEST with its own columns after them, a cross product or a join beside its other input's. So
+//! the reshape is carried up through those until a map is reached. A region stacked above the pushed one is the
+//! ai_reorder=false shape (two unfolded filters over one join, the filter testing both results on top); a window
+//! above it is what DuckDB makes of a correlated EXISTS over a one-row table, and the filter over that window
+//! then failed with "Failed to bind column reference" because the walk ended at the window. It ends at an
+//! operator that names its columns itself (a projection, an aggregate), and at a join's own map, which is
+//! remapped by identity when the pass ends: above it the order is the map's and has not changed.
 static void RemapParentPositionalMaps(LogicalOperator &root, LogicalOperator &target, vector<ColumnBinding> old_out) {
 	optional_ptr<LogicalOperator> cur = &target;
 	while (auto parent = ParentOf(root, *cur)) {
+		const auto now = cur->GetColumnBindings();
 		if (parent->type == LogicalOperatorType::LOGICAL_FILTER ||
 		    parent->type == LogicalOperatorType::LOGICAL_ORDER_BY) {
 			auto &map = parent->type == LogicalOperatorType::LOGICAL_FILTER
 			                ? parent->Cast<LogicalFilter>().projection_map
 			                : parent->Cast<LogicalOrder>().projection_map;
 			if (!map.empty()) {
-				PositionalMapSnapshot::RemapByIdentity(map, old_out, cur->GetColumnBindings());
+				PositionalMapSnapshot::RemapByIdentity(map, old_out, now);
 				return; // above here the order is defined by this map, now correct
 			}
-		} else if (LogicalAIRegion::TryCast(*parent)) {
-			const auto out = parent->GetColumnBindings(); // child order, then the region's own result
-			for (idx_t i = old_out.size(); i < out.size(); i++) {
-				old_out.push_back(out[i]);
+		} else if (parent->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		           parent->type == LogicalOperatorType::LOGICAL_ANY_JOIN ||
+		           parent->type == LogicalOperatorType::LOGICAL_ASOF_JOIN ||
+		           parent->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+			auto &join = parent->Cast<LogicalJoin>();
+			const bool is_left = join.children[0].get() == cur.get();
+			if (!(is_left ? join.left_projection_map : join.right_projection_map).empty()) {
+				return;
 			}
-		} else {
+		}
+		// `parent`'s output as it was: its output now, with the run of `cur`'s columns as that run was before
+		const auto out = parent->GetColumnBindings();
+		idx_t offset = out.size();
+		for (idx_t at = 0; !now.empty() && at + now.size() <= out.size(); at++) {
+			if (std::equal(now.begin(), now.end(), out.begin() + NumericCast<int64_t>(at))) {
+				offset = at;
+				break;
+			}
+		}
+		if (offset == out.size()) {
 			return; // a projection (or anything else) re-expresses columns by binding: positions stop mattering
 		}
+		vector<ColumnBinding> parent_old(out.begin(), out.begin() + NumericCast<int64_t>(offset));
+		parent_old.insert(parent_old.end(), old_out.begin(), old_out.end());
+		parent_old.insert(parent_old.end(), out.begin() + NumericCast<int64_t>(offset + now.size()), out.end());
+		old_out = std::move(parent_old);
 		cur = parent.get();
 	}
+}
+
+//! Does `op` return a row whatever its tables hold? An aggregate without GROUP BY does (DuckDB plans a scalar
+//! subquery as one, and keeps one constant row of it where its value is not read), a SELECT without a table and a
+//! VALUES list do, and so does a projection or a region over such an input.
+static bool AlwaysReturnsARow(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		return op.Cast<LogicalAggregate>().groups.empty();
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+		return true;
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		return !op.Cast<LogicalExpressionGet>().expressions.empty();
+	default:
+		break;
+	}
+	if ((op.type == LogicalOperatorType::LOGICAL_PROJECTION || LogicalAIRegion::Is(op)) && op.children.size() == 1) {
+		return AlwaysReturnsARow(*op.children[0]);
+	}
+	return false;
+}
+
+//! A region or a factor graph anywhere in the subtree: operators of ours that no copy can hold.
+static bool SubtreeHasAIOperator(const LogicalOperator &op) {
+	if (LogicalAIRegion::Is(op) || LogicalAIFactorGraph::Is(op)) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (SubtreeHasAIOperator(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool AIJoinRewrite::SideIsGated(const LogicalOperator &side) const {
+	const LogicalOperator *cur = &side;
+	while (LogicalAIRegion::Is(*cur) && cur->children.size() == 1) {
+		cur = cur->children[0].get(); // the regions pushed onto this side before, each above the gate of the first
+	}
+	return row_gates.count(cur) > 0;
+}
+
+unique_ptr<LogicalOperator> AIJoinRewrite::BuildRowProbe(unique_ptr<LogicalOperator> &other) {
+	// What the copy is taken of: a part of `other` that has a row whenever `other` has one. A region and a
+	// projection keep every row of their input, a filter only removes some, and a cross product or an inner join
+	// has no row unless each of its inputs has one, so the walk steps down past the operators of ours (a region
+	// cannot be copied) to a subtree that holds none. A gate of ours stands for the input it guards.
+	reference<unique_ptr<LogicalOperator>> src = other;
+	for (;;) {
+		auto &node = *src.get();
+		if (row_gates.count(&node)) {
+			src = node.children[0]->children[0];
+		} else if (!SubtreeHasAIOperator(node)) {
+			break;
+		} else if ((LogicalAIRegion::Is(node) || node.type == LogicalOperatorType::LOGICAL_PROJECTION ||
+		            node.type == LogicalOperatorType::LOGICAL_FILTER) &&
+		           node.children.size() == 1) {
+			src = node.children[0];
+		} else if ((node.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+		            (node.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		             node.Cast<LogicalComparisonJoin>().join_type == JoinType::INNER)) &&
+		           node.children.size() == 2) {
+			src = node.children[SubtreeHasAIOperator(*node.children[0]) ? 1 : 0];
+		} else {
+			return nullptr;
+		}
+	}
+	// The copy runs beside the original, so it must find a row wherever the original has one: a draw (random(), an
+	// unseeded sample) would pick other rows, and with its AI predicates taken out the copy must not reach an
+	// expression that can fail on the rows they reject. The same conditions as the semi-join reducer's copies.
+	if (AIPlanHasVolatileNonAI(*src.get()) || AIPlanThrowsAboveAIPredicate(*src.get())) {
+		return nullptr;
+	}
+	LogicalOperatorDeepCopy deep_copy(optimizer.binder, nullptr);
+	unique_ptr<LogicalOperator> copy;
+	try {
+		copy = deep_copy.DeepCopy(src.get());
+	} catch (...) {
+		return nullptr; // a subplan that cannot be serialized
+	}
+	// No model call is made to find the row: without its AI predicates the copy holds the original's rows and
+	// more. (With them it would be the exact input, but a call that fails in the copy and succeeds in the original
+	// would close the gate on rows the query returns; a copy that holds more can only leave it open.)
+	if (!AIStripAIPredicates(copy)) {
+		return nullptr;
+	}
+	copy->ResolveOperatorTypes();
+	// SELECT true FROM <copy> LIMIT 1
+	vector<unique_ptr<Expression>> select_list;
+	select_list.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+	auto projection = make_uniq<LogicalProjection>(optimizer.binder.GenerateTableIndex(), std::move(select_list));
+	projection->SetEstimatedCardinality(copy->EstimateCardinality(optimizer.context));
+	projection->children.push_back(std::move(copy));
+	projection->ResolveOperatorTypes();
+	auto limit = make_uniq<LogicalLimit>(BoundLimitNode::ConstantValue(1), BoundLimitNode());
+	limit->SetEstimatedCardinality(1);
+	limit->children.push_back(std::move(projection));
+	limit->ResolveOperatorTypes();
+	return std::move(limit);
+}
+
+unique_ptr<LogicalOperator> AIJoinRewrite::GateByRowProbe(unique_ptr<LogicalOperator> input,
+                                                          unique_ptr<LogicalOperator> probe) {
+	// Filter[probe's column; the input's columns](input x probe): every row of the input where the probe found a
+	// row, none where it found none, under the input's own column bindings and in their order.
+	const idx_t column_count = input->GetColumnBindings().size();
+	const auto probe_column = probe->GetColumnBindings()[0];
+	const bool has_cardinality = input->has_estimated_cardinality;
+	const idx_t cardinality = input->estimated_cardinality;
+	auto cross = make_uniq<LogicalCrossProduct>(std::move(input), std::move(probe));
+	cross->ResolveOperatorTypes();
+	auto gate = make_uniq<LogicalFilter>();
+	gate->expressions.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BOOLEAN, probe_column));
+	for (idx_t i = 0; i < column_count; i++) {
+		gate->projection_map.push_back(ProjectionIndex(i));
+	}
+	if (has_cardinality) {
+		cross->SetEstimatedCardinality(cardinality);
+		gate->SetEstimatedCardinality(cardinality);
+	}
+	gate->children.push_back(std::move(cross));
+	gate->ResolveOperatorTypes();
+	row_gates.insert(gate.get());
+	return std::move(gate);
 }
 
 void AIJoinRewrite::TryPushBelowJoin(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> &root) {
@@ -232,10 +386,26 @@ void AIJoinRewrite::TryPushBelowJoin(unique_ptr<LogicalOperator> &op, unique_ptr
 		return; // multi-side key: the AI call spans both inputs -> keep the Stage-1 region above the join
 	}
 	// Call-optimality gate: below an INNER join, only push onto a side the (purely relational) Yannakakis
-	// semi-join reduction has already restricted to surviving keys. Below a cross product every side row
-	// reaches the output, so the push is always call-neutral.
+	// semi-join reduction has already restricted to surviving keys.
 	if (is_inner && !SubtreeHasSemiReduction(*join_ptr->children[side])) {
 		return;
+	}
+	// Below a cross product every row of the side reaches the output where the other input has a row, and none
+	// does where it has none: the pushed region would then ask the model about rows the plan as written never
+	// shows it (SELECT ai_complete(a.x) FROM a, c with no row in c: one call per row of a, for an empty result).
+	// So the side is reduced as a side of an inner join is, by the only thing a join without a key can reduce by:
+	// its rows pass a gate that a one-row probe of the other input opens. An input that always returns a row (a
+	// scalar subquery) needs no probe, a side that has its gate needs no second one, and where no copy can stand
+	// for the other input the region stays above the join. (An inner join's side is reduced by the tables its
+	// keys name. Where the other input is empty for a reason those tables do not carry -- a cross product with an
+	// empty table inside it -- the side is still asked: a probe there would copy the reducer's own chains into
+	// most plans that push a region, for a case that needs an empty input several joins away.)
+	unique_ptr<LogicalOperator> probe;
+	if (is_cross && !AlwaysReturnsARow(*join_ptr->children[1 - side]) && !SideIsGated(*join_ptr->children[side])) {
+		probe = BuildRowProbe(join_ptr->children[1 - side]);
+		if (!probe) {
+			return;
+		}
 	}
 	const idx_t side_binding_count = side == 0 ? left_bindings.size() : right_bindings.size();
 	const auto result_type = region.expressions[0]->GetReturnType();
@@ -256,6 +426,9 @@ void AIJoinRewrite::TryPushBelowJoin(unique_ptr<LogicalOperator> &op, unique_ptr
 	}
 	LogicalAIRegion::TryCast(*region_node)->expressions[0] = std::move(inlined);
 	region_node->children[0] = std::move(join_node->children[side]);
+	if (probe) {
+		region_node->children[0] = GateByRowProbe(std::move(region_node->children[0]), std::move(probe));
+	}
 	join_node->children[side] = std::move(region_node);
 	// A non-empty join projection map filters which side columns the join outputs -- the region's appended
 	// result column (last position of the side child) must be added or it would be silently dropped.
@@ -1146,6 +1319,24 @@ bool AIJoinRewrite::TrySemiConvertForConsumer(LogicalOperator &consumer) {
 	vector<vector<ColumnBinding>> old_child_out;
 	for (auto *op : chain) {
 		old_child_out.push_back(op->children[0]->GetColumnBindings());
+	}
+	// A RIGHT_SEMI join is a hash join's: no join on a condition without an equality (l.w < m.w, a nested-loop join)
+	// runs one, and DuckDB never turns a SEMI join on such a condition round for that reason. There the two inputs
+	// change places, each condition with them, and the kept side is the left one of a SEMI join. The join's output
+	// is the kept side's columns either way; the maps above are remapped by identity below.
+	idx_t has_range = 0;
+	if (side == 1 && !join.HasEquality(has_range)) {
+		std::swap(join.children[0], join.children[1]);
+		for (auto &cond : join.conditions) {
+			if (cond.IsComparison()) {
+				auto left = cond.RightReference()->Copy();
+				auto right = cond.LeftReference()->Copy();
+				cond = JoinCondition(std::move(left), std::move(right),
+				                     FlipComparisonExpression(cond.GetComparisonType()));
+			}
+		}
+		std::swap(join.left_projection_map, join.right_projection_map);
+		side = 0;
 	}
 	join.join_type = side == 0 ? JoinType::SEMI : JoinType::RIGHT_SEMI;
 	for (idx_t i = chain.size(); i-- > 0;) {

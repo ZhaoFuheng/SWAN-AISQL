@@ -10,6 +10,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -24,6 +25,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <set>
@@ -136,7 +138,7 @@ static bool SubtreeHasDynamicFilterScan(const LogicalOperator &op) {
 // another conjunct would emit those false verdicts as values, so it streams instead (the consumer's own
 // early stop still ends the query after k rows and drops the queued calls).
 bool AIRegionRewrite::HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<LogicalOperator> &child_slot,
-                                   int64_t limit_k, bool lazy_guard, bool sole_predicate) {
+                                   int64_t limit_k, bool lazy_guard, bool sole_predicate, bool selects) {
 	unique_ptr<Expression> unit; // what the region evaluates once per distinct input: `expr` itself, or a node
 	bool hoist_expr = false;
 	bool is_node = false;
@@ -209,18 +211,33 @@ bool AIRegionRewrite::HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<Logi
 	// paths: only the first WHEN condition runs on every row; later WHENs run on unmatched rows and THEN/ELSE on
 	// their branch subsets, so a call hoisted from a branch would be asked for rows the branch never sees, and
 	// the branch's other expressions would run there too (CAST(txt AS INTEGER) throws on a row the CASE skips).
-	// Conjunctions, on the scan path only: the adaptive short-circuit evaluates later arms on surviving rows.
-	// (The join path recurses through conjunctions: there the fan-out dedup is the dominant win.)
+	// Conjunctions, where they select rows (a filter's conjunct, a CASE's WHEN): the first operand of an AND or OR
+	// runs on every row, each later one on the rows the earlier ones left undecided, so above a join only the
+	// first operand's calls go to a region. (A call hoisted from a later operand was asked for every pair of
+	// `a.k < c.k OR ai_filter(a.x, c.y)`, 400 calls where the plan as written asks about the 105 pairs the
+	// comparison leaves open.) Where a conjunction is computed as a value (a SELECT list entry) every operand runs
+	// on every row, and all their calls are hoisted. On the scan path none is: there the region has no fan-out to
+	// fold, and the adaptive short-circuit may run any operand first.
 	const auto cls = expr->GetExpressionClass();
-	if (lazy_guard && cls == ExpressionClass::BOUND_CONJUNCTION) {
-		return false;
+	if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+		if (lazy_guard) {
+			return false;
+		}
+		auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+		bool hoisted = false;
+		for (idx_t i = 0; i < operands.size() && (i == 0 || !selects); i++) {
+			if (HoistAICalls(operands[i], child_slot, limit_k, lazy_guard, false, selects)) {
+				hoisted = true;
+			}
+		}
+		return hoisted;
 	}
 	if (cls == ExpressionClass::BOUND_CASE) {
 		auto &case_checks = expr->Cast<BoundCaseExpression>().CaseChecksMutable();
 		if (case_checks.empty()) {
 			return false;
 		}
-		return HoistAICalls(case_checks[0].when_expr, child_slot, limit_k, lazy_guard, false);
+		return HoistAICalls(case_checks[0].when_expr, child_slot, limit_k, lazy_guard, false, true);
 	}
 	// COALESCE is lazy the same way: an argument is evaluated for the rows whose earlier arguments are all NULL,
 	// so only the first one runs on every row. A call lifted out of a later argument was asked for the rows that
@@ -251,6 +268,109 @@ static bool ContainsAnyAICall(const Expression &expr) {
 	bool found = false;
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 		if (!found && ContainsAnyAICall(child)) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+//! The calls a region would fold in `expr`, by where they stand: `eager` where the plan as written evaluates them
+//! for every row, `lazy` where it evaluates them for some rows only -- a later operand of an AND or OR that
+//! selects rows, a CASE's later WHEN or one of its results, a later argument of COALESCE. (`in_lazy`: `expr`
+//! itself stands there. `selects`: `expr` is evaluated as a selection, see HoistAICalls.)
+static void CollectCallsByPosition(const Expression &expr, bool in_lazy, bool selects,
+                                   vector<const Expression *> &eager, vector<const Expression *> &lazy) {
+	if (IsDedupableAICall(expr)) {
+		(in_lazy ? lazy : eager).push_back(&expr);
+		return; // a call's own arguments are computed for every row it is asked for
+	}
+	const auto cls = expr.GetExpressionClass();
+	if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+		// as a selection, each later operand runs on the rows the earlier ones left; as a value, all run on all
+		auto &operands = expr.Cast<BoundConjunctionExpression>().GetChildren();
+		for (idx_t i = 0; i < operands.size(); i++) {
+			CollectCallsByPosition(*operands[i], in_lazy || (selects && i > 0), selects, eager, lazy);
+		}
+		return;
+	}
+	if (cls == ExpressionClass::BOUND_CASE) {
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		auto &checks = case_expr.CaseChecks();
+		for (idx_t i = 0; i < checks.size(); i++) {
+			CollectCallsByPosition(*checks[i].when_expr, in_lazy || i > 0, true, eager, lazy);
+			CollectCallsByPosition(*checks[i].then_expr, true, false, eager, lazy);
+		}
+		CollectCallsByPosition(case_expr.Else(), true, false, eager, lazy);
+		return;
+	}
+	if (cls == ExpressionClass::BOUND_OPERATOR && expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &arguments = expr.Cast<BoundOperatorExpression>().GetChildren();
+		for (idx_t i = 0; i < arguments.size(); i++) {
+			CollectCallsByPosition(*arguments[i], in_lazy || i > 0, false, eager, lazy);
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { CollectCallsByPosition(child, in_lazy, false, eager, lazy); });
+}
+
+//! Does the filter conjunct `expr` ask the model for some of its rows only: a call at a lazy position that is not
+//! asked for every row elsewhere in `expr` (lower(ai_complete(x)) IN ('yes', 'true') is an OR that holds the same
+//! call twice, and its first operand asks it for every row)? HoistAICalls leaves such a call where it is.
+static bool HoldsLazyAICall(const Expression &expr) {
+	vector<const Expression *> eager, lazy;
+	CollectCallsByPosition(expr, false, true, eager, lazy);
+	for (auto *call : lazy) {
+		bool asked_anyway = false;
+		for (auto *other : eager) {
+			asked_anyway = asked_anyway || Expression::Equals(*call, *other);
+		}
+		if (!asked_anyway) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Does `expr` hold a call inside an AND or OR that the scan path leaves where it is (it hoists nothing out of a
+//! conjunction): `ai_filter(a.x) OR a.k < 0`? Not an OR of comparisons of ONE call (lower(ai_complete(x)) IN
+//! ('yes', 'true')): the query asks that call for every row, wherever it stands.
+static bool HoldsCallInConjunction(const Expression &expr) {
+	if (IsDedupableAICall(expr)) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+		vector<const Expression *> eager, lazy;
+		CollectCallsByPosition(expr, false, true, eager, lazy);
+		for (auto *call : lazy) {
+			eager.push_back(call);
+		}
+		for (auto *call : eager) {
+			if (!Expression::Equals(*call, *eager[0])) {
+				return true; // two calls or more
+			}
+		}
+		if (eager.empty()) {
+			return false;
+		}
+		// one call: free of other row-varying input it is a predicate around that call, else a block
+		bool reads_column = false;
+		std::function<void(const Expression &)> walk = [&](const Expression &e) {
+			if (IsDedupableAICall(e)) {
+				return;
+			}
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				reads_column = true;
+				return;
+			}
+			ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { walk(child); });
+		};
+		walk(expr);
+		return reads_column;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!found && HoldsCallInConjunction(child)) {
 			found = true;
 		}
 	});
@@ -373,6 +493,14 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 				if (!ContainsDedupableAICall(*expr)) {
 					return;
 				}
+				// (d) nor is a filter one of whose conjuncts keeps a call of its own in place: one that asks the
+				// model for some rows only (`a.k < 30 OR ai_filter(a.x)`), or that ties the call to a column in
+				// an AND or OR (`ai_filter(a.x) OR a.k < 0`). A region for another conjunct's call would ask it
+				// for every row, the ones that conjunct was written to remove first among them (68 calls where
+				// the plan as written makes 27)
+				if (HoldsLazyAICall(*expr) || HoldsCallInConjunction(*expr)) {
+					return;
+				}
 			}
 		}
 		lazy_guard = true;
@@ -387,8 +515,45 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 	const bool sole_predicate = is_filter && op->expressions.size() == 1;
 	// an aggregate reads its whole input whatever LIMIT sits above it: no early stop reaches below it
 	const int64_t hoist_limit = is_aggregate ? -1 : limit_k;
+	if (is_filter && above_join) {
+		// The conjuncts the planner can order go first: a node, a call that is a conjunct of its own, a leaf around
+		// one call (ai_classify(x) = 'a'). A conjunct that only holds a call (`ai_filter(a.x, c.y) OR a.k < c.k`,
+		// `ai_complete(a.x) = c.name`) is no leaf of any node, so nothing orders it against the others: its
+		// region asks for every row of its input. Where both kinds stand in one filter, the first kind's results
+		// are tested in a filter of their own below, and the second kind's regions fold the rows that filter
+		// keeps -- as the plan as written asks the join's condition for the pairs of the rows its tables' own
+		// predicates kept (a predicate on b that fails every row: 1 call as written, 15 with the pair's region
+		// asked first).
+		vector<idx_t> ordered;
+		bool unordered_left = false;
+		for (idx_t i = 0; i < op->expressions.size(); i++) {
+			auto &expr = op->expressions[i];
+			AIMixedLeaf leaf;
+			if (IsDedupableAICall(*expr) || AIDetectMixedLeaf(*expr, leaf)) {
+				if (HoistAICalls(expr, op->children[0], hoist_limit, lazy_guard, sole_predicate, true)) {
+					changed = true;
+					if (!ContainsDedupableAICall(*expr)) {
+						ordered.push_back(i);
+					}
+				}
+			} else if (ContainsDedupableAICall(*expr)) {
+				unordered_left = true;
+			}
+		}
+		if (unordered_left && !ordered.empty()) {
+			auto lower = make_uniq<LogicalFilter>();
+			for (idx_t n = ordered.size(); n-- > 0;) {
+				const auto at = op->expressions.begin() + NumericCast<int64_t>(ordered[n]);
+				lower->expressions.insert(lower->expressions.begin(), std::move(*at));
+				op->expressions.erase(at);
+			}
+			lower->children.push_back(std::move(op->children[0]));
+			lower->ResolveOperatorTypes();
+			op->children[0] = std::move(lower);
+		}
+	}
 	for (auto &expr : op->expressions) {
-		if (HoistAICalls(expr, op->children[0], hoist_limit, lazy_guard, sole_predicate)) {
+		if (HoistAICalls(expr, op->children[0], hoist_limit, lazy_guard, sole_predicate, is_filter)) {
 			changed = true;
 		}
 	}

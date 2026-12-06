@@ -45,8 +45,12 @@ private:
 	//! away (never MORE calls). Returns true if anything was hoisted.
 	//! `sole_predicate`: `expr` is the one and only predicate of a FILTER -- the only position where a hoisted
 	//! node may take the LIMIT's early-stop (see the definition).
+	//! `selects`: `expr` is evaluated as a selection (a filter's conjunct, an operand of an AND or OR in one, a
+	//! CASE's WHEN): there an AND or OR runs its later operands on the rows the earlier ones left undecided, so
+	//! only the first operand's calls are hoisted. As a value (a SELECT list entry, a function's argument) every
+	//! operand is computed for every row.
 	bool HoistAICalls(unique_ptr<Expression> &expr, unique_ptr<LogicalOperator> &child_slot, int64_t limit_k,
-	                  bool lazy_guard, bool sole_predicate);
+	                  bool lazy_guard, bool sole_predicate, bool selects = false);
 };
 
 } // namespace duckdb

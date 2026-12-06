@@ -1931,10 +1931,13 @@ static vector<vector<char>> GraphJoinableMembers(const PhysicalAIFactorGraph &op
 // joins on a key before it evaluates anything else, so `l.v + r.v > 0` never sees a row of l that has no row in m
 // under l JOIN m ON l.k = m.k), and its conjuncts run in a join's order: the comparisons of one side with the
 // other first, equalities ahead, then the conjuncts that cannot raise an error, then the rest, each for the pairs
-// every earlier one holds for. Where a conjunct still raises an error for a pair (the row is removed by something
-// this operator does not decide before its calls: another join's own condition, the model), the pair is kept and
-// marked, and the error is raised when the model would be asked about that pair -- when the plan the query writes
-// evaluates the predicate for it -- and never for a pair that is not asked.
+// every earlier one holds for. Where a conjunct still raises an error for a pair, the pair is kept and marked,
+// and the plain conditions as a whole decide what becomes of it, before the model is asked anything: the error is
+// the query's exactly when the two members are in a row of the join of the plain conditions -- each has a partner
+// on every edge, and no side is empty -- which is where the join of the plan without this operator evaluates the
+// predicate for them. A pair one of whose rows another join's condition removes, or that meets an input without a
+// row, raises nothing; a pair in such a row fails the query whatever the model would have said about its rows and
+// whatever the consumer needs (a DISTINCT or an EXISTS stops at a row's first match, a join does not).
 //
 // Where the two sides are small enough the answers are kept: a bit matrix in both orientations, two bits per pair
 // of members, filled once before any call. The rewrite admits a pair filter on the ESTIMATED sizes of its two
@@ -1951,9 +1954,12 @@ struct GraphPairMatrices {
 		vector<uint64_t> bits[2]; // dense: every row of axis 0, and of axis 1 (the transpose)
 		// The pairs the predicate cannot be decided for: evaluating it raises an error (l.v + r.v overflows).
 		// Such a pair stays in its members' rows, as one the predicate may hold for, and is marked here; the
-		// error is raised when the model would be asked about the pair (Raise), and not at all for a pair that
-		// is never asked. Dense: like `bits`, allocated at the first such pair.
+		// error is raised where the plain conditions join its two members (FindFailing, Raise), and not at all
+		// where they do not. Dense: like `bits`, allocated at the first such pair.
 		vector<uint64_t> failed[2];
+		// Without a matrix: the members of axis 0 with such a pair, known once every row was walked
+		// (ForEachPartner, by GraphPairFilterState); allocated at the first one.
+		vector<char> row_fails;
 
 		// ---- the predicate, to decide a row
 		const vector<vector<Value>> *reps[2] = {nullptr, nullptr};
@@ -2078,9 +2084,49 @@ struct GraphPairMatrices {
 				}
 			}
 		}
+		//! A pair the predicate raises an error for whose two members are in `live_s` (axis 0) and `live_t`
+		//! (axis 1): the first in member order, so the same pair on every run. False when there is none.
+		bool FindFailing(const vector<char> &live_s, const vector<char> &live_t, idx_t &i_out, idx_t &j_out) {
+			if (dense ? failed[0].empty() : row_fails.empty()) {
+				return false;
+			}
+			for (const auto i : members[0]) {
+				if (!live_s[i]) {
+					continue;
+				}
+				const uint64_t *failing;
+				if (dense) {
+					failing = failed[0].data() + i * words[0];
+				} else {
+					if (!row_fails[i]) {
+						continue;
+					}
+					scratch.assign(words[0], 0);
+					scratch_failed.clear();
+					Decide(0, i, scratch.data(), scratch_failed);
+					if (scratch_failed.empty()) {
+						continue;
+					}
+					failing = scratch_failed.data();
+				}
+				for (idx_t w = 0; w < words[0]; w++) {
+					uint64_t word = failing[w];
+					while (word) {
+						const idx_t j = w * 64 + CountZeros<uint64_t>::Trailing(word);
+						if (live_t[j]) {
+							i_out = i;
+							j_out = j;
+							return true;
+						}
+						word &= word - 1;
+					}
+				}
+			}
+			return false;
+		}
 		//! The pair (member m of axis x, member `partner` of the other axis) is one the predicate raises an error
-		//! for, and the model would now be asked about it: evaluate the predicate as the query would. Its error is
-		//! the query's.
+		//! for, and the plain conditions join its two members: evaluate the predicate as the query would. Its
+		//! error is the query's.
 		[[noreturn]] void Raise(int x, idx_t m, idx_t partner) {
 			const int y = 1 - x;
 			const auto position = NumericCast<idx_t>(std::lower_bound(members[y].begin(), members[y].end(), partner) -
@@ -2136,6 +2182,12 @@ struct GraphPairMatrices {
 				scratch_failed.clear();
 				Decide(x, m, scratch.data(), scratch_failed);
 				row = scratch.data();
+				if (x == 0 && !scratch_failed.empty()) {
+					if (row_fails.empty()) {
+						row_fails.assign(n[0], 0);
+					}
+					row_fails[m] = 1;
+				}
 			}
 			for (idx_t w = 0; w < words[x]; w++) {
 				uint64_t word = row[w];
@@ -2359,9 +2411,15 @@ struct GraphPairFilterState {
 	void PartnerRows(idx_t e, int x, idx_t m, const uint64_t *&admitted, const uint64_t *&failing) {
 		all.matrices[plan.edges[e].pair_filter]->Rows(x, m, admitted, failing);
 	}
-	//! the model would be asked about a pair the predicate raises an error for: raise it
+	//! the plain conditions join two members the predicate raises an error for: raise it
 	[[noreturn]] void Raise(idx_t e, int x, idx_t m, idx_t partner) {
 		all.matrices[plan.edges[e].pair_filter]->Raise(x, m, partner);
+	}
+	//! a pair of live members of the edge (i on axis 0, j on axis 1) its predicate raises an error for, the first
+	//! in member order; false when there is none
+	bool FindFailing(idx_t e, const vector<vector<char>> &live, idx_t &i, idx_t &j) {
+		auto &edge = plan.edges[e];
+		return all.matrices[edge.pair_filter]->FindFailing(live[edge.s], live[edge.t], i, j);
 	}
 	//! the live members of the other axis the predicate pairs member m (axis x) with
 	idx_t LivePartners(idx_t e, int x, idx_t m) const {
@@ -3116,6 +3174,36 @@ static void SparseLazyFactorGraphEvaluation(ClientContext &context, const Physic
 	// event touches them, so every side is marked shrunk here.
 	side_shrunk.assign(k1, 1);
 	cascade();
+	// A side without a live member leaves the term no tuple, whatever the side is joined to and whether or not an
+	// edge reaches it: an input of the join that is empty (FROM a, b, c with no row in c), one whose rows its own
+	// join removes (c JOIN d ON c.k = d.k where no key of c is one of d), one whose members the terms before this
+	// one cover. Nothing joins such a side to the pairs of a and b, and still no row comes out. The cascade
+	// follows edges only; here every other member is dead with it, and nothing is asked or decided for them. No
+	// counter is brought up to date: none is read for a dead member.
+	{
+		bool none_left = false;
+		for (idx_t s = 0; s < k1; s++) {
+			none_left = none_left || live_count[s] == 0;
+		}
+		for (idx_t s = 0; none_left && s < k1; s++) {
+			std::fill(live[s].begin(), live[s].end(), 0);
+			live_count[s] = 0;
+		}
+	}
+	// The members left are those the plain conditions join: each has a live partner on every edge, the edges are a
+	// forest and no side is empty, so every pair of live members a pair filter keeps is in a row of the join of
+	// the plain conditions. A pair among them that its predicate raises an error for (kept, marked) is one the
+	// join of the plan without this operator evaluates the predicate for, before the model is asked anything: the
+	// error is the query's, and it is raised here, before a call is paid for. It does not wait for the scheduler
+	// to come to the pair. Under a DISTINCT or an EXISTS the scheduler stops at a row's first match and never
+	// came to it (the query returned a row where the plan without this operator fails); and it came to it where
+	// an input without a row left nothing to return (the query failed where that plan returns no row).
+	for (idx_t e = 0; e < ne; e++) {
+		idx_t fi = 0, fj = 0;
+		if (plan.edges[e].Filtered() && pair_filters.FindFailing(e, live, fi, fj)) {
+			pair_filters.Raise(e, 0, fi, fj);
+		}
+	}
 	refresh_existential();
 	auto harvest = [&](bool blocking) {
 		vector<GraphStreamPool::Done> dones;
@@ -3197,9 +3285,9 @@ static void SparseLazyFactorGraphEvaluation(ClientContext &context, const Physic
 				return false; // wait for this child's verdict; the cursor stays on it
 			}
 			if (failing && ((failing[j >> 6] >> (j & 63)) & 1) != 0) {
-				// Both rows have passed what the query asks of each alone, and the model would now be asked about
-				// the pair: the plan the query writes evaluates the plain predicate for this pair, so the error
-				// is the query's. A pair that is never asked (a row another join or the model removes) raises none.
+				// A pair of two live members the plain predicate raises an error for: the query failed on it before
+				// the first call (above), and members only die from there on. Should one ever stand here, the
+				// model is not asked about a pair the query cannot decide.
 				pair_filters.Raise(e, axis_of(e, parent_of[e]), pm, j);
 			}
 			cur++;

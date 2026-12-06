@@ -5,6 +5,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "filter_tree_order.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -12,6 +13,7 @@
 #include "optimizer/ai_filter_tree_build.hpp"
 #include "optimizer/semi_join_reducer.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -20,6 +22,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 
@@ -35,34 +38,96 @@ unique_ptr<Expression> AIPredicateRewrite::BuildPredicateCall(vector<unique_ptr<
 	return function_binder.BindScalarFunction(entry, std::move(args), error);
 }
 
+//! Does `expr` ask the model itself: a call of ours inside it (a speculative copy asks nothing)?
+static bool AsksModel(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		const auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		if (StringUtil::StartsWith(name, "ai_")) {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!found && AsksModel(child)) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+//! Does `expr` read columns of two tables or more?
+static bool ReadsSeveralTables(const Expression &expr) {
+	vector<TableIndex> tables;
+	std::function<void(const Expression &)> walk = [&](const Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			const auto table = e.Cast<BoundColumnRefExpression>().Binding().table_index;
+			if (std::find(tables.begin(), tables.end(), table) == tables.end()) {
+				tables.push_back(table);
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { walk(child); });
+	};
+	walk(expr);
+	return tables.size() > 1;
+}
+
 //! The folded node must never share a conjunction with the relational remainder: DuckDB's filter
 //! evaluates a conjunction through an AdaptiveFilter that permutes conjunct order (and explores
 //! randomly), so `ai_node AND id IN (...)` can run the LLM node FIRST over every row of the chunk when
 //! the IN-list is only an "optional" scan filter -- 2,200 calls for a 10-row answer on MOVIE. A filter
 //! of its own above the relational filter makes the order structural, and it is exactly the all-AI
 //! filter the region placement wants.
+//! A conjunct that asks the model about a PAIR but is no leaf of the node (`ai_filter(a.x, c.y) OR a.k < c.k`: the
+//! answer is needed for some pairs only) goes the other way, into a filter above the node: nothing orders it
+//! against the node's leaves, and below the node it was asked for every pair the node then removed (62 calls where
+//! the plan as written, which asks a predicate that fails every pair first, makes 35). One that reads a single
+//! table stays below with the remainder, where the plan as written has it: a predicate on one table runs before
+//! the predicates on the join.
 void AIPredicateRewrite::InstallAINode(unique_ptr<LogicalOperator> &filter_slot, unique_ptr<Expression> node,
                                        vector<unique_ptr<Expression>> keep_exprs) {
 	auto &filter = filter_slot->Cast<LogicalFilter>();
 	filter.expressions.clear();
-	if (keep_exprs.empty()) {
+	vector<unique_ptr<Expression>> asking;
+	for (auto &expr : keep_exprs) {
+		// the relational remainder stays here, below; a conjunct that draws stays where the query evaluates it
+		if (AsksModel(*expr) && ReadsSeveralTables(*expr) && !AIExpressionHasVolatileNonAI(*expr)) {
+			asking.push_back(std::move(expr));
+		} else {
+			filter.expressions.push_back(std::move(expr));
+		}
+	}
+	if (filter.expressions.empty() && asking.empty()) {
 		filter.expressions.push_back(std::move(node));
 		filter.ResolveOperatorTypes();
 		return;
 	}
-	for (auto &expr : keep_exprs) {
-		filter.expressions.push_back(std::move(expr)); // the relational remainder stays here, below
-	}
-	auto ai_filter = make_uniq<LogicalFilter>();
-	ai_filter->expressions.push_back(std::move(node));
 	// A filter never changes bindings, so the node's column references resolve through the lower
 	// filter unchanged; the original projection map (child positions) moves up with the output.
-	ai_filter->projection_map = std::move(filter.projection_map);
+	auto output_map = std::move(filter.projection_map);
 	filter.projection_map.clear();
-	filter.ResolveOperatorTypes();
-	ai_filter->children.push_back(std::move(filter_slot));
-	ai_filter->ResolveOperatorTypes();
-	filter_slot = std::move(ai_filter);
+	if (filter.expressions.empty()) {
+		// no relational remainder: the node takes its place
+		filter.expressions.push_back(std::move(node));
+		filter.ResolveOperatorTypes();
+	} else {
+		filter.ResolveOperatorTypes();
+		auto ai_filter = make_uniq<LogicalFilter>();
+		ai_filter->expressions.push_back(std::move(node));
+		ai_filter->children.push_back(std::move(filter_slot));
+		ai_filter->ResolveOperatorTypes();
+		filter_slot = std::move(ai_filter);
+	}
+	if (!asking.empty()) {
+		auto upper = make_uniq<LogicalFilter>();
+		upper->expressions = std::move(asking);
+		upper->children.push_back(std::move(filter_slot));
+		upper->ResolveOperatorTypes();
+		filter_slot = std::move(upper);
+	}
+	auto &top = filter_slot->Cast<LogicalFilter>();
+	top.projection_map = std::move(output_map);
+	top.ResolveOperatorTypes();
 }
 
 bool AIPredicateRewrite::RewriteMixedFilter(unique_ptr<LogicalOperator> &filter_slot) {

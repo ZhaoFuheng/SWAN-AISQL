@@ -1,0 +1,233 @@
+# name: test/sql/region/lazy_call_positions.test
+# description: A model call the plan as written asks for some rows only is not asked for every row
+# group: [region]
+
+#              (a region asks its call once for every distinct input it is given. That costs nothing where the
+#              query evaluates the call for every row, and too much where it does not: in `a.k < c.k + 25 OR
+#              ai_filter(a.x, c.y)` the comparison decides most pairs and the model is asked about the rest, in
+#              CASE WHEN a.k < 30 THEN true ELSE ai_filter(a.x) END likewise. Above a join such a call was moved
+#              into a region all the same, and asked for every pair: 400 calls where the plan as written makes
+#              105, 410 for 49 with a predicate on one table beside it. A conjunct that only HOLDS a call
+#              (`ai_filter(a.x, c.y) OR a.k < c.k`) was asked before the predicates the planner orders, for the
+#              rows they then removed: 15 calls for 1. Now a call at such a position stays where it is, and a
+#              conjunct no node can hold is asked after the node, for the rows it keeps. Each shape runs with the
+#              whole optimizer stack off and then in both join modes, one request in flight.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS k, (i % 3)::INTEGER AS g, 'a ' || i AS t FROM range(40) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT i::INTEGER AS k, (i % 2)::INTEGER AS g, 'b ' || i AS t FROM range(10) r(i);
+
+statement ok
+CREATE TABLE b_one AS SELECT 2::INTEGER AS k, 0::INTEGER AS g, 'b 2' AS t;
+
+statement ok
+CREATE TABLE calls (shape VARCHAR, plan VARCHAR, n BIGINT, n_rows BIGINT);
+
+# ---- above a join
+# the call in the second operand of an OR; with a predicate on one table beside it
+statement ok
+CREATE VIEW j_or AS SELECT a.k, b.k AS bk FROM a, b WHERE a.k < b.k + 25 OR ai_filter('[p=50] m? ' || a.t || ' / ' || b.t);
+
+statement ok
+CREATE VIEW j_or_unary AS SELECT a.k, b.k AS bk FROM a, b
+WHERE (a.k < b.k + 25 OR ai_filter('[p=50] m? ' || a.t || ' / ' || b.t)) AND ai_filter('[p=50] u? ' || b.t);
+
+# in the WHEN of a CASE (the condition selects rows as a filter does)
+statement ok
+CREATE VIEW j_case_when AS SELECT a.k, b.k AS bk FROM a, b
+WHERE CASE WHEN (a.k < b.k + 25 OR ai_filter('[p=50] m? ' || a.t || ' / ' || b.t)) THEN true ELSE false END;
+
+# in a CASE result, in a later argument of COALESCE
+statement ok
+CREATE VIEW j_case AS SELECT a.k, b.k AS bk FROM a, b
+WHERE CASE WHEN a.k < b.k + 25 THEN true ELSE ai_filter('[p=50] m? ' || a.t || ' / ' || b.t) END AND ai_filter('[p=50] u? ' || b.t);
+
+statement ok
+CREATE VIEW j_coalesce AS SELECT a.k, b.k AS bk FROM a, b
+WHERE coalesce(CASE WHEN a.k < b.k + 25 THEN true END, ai_filter('[p=50] m? ' || a.t || ' / ' || b.t)) AND ai_filter('[p=50] u? ' || b.t);
+
+# over a key join, the call on one table
+statement ok
+CREATE VIEW j_key AS SELECT a.k, b.k AS bk FROM a JOIN b ON a.g = b.g
+WHERE (a.k < 30 OR ai_filter('[p=50] m? ' || a.t)) AND ai_filter('[p=50] u? ' || b.t);
+
+# the call in the FIRST operand (asked for every pair as written too), beside a predicate that fails every row of b,
+# and beside a node of two predicates the first of which fails every pair
+statement ok
+CREATE VIEW j_first AS SELECT a.k, b.k AS bk FROM a, b_one b
+WHERE (ai_filter('[p=100] po? ' || b.t || ' / ' || a.t) OR b.k < a.k) AND ai_filter('[p=0] u never? ' || b.t);
+
+statement ok
+CREATE VIEW j_first_node AS SELECT a.k, b.k AS bk FROM a JOIN b ON a.g = b.g
+WHERE ai_filter('[p=0] m never? ' || a.t || ' / ' || b.t) AND (ai_filter('[p=30] po? ' || a.t || ' / ' || b.t) OR a.k < b.k)
+  AND ai_filter('[p=100] u? ' || b.t);
+
+# a conjunct that holds a call on ONE table, where no predicate can be pushed below the join (the table is the
+# padded side of a LEFT JOIN): it is asked before the predicates on the pair, as written, and keeps two rows of a
+statement ok
+CREATE VIEW j_one_table AS SELECT a.k, b.k AS bk FROM b LEFT JOIN a ON b.g = a.g
+WHERE (ai_filter('[p=0] o never? ' || a.t) OR a.k < 3) AND ai_filter('[p=50] m? ' || a.t || ' / ' || b.t)
+  AND ai_filter('[p=50] m2? ' || b.t || ' / ' || a.t);
+
+# a call compared with a column of the other table, beside a predicate that fails every row of b
+statement ok
+CREATE VIEW j_compare AS SELECT a.k, b.k AS bk FROM a, b
+WHERE ai_complete('[p=100] say ' || a.t) = b.t AND ai_filter('[p=0] u never? ' || b.t);
+
+# in the SELECT list
+statement ok
+CREATE VIEW j_select AS SELECT a.k, b.k AS bk, (a.k < b.k + 25 OR ai_filter('[p=50] m? ' || a.t || ' / ' || b.t)) AS v FROM a, b;
+
+# ---- on one table
+statement ok
+CREATE VIEW s_or AS SELECT a.k FROM a WHERE (a.k < 30 OR ai_filter('[p=50] m? ' || a.t)) AND ai_filter('[p=50] u? ' || a.t);
+
+statement ok
+CREATE VIEW s_case AS SELECT a.k FROM a WHERE CASE WHEN a.k < 30 THEN true ELSE ai_filter('[p=50] m? ' || a.t) END AND ai_filter('[p=50] u? ' || a.t);
+
+# the call in the first operand, tied to a column: the conjunct keeps it, and the other predicate is asked for the
+# three rows it leaves
+statement ok
+CREATE VIEW s_first AS SELECT a.k FROM a WHERE (ai_filter('[p=0] o never? ' || a.t) OR a.k < 3) AND ai_filter('[p=50] u? ' || a.t);
+
+# ---- the call asked for every row as written: the regions stay
+statement ok
+CREATE VIEW e_or AS SELECT a.k, b.k AS bk FROM a, b WHERE ai_filter('[p=50] m? ' || a.t || ' / ' || b.t) OR a.k < b.k + 25;
+
+# the same call in both operands (an IN list around one call)
+statement ok
+CREATE VIEW e_in AS SELECT a.k, b.k AS bk FROM a, b WHERE lower(ai_complete('[p=100] say ' || a.t)) IN ('ok', 'yes') AND b.k < 3;
+
+foreach shape j_or j_or_unary j_case_when j_case j_coalesce j_key j_first j_first_node j_one_table j_compare j_select s_or s_case s_first e_or e_in
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE written_{shape} AS SELECT * FROM {shape};
+
+statement ok
+INSERT INTO calls SELECT '{shape}', 'written', (SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage()), (SELECT count(*) FROM written_{shape});
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+foreach mode factor pushdown
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE {mode}_{shape} AS SELECT * FROM {shape};
+
+statement ok
+INSERT INTO calls SELECT '{shape}', '{mode}', (SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage()), (SELECT count(*) FROM {mode}_{shape});
+
+# the rows of the plan as written: none more, none missing
+query I
+SELECT count(*) FROM ((SELECT * FROM {mode}_{shape} EXCEPT ALL SELECT * FROM written_{shape}) UNION ALL (SELECT * FROM written_{shape} EXCEPT ALL SELECT * FROM {mode}_{shape}));
+----
+0
+
+endloop
+
+statement ok
+RESET ai_join_factorize;
+
+endloop
+
+query II
+SELECT count(*), count(DISTINCT shape) FROM calls;
+----
+48	16
+
+# what the plan as written asks, and the rows it returns
+query III
+SELECT shape, n, n_rows FROM calls WHERE plan = 'written' ORDER BY ALL;
+----
+e_in	40	120
+e_or	400	342
+j_case	49	138
+j_case_when	105	342
+j_coalesce	49	138
+j_compare	10	0
+j_first	1	0
+j_first_node	145	0
+j_key	17	47
+j_one_table	39	2
+j_or	105	342
+j_or_unary	49	138
+j_select	400	400
+s_case	43	22
+s_first	43	2
+s_or	43	22
+
+# never more than the plan as written
+query IIII
+SELECT o.shape, o.plan, o.n, w.n FROM calls o JOIN calls w ON w.shape = o.shape AND w.plan = 'written'
+WHERE o.plan <> 'written' AND o.n > w.n ORDER BY ALL;
+----
+
+# and where the call is asked for some rows only, exactly as many
+query IIII
+SELECT o.shape, o.plan, o.n, w.n FROM calls o JOIN calls w ON w.shape = o.shape AND w.plan = 'written'
+WHERE o.plan <> 'written' AND o.n <> w.n AND o.shape NOT IN ('j_first_node', 'e_or', 'e_in', 'j_select') ORDER BY ALL;
+----
+
+# ---- the plans. The call of a later operand stays in the filter: no region
+query II
+EXPLAIN SELECT * FROM j_or;
+----
+physical_plan	<!REGEX>:(?s).*Ai Region.*
+
+# a call the query asks for every row keeps its region: the first operand of an OR, the one call of an IN list, an
+# OR in the SELECT list (computed for every row whatever its first operand says)
+query II
+EXPLAIN SELECT * FROM e_or;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*
+
+query II
+EXPLAIN SELECT * FROM e_in;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*
+
+query II
+EXPLAIN SELECT * FROM j_select;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*
+
+# beside a predicate on one table, that predicate's region stands below the join and the conjunct that holds the
+# pair's call is tested above it
+query II
+EXPLAIN SELECT * FROM j_or_unary;
+----
+physical_plan	<REGEX>:(?s).*Filter.*ai_filter.*m\?.*Ai Region.*u\?.*
+
+statement ok
+CALL ai_mock_stop();

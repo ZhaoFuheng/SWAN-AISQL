@@ -1,0 +1,323 @@
+# name: test/sql/region/push_below_cross_product_empty_input.test
+# description: A region pushed below a cross product asks the model nothing when the join's other input has no row
+# group: [region]
+
+#              (a region whose call reads one input of a cross product is pushed below it, onto that input: the
+#              model is asked once per row of the input instead of once per joined row. That costs nothing while
+#              every row of the input reaches the output, which holds only where the other input has a row. Where
+#              it has none the join is empty and the plan as written asks nothing: SELECT ai_complete(a.x) FROM
+#              a, c with no row in c made one call per row of a for an empty result, and a predicate on a AND one
+#              on the pair made 8 calls where the plan as written makes 4. Now the pushed side stands behind a
+#              gate that a one-row probe of the other input opens. The probe is a copy of that input without its
+#              AI predicates, so finding the row makes no call. Each shape runs with the whole optimizer stack
+#              off and then in both join modes, one request in flight.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS k, 'a ' || i AS x FROM range(8) r(i);
+
+# c: six rows. c_none: never had a row. c_del: had five, all deleted (its statistics still count them).
+statement ok
+CREATE TABLE c AS SELECT i::INTEGER AS k, 'c ' || i AS z, 'same' AS s FROM range(6) r(i);
+
+statement ok
+CREATE TABLE c_none (k INTEGER, z VARCHAR, s VARCHAR);
+
+statement ok
+CREATE TABLE c_del AS SELECT i::INTEGER AS k, 'c ' || i AS z, 'same' AS s FROM range(5) r(i);
+
+statement ok
+DELETE FROM c_del;
+
+statement ok
+CREATE TABLE a_none (k INTEGER, x VARCHAR);
+
+statement ok
+CREATE TABLE calls (shape VARCHAR, plan VARCHAR, n BIGINT, n_rows BIGINT);
+
+# ---- the other input has no row
+# a call in the SELECT list: the table never had a row, lost its rows, loses them to a filter at run time
+statement ok
+CREATE VIEW e_select_none AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t FROM a, c_none c;
+
+statement ok
+CREATE VIEW e_select_deleted AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t FROM a, c_del c;
+
+statement ok
+CREATE VIEW e_select_filtered AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t FROM a, (SELECT * FROM c WHERE z LIKE 'q%') c;
+
+statement ok
+CREATE VIEW e_classify_filtered AS SELECT a.x, ai_classify('[p=100] kind ' || a.x, ['u', 'v']) AS t FROM a, (SELECT * FROM c WHERE z LIKE 'q%') c;
+
+# the empty input written first
+statement ok
+CREATE VIEW e_select_first AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t FROM c_none c, a;
+
+# a predicate on a and one on the pair: DuckDB knows the column of the empty table as a constant, so the pair
+# predicate reads a alone and stands above the join in the plan as written
+statement ok
+CREATE VIEW e_filter_pair AS SELECT a.x FROM a, c_none c
+WHERE ai_filter('[p=100] a? ' || a.x) AND ai_filter('[p=100] ac? ' || a.x || ' / ' || c.z);
+
+# a predicate on a alone; with a call in the SELECT list
+statement ok
+CREATE VIEW e_filter AS SELECT a.x FROM a, (SELECT * FROM c WHERE z LIKE 'q%') c WHERE ai_filter('[p=100] a? ' || a.x);
+
+statement ok
+CREATE VIEW e_filter_select AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t FROM a, (SELECT * FROM c WHERE z LIKE 'q%') c
+WHERE ai_filter('[p=100] a? ' || a.x);
+
+# a call on each input: either one empty
+statement ok
+CREATE VIEW e_both_c AS SELECT ai_complete('[p=100] say ' || a.x) AS t, ai_complete('[p=100] tell ' || c.z) AS u FROM a, c_none c;
+
+statement ok
+CREATE VIEW e_both_a AS SELECT ai_complete('[p=100] say ' || a.x) AS t, ai_complete('[p=100] tell ' || c.z) AS u FROM a_none a, c;
+
+# three inputs, the empty one joined last and joined first
+statement ok
+CREATE VIEW e_three_last AS SELECT ai_complete('[p=100] say ' || a.x) AS t FROM a, c, c_none n;
+
+statement ok
+CREATE VIEW e_three_first AS SELECT ai_complete('[p=100] say ' || a.x) AS t FROM c_none n, a, c;
+
+# the other input holds an AI predicate of its own (the probe copies the input without it), and passes no row
+# of an empty table to it
+statement ok
+CREATE VIEW e_other_ai AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t FROM a, (SELECT * FROM c_none WHERE ai_filter('[p=100] c? ' || z)) c;
+
+# the other input draws: no copy can stand for it, so the region stays above the join
+statement ok
+CREATE VIEW e_draw AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, c.r < 2 AS low FROM a, (SELECT z, random() AS r FROM c_none) c;
+
+# ---- the other input has rows: the same calls as before, the same rows
+statement ok
+CREATE VIEW r_select AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, c.z FROM a, c;
+
+statement ok
+CREATE VIEW r_filter_pair AS SELECT a.x, c.z FROM a, c
+WHERE ai_filter('[p=50] a? ' || a.x) AND ai_filter('[p=100] ac? ' || a.x || ' / ' || c.s);
+
+statement ok
+CREATE VIEW r_both AS SELECT a.x, c.z, ai_complete('[p=100] say ' || a.x) AS t, ai_complete('[p=100] tell ' || c.z) AS u FROM a, c;
+
+statement ok
+CREATE VIEW r_three AS SELECT a.x, c.z, d.k, ai_complete('[p=100] say ' || a.x) AS t FROM a, c, c AS d;
+
+statement ok
+CREATE VIEW r_other_ai AS SELECT a.x, c.z, ai_complete('[p=100] say ' || a.x) AS t FROM a, (SELECT * FROM c WHERE ai_filter('[p=50] c? ' || z)) c;
+
+statement ok
+CREATE VIEW r_draw AS SELECT a.x, c.z, ai_complete('[p=100] say ' || a.x) AS t, c.r < 2 AS low FROM a, (SELECT z, random() AS r FROM c) c;
+
+# a scalar subquery always returns a row (NULL over an empty table): no probe, and the calls of the plan as written
+statement ok
+CREATE VIEW r_scalar AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, s.m FROM a, (SELECT max(k) AS m FROM c) s;
+
+statement ok
+CREATE VIEW r_scalar_none AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, s.m FROM a, (SELECT max(k) AS m FROM c_none) s;
+
+statement ok
+CREATE VIEW r_values AS SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, v.w FROM a, (VALUES (1), (2)) v(w);
+
+foreach shape e_select_none e_select_deleted e_select_filtered e_classify_filtered e_select_first e_filter_pair e_filter e_filter_select e_both_c e_both_a e_three_last e_three_first e_other_ai e_draw r_select r_filter_pair r_both r_three r_other_ai r_draw r_scalar r_scalar_none r_values
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE written_{shape} AS SELECT * FROM {shape};
+
+statement ok
+INSERT INTO calls SELECT '{shape}', 'written', (SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage()), (SELECT count(*) FROM written_{shape});
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+foreach mode factor pushdown
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE {mode}_{shape} AS SELECT * FROM {shape};
+
+statement ok
+INSERT INTO calls SELECT '{shape}', '{mode}', (SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage()), (SELECT count(*) FROM {mode}_{shape});
+
+# the rows of the plan as written: none more, none missing
+query I
+SELECT count(*) FROM ((SELECT * FROM {mode}_{shape} EXCEPT ALL SELECT * FROM written_{shape}) UNION ALL (SELECT * FROM written_{shape} EXCEPT ALL SELECT * FROM {mode}_{shape}));
+----
+0
+
+endloop
+
+statement ok
+RESET ai_join_factorize;
+
+endloop
+
+# every shape was measured in all three plans
+query II
+SELECT count(*), count(DISTINCT shape) FROM calls;
+----
+69	23
+
+# an input without a row: no row, and not one call, in either mode
+query IIII
+SELECT shape, plan, n, n_rows FROM calls WHERE shape LIKE 'e\_%' ESCAPE '\' AND plan <> 'written' AND (n <> 0 OR n_rows <> 0) ORDER BY ALL;
+----
+
+# never more calls than the plan as written
+query IIII
+SELECT o.shape, o.plan, o.n, w.n FROM calls o JOIN calls w ON w.shape = o.shape AND w.plan = 'written'
+WHERE o.plan <> 'written' AND o.n > w.n ORDER BY ALL;
+----
+
+# the plan as written asks nothing either where the call stands above the join, and asks the predicate on a for
+# each of its eight rows where DuckDB pushes it below
+query II
+SELECT shape, n FROM calls WHERE shape LIKE 'e\_%' ESCAPE '\' AND plan = 'written' ORDER BY ALL;
+----
+e_both_a	0
+e_both_c	0
+e_classify_filtered	0
+e_draw	0
+e_filter	8
+e_filter_pair	8
+e_filter_select	8
+e_other_ai	0
+e_select_deleted	0
+e_select_filtered	0
+e_select_first	0
+e_select_none	0
+e_three_first	0
+e_three_last	0
+
+# an input with rows: the calls and the rows of the plan as written, in both modes
+query III
+SELECT shape, n, n_rows FROM calls WHERE shape LIKE 'r\_%' ESCAPE '\' AND plan = 'written' ORDER BY ALL;
+----
+r_both	14	48
+r_draw	8	48
+r_filter_pair	13	30
+r_other_ai	14	24
+r_scalar	8	8
+r_scalar_none	8	8
+r_select	8	48
+r_three	8	288
+r_values	8	16
+
+query IIII
+SELECT o.shape, o.plan, o.n, w.n FROM calls o JOIN calls w ON w.shape = o.shape AND w.plan = 'written'
+WHERE o.shape LIKE 'r\_%' ESCAPE '\' AND o.plan <> 'written' AND (o.n <> w.n OR o.n_rows <> w.n_rows) ORDER BY ALL;
+----
+
+# ---- the plan: the region below the join, its input behind the gate; the probe reads one row of the other input
+query II
+EXPLAIN SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, c.z FROM a, c;
+----
+physical_plan	<REGEX>:(?s).*Cross Product.*Ai Region.*Cross Product.*Limit: 1.*
+
+# a scalar subquery and a VALUES list need no probe
+query II
+EXPLAIN SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, s.m FROM a, (SELECT max(k) AS m FROM c) s;
+----
+physical_plan	<!REGEX>:(?s).*Limit: 1.*
+
+query II
+EXPLAIN SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, v.w FROM a, (VALUES (1), (2)) v(w);
+----
+physical_plan	<!REGEX>:(?s).*Limit: 1.*
+
+# nor does a scalar subquery whose value is not read (one constant row is left of it), or a SELECT without a table
+query II
+EXPLAIN SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t FROM a, (SELECT max(k) AS m FROM c) s;
+----
+physical_plan	<!REGEX>:(?s).*Limit: 1.*
+
+query II
+EXPLAIN SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, s.one FROM a, (SELECT 1 AS one) s;
+----
+physical_plan	<!REGEX>:(?s).*Limit: 1.*
+
+# two regions on one input share one gate; a region on each input has a gate each
+query II
+EXPLAIN SELECT ai_complete('[p=100] say ' || a.x) AS t, ai_classify('[p=100] kind ' || a.x, ['u', 'v']) AS u, c.z FROM a, c;
+----
+physical_plan	<!REGEX>:(?s).*Limit: 1.*Limit: 1.*
+
+query II
+EXPLAIN SELECT ai_complete('[p=100] say ' || a.x) AS t, ai_complete('[p=100] tell ' || c.z) AS u FROM a, c;
+----
+physical_plan	<REGEX>:(?s).*Limit: 1.*Limit: 1.*
+
+# an input that draws cannot be copied: the region stays above the join
+query II
+EXPLAIN SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, c.r < 2 AS low FROM a, (SELECT z, random() AS r FROM c) c;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Cross Product.*
+
+query II
+EXPLAIN SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, c.r < 2 AS low FROM a, (SELECT z, random() AS r FROM c) c;
+----
+physical_plan	<!REGEX>:(?s).*Cross Product.*Ai Region.*
+
+# ---- under a LIMIT the pushed side is still capped: three rows for three calls, none where the other input is empty
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query II
+SELECT count(t), count(*) FROM (SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, c.z FROM a, c LIMIT 3);
+----
+3	3
+
+query I
+SELECT coalesce(sum(llm_calls), 0) FROM ai_usage();
+----
+3
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query II
+SELECT count(t), count(*) FROM (SELECT a.x, ai_complete('[p=100] say ' || a.x) AS t, c.z FROM a, c_none c LIMIT 3);
+----
+0	0
+
+query I
+SELECT coalesce(sum(llm_calls), 0) FROM ai_usage();
+----
+0
+
+statement ok
+CALL ai_mock_stop();

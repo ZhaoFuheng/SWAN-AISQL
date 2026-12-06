@@ -12,6 +12,8 @@
 // Yannakakis semi-join reducer, which runs earlier and is purely relational -- no AI in the reduction), then the
 // join fans the single appended result column out to every output row. Same LLM calls as Stage 1 (both dedup to
 // the surviving distinct keys), identical results, but the region buffers |S| rows instead of the whole fan-out.
+// A cross product has no key to reduce S by, and keeps every row of S only where its other input has a row: there
+// S's rows pass a gate first, which a one-row probe of the other input opens (TryPushBelowJoin).
 // Multi-side keys (the AI call reads both sides) keep the Stage-1 region above the join.
 //===----------------------------------------------------------------------===//
 
@@ -19,6 +21,8 @@
 
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+
+#include <unordered_set>
 
 namespace duckdb {
 
@@ -40,6 +44,17 @@ private:
 	//! whose AI call reads columns from exactly one side, push the region onto that side (the projection's
 	//! expressions are inlined into the call; consumers are rebound through the projection). No-op otherwise.
 	void TryPushBelowJoin(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> &root);
+	//! The probe that opens the gate of a side below a cross product: SELECT true FROM <copy> LIMIT 1 over a copy
+	//! of `other` (the join's other input) kept to its relational skeleton, so finding the row makes no model
+	//! call. Null where no copy can stand for `other` (a draw, an AI call outside a filter).
+	unique_ptr<LogicalOperator> BuildRowProbe(unique_ptr<LogicalOperator> &other);
+	//! `input` behind its gate: its rows, under its own column bindings, where `probe` returns a row and none
+	//! where it returns none.
+	unique_ptr<LogicalOperator> GateByRowProbe(unique_ptr<LogicalOperator> input, unique_ptr<LogicalOperator> probe);
+	//! Is the join input `side` behind a gate already (below the regions pushed onto it before)?
+	bool SideIsGated(const LogicalOperator &side) const;
+	//! The gates this pass has built.
+	std::unordered_set<const LogicalOperator *> row_gates;
 	//! Filter(#region) over a folded region over a chain of cross products and INNER equi-joins -> one factor
 	//! graph over the chain's base sides; the joins' equalities become exact (call-free) edges. Under an
 	//! aggregate, a DISTINCT or a MARK join the chain may also hold plain predicates between two sides (a

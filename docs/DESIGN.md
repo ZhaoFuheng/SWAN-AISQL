@@ -101,10 +101,12 @@ Three consequences follow.
   them, and the rest for the pairs those keep, so a condition that cannot be computed for a row or a
   pair the keys remove (`l.v + r.v > 0` overflows there) never meets it. Where it cannot be computed
   for a pair that is left, the graph does not stop there: the pair stays, as one the condition may hold
-  for, and the error is raised when both rows have passed everything else and the model would be
-  asked about the pair, which is when the plan the query writes evaluates the condition for it. A pair
-  that is never asked, because another join's condition or the model removes one of its rows, raises
-  nothing.
+  for, and the plain conditions as a whole decide. The query fails, before any call, exactly when
+  they join the pair's two rows: each row has a partner under every join condition and no input of
+  the join is empty, which is where the join of the plan without the graph computes the condition. A
+  pair one of whose rows another join's condition removes, or that meets an empty input, raises
+  nothing. What the model would answer about a row, and what the consumer above the join needs (a
+  DISTINCT or an `EXISTS` stops at a row's first match), do not enter into it.
   The pairs asked are the pairs the filter keeps and nothing else, as in the
   plan the query writes; what the graph adds is what it adds to any semantic join: a side that only
   has to exist stops at its first match, and a count reads multiplicities in place of rows. An
@@ -146,7 +148,9 @@ semantic decision**, and semantic placement happens before physical factorisatio
   4  region            place the node, or a lone AI call, in a region: row -> distinct-value currency
   5  join factorize    a node over a chain of cross products and inner equi-joins becomes a factor graph
                        (pair domains, never the product; a join's equality is an exact edge; under an
-                       aggregate, DISTINCT or EXISTS a plain predicate between two tables is a pair filter)
+                       aggregate, DISTINCT or EXISTS a plain predicate between two tables is a pair filter);
+                       a region that reads one input of a cross product goes below it, behind a gate that
+                       a one-row probe of the other input opens: an input without a row costs no call
   6  limit / exists    push a LIMIT k or an EXISTS into the region or graph: stop once k survivors are known
                        (through a plain DISTINCT too: then k *distinct* survivors over the DISTINCT's columns;
                        a DISTINCT, min or max that reads one side of a join is an EXISTS on that side)
@@ -193,7 +197,10 @@ inside the aggregate operator: the projection that computes it, for every input 
 physical plan. The region stage therefore takes the calls out of the aggregate's keys, arguments and
 FILTER clauses itself, under the same rule as for a projection: only a call the aggregate evaluates on
 every row (the first WHEN of a CASE, the first argument of a COALESCE; never a later branch or a
-fallback, which run for some of the rows only: `test/sql/functions/coalesce_fallback_laziness.test`). The 6,000 rows of a table with 10 distinct
+fallback, which run for some of the rows only: `test/sql/functions/coalesce_fallback_laziness.test`).
+In a filter the later operands of an AND or OR are such positions too (`a.k < c.k OR ai_filter(a.x, c.y)`
+asks the model about the pairs the comparison leaves open), and a conjunct that only holds a call on a
+pair is tested after the predicates the planner orders: `test/sql/region/lazy_call_positions.test`. The 6,000 rows of a table with 10 distinct
 texts are then folded before anything is asked, and over a join the region folds the joined rows, where
 the call used to meet each of them through the local cache. The test is
 `test/sql/region/aggregate_ai_calls.test`.
@@ -539,6 +546,9 @@ once, and a semantic filter sealed inside one runs on its **full base table** no
 selective the outer query is. The default answer is to inline the CTE (`ai_inline_ai_ctes`); with
 inlining off, the CTE stays materialised and *demand reduction* carries its readers' join keys into
 the body instead, taking a demand only from a join side whose unmatched rows the join drops.
+A body whose rows are numbered or cut off in arrival order (a window function, a LIMIT, a sample) is
+never inlined: each reference would number or cut its own copy, and DuckDB's own decorrelation of a
+subquery joins on such a number (`test/sql/optimizer/order_dependent_cte_not_inlined.test`).
 
 Three distinct mechanisms must cross that boundary, and they are not interchangeable:
 
@@ -729,7 +739,7 @@ latency column also compares the provider's load on those days. Quality, calls a
 | SemBench ECOMM (14q) | **0.832**, 15,746 ± 0, $6.74, 1,221 ± 0s | 0.814, 15,732 ± 0, $5.77, 830 ± 0s | LOTUS 0.639, 17,805 ± 1, $6.41, 1,554 ± 10s; Palimpzest 0.739, 18,194 ± 0, $16.74, 1,396 ± 0s (q14 is our program, SemBench wrote none; q12 assembles its JSON from two generated fields) |
 | SemBench MMQA (11q) | 0.648, 16,540 ± 0, $2.41, 1,261 ± 1s | 0.599, 14,140 ± 0, $1.93, 1,005 ± 0s | LOTUS 0.679, 18,922 ± 0, $2.51, 1,359 ± 3s; Palimpzest 0.687, 46,343 ± 0, $13.79, 3,231 ± 3s |
 | agent_bench Q1–Q30 | **1.000**, 10,996 ± 1 calls, $0.28, 731 ± 0s | — | LOTUS 0.632*, 25,741 ± 0, $2.90, 1,788 ± 4s; BlendSQL 0.714*, 25,441 ± 0, $2.91, 1,955 ± 5s; Palimpzest 1.5.3 (Abacus optimizer) 0.735*, 25,777 ± 0, $6.82, 2,037 ± 3s; PLOP-DP (public Morrila fork) 1.000, 13,327 ± 0, $0.50, 903 ± 0s; Sema 0.672*, 245,857 ± 0, $20.40, 13,009 ± 36s |
-| SWAN 2.0 (120q, 4 BIRD databases) | 0.777, **18,560 ± 7** calls, **$1.99**, **1,659 ± 2s** | — | LOTUS 0.752, 69,204 ± 0, $4.04, 3,998 ± 2s; BlendSQL 0.761, 59,620 ± 0, $4.95, 4,950 ± 3s; Palimpzest (Abacus optimizer) 0.778, 70,925 ± 0, $9.81, 5,181 ± 9s; PLOP-DP 0.698 ± 0.001, 25,635 ± 3, $1.11, 10,179 ± 2s; Sema 0.757, 57,005 ± 0, $3.05, 3,246 ± 13s |
+| SWAN 2.0 (120q, 4 BIRD databases) | 0.777, **18,549 ± 9** calls, **$1.99**, **1,659 ± 3s** | — | LOTUS 0.752, 69,204 ± 0, $4.04, 3,998 ± 2s; BlendSQL 0.761, 59,620 ± 0, $4.95, 4,950 ± 3s; Palimpzest (Abacus optimizer) 0.778, 70,925 ± 0, $9.81, 5,181 ± 9s; PLOP-DP 0.698 ± 0.001, 25,635 ± 3, $1.11, 10,179 ± 2s; Sema 0.757, 57,005 ± 0, $3.05, 3,246 ± 13s |
 
 Quality is each suite's own metric (F1 / ARI / row-multiset F1; agent_bench uses the deterministic
 LIMIT-free PLOP ground truth, generated by the public fork's un-rewritten execution; the LIMITs that select a

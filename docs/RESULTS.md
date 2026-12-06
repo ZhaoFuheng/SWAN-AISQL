@@ -74,7 +74,7 @@ every system plans itself)
 | Palimpzest 1.5.3 (Abacus optimizer) | 0.778 | 70,925 ± 0 | $9.81 | 5,181 ± 9 s |
 | PLOP-DP | 0.698 ± 0.001 | 25,635 ± 3 | $1.11 | 10,179 ± 2 s |
 | Sema | 0.757 | 57,005 ± 0 | $3.05 | 3,246 ± 13 s |
-| **SWAN-AISQL** | 0.777 | **18,560 ± 7** | **$1.99** | **1,659 ± 2 s** |
+| **SWAN-AISQL** | 0.777 | **18,549 ± 9** | **$1.99** | **1,659 ± 3 s** |
 
 Quality is at parity among LOTUS, BlendSQL, Palimpzest, Sema and SWAN (the model's verdicts bound it); calls, cost
 and latency are the separation.

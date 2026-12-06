@@ -1,5 +1,5 @@
 # name: test/sql/factor_join/pair_filter_error_when_reached.test
-# description: A plain condition that fails on a pair raises its error only when the model would be asked about that pair
+# description: A plain condition that fails on a pair raises its error only where the plain conditions join the pair's two rows
 # group: [factor_join]
 
 #              (the graph decides a plain condition between two tables before any call. Where the condition cannot
@@ -7,9 +7,11 @@
 #              then, although the query may never have shown the condition that row: another join removes it. The
 #              graph followed join keys (pair_filter_unmatched_pairs.test, pair_filter_join_removed_rows.test) but
 #              not a join with one more condition, l JOIN m ON l.k = m.k AND l.w < m.w, nor a join on a condition
-#              alone. Now such a pair is kept as one the condition may hold for, and the error is raised when both
-#              rows have passed everything else and the model would be asked about the pair: the moment the plan
-#              the query writes evaluates the condition for it too. A pair never asked raises nothing.)
+#              alone. Now such a pair is kept as one the condition may hold for, and the plain conditions as a
+#              whole decide: the error is raised, before any call, exactly when they join the pair's two rows,
+#              which is where the join of the plan without the graph computes the condition. A pair one of whose
+#              rows another join removes raises nothing. See pair_filter_error_joined_rows.test for the rule's
+#              other half: neither the model's answers nor the consumer above the join decide about the error.)
 
 require aisql
 
@@ -94,8 +96,7 @@ WHERE l.v + r.v > 0 AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
 2
 
 # ---------------------------------------------------------------------------------------------------------
-# 3. the error is the query's own where the pair is reached: nothing removes the row, and the model would be
-#    asked about it with r
+# 3. the error is the query's own where the pair is joined: no plain condition removes the row
 # ---------------------------------------------------------------------------------------------------------
 statement ok
 SELECT ai_local_cache_clear();
@@ -121,15 +122,26 @@ SELECT count(*) FROM l, r WHERE l.v + r.v > 0 AND l.w * r.v < 5 AND ai_filter('[
 ----
 2
 
-# a row the model rejects on its own is never asked about with r, and its pair raises nothing
+# a row the model would reject on its own is joined all the same: the plain conditions come before the model, as
+# they do in the plan without the graph
 statement ok
 SELECT ai_local_cache_clear();
 
-query I
+foreach mode pushdown factor
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+statement error
 SELECT count(*) FROM l, r WHERE ai_filter('[p=' || (CASE WHEN l.k = 2 THEN 0 ELSE 100 END)::VARCHAR || '] keep? ' || l.x)
   AND l.v + r.v > 0 AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
 ----
-2
+<REGEX>:.*Overflow in addition of INT32 \(2147483647 \+ 1\).*
+
+endloop
+
+statement ok
+RESET ai_join_factorize;
 
 # ---------------------------------------------------------------------------------------------------------
 # 4. more rows, beside the plan without the graph: every third row of lb holds the value and fails lb.w < mb.w
@@ -212,7 +224,7 @@ SELECT count(*) FROM ((SELECT * FROM got_unpacked EXCEPT SELECT * FROM ref_big) 
 ----
 0
 
-# and there too the error is the query's own where the pair is reached
+# and there too the error is the query's own where the pair is joined
 statement error
 SELECT count(*) FROM ul, ur WHERE ul.v + ur.v > 30 AND ai_filter('[p=50] lr? ' || ul.x || ' / ' || ur.y);
 ----
