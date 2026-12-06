@@ -1,7 +1,7 @@
 {
  "model": "gpt-5.6-luna",
  "concurrency": "20",
- "updated": "2026-12-05 01:14:16 MST",
+ "updated": "2026-12-06 01:41:14 MST",
  "per_query": {
   "q1": {
    "latency_s": 1.9,
@@ -17,7 +17,7 @@
    "recall": 1.0,
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-12-05 01:14:16 MST"
+   "ran_at": "2026-12-06 01:41:14 MST"
   },
   "q2": {
    "latency_s": 7.4,
@@ -33,7 +33,7 @@
    "recall": 1.0,
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-12-05 01:14:16 MST"
+   "ran_at": "2026-12-06 01:41:14 MST"
   },
   "q3": {
    "latency_s": 9.5,
@@ -49,10 +49,10 @@
    "rel_err": 0.1429,
    "quality": 0.857,
    "error": null,
-   "ran_at": "2026-12-05 01:14:16 MST"
+   "ran_at": "2026-12-06 01:41:14 MST"
   },
   "q4": {
-   "latency_s": 9.3,
+   "latency_s": 9.4,
    "llm_calls_fresh": 0,
    "llm_calls": 119,
    "cache_hits": 0,
@@ -65,7 +65,7 @@
    "rel_err": 0.2857,
    "quality": 0.714,
    "error": null,
-   "ran_at": "2026-12-05 01:14:16 MST"
+   "ran_at": "2026-12-06 01:41:14 MST"
   },
   "q5": {
    "latency_s": 3.0,
@@ -81,7 +81,7 @@
    "recall": 0.9,
    "quality": 0.9,
    "error": null,
-   "ran_at": "2026-12-05 01:14:16 MST"
+   "ran_at": "2026-12-06 01:41:14 MST"
   },
   "q6": {
    "latency_s": 3.7,
@@ -97,7 +97,7 @@
    "recall": 0.8,
    "quality": 0.8,
    "error": null,
-   "ran_at": "2026-12-05 01:14:16 MST"
+   "ran_at": "2026-12-06 01:41:14 MST"
   },
   "q7": {
    "latency_s": 1333.0,
@@ -113,7 +113,7 @@
    "recall": 0.829,
    "quality": 0.772,
    "error": null,
-   "ran_at": "2026-12-05 01:14:16 MST"
+   "ran_at": "2026-12-06 01:41:14 MST"
   },
   "q8": {
    "latency_s": 5.7,
@@ -129,7 +129,7 @@
    "rel_err": 0.0809,
    "quality": 0.919,
    "error": null,
-   "ran_at": "2026-12-05 01:14:16 MST"
+   "ran_at": "2026-12-06 01:41:14 MST"
   },
   "q9": {
    "latency_s": 8.3,
@@ -145,10 +145,10 @@
    "recall": 0.629,
    "quality": 0.79,
    "error": null,
-   "ran_at": "2026-12-05 01:14:16 MST"
+   "ran_at": "2026-12-06 01:41:14 MST"
   },
   "q10": {
-   "latency_s": 101.0,
+   "latency_s": 101.1,
    "llm_calls_fresh": 0,
    "llm_calls": 1864,
    "cache_hits": 0,
@@ -161,12 +161,12 @@
    "recall": 0.3,
    "quality": 0.426,
    "error": null,
-   "ran_at": "2026-12-05 01:14:16 MST"
+   "ran_at": "2026-12-06 01:41:14 MST"
   }
  },
  "total": {
   "n_queries": 10,
-  "latency_s": 1482.8,
+  "latency_s": 1483.0,
   "sweep_wall_s": 1483.2,
   "cost_usd": 2.2434,
   "tokens": 4921806,

@@ -117,7 +117,7 @@ static bool PlanDependsOnRowOrder(const LogicalOperator &op) {
 	return false;
 }
 
-static bool MarkAICTEsInline(LogicalOperator &op) {
+static bool MarkAICTEsInline(ClientContext &context, LogicalOperator &op) {
 	bool changed = false;
 	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
 		auto &cte = op.Cast<LogicalMaterializedCTE>();
@@ -128,15 +128,17 @@ static bool MarkAICTEsInline(LogicalOperator &op) {
 		// order, and joining on that number; inlined, the outer plan ran once per reference, the two copies were
 		// rewritten differently (a reduction here, the other build side there), numbered the rows differently,
 		// and the query returned rows of other outer rows: 48 where the answer is 112.
+		// And a body with a scan that is not known to repeat (a pipe): the first reference's copy would read it to
+		// its end.
 		if (cte.materialize != CTEMaterialize::CTE_MATERIALIZE_NEVER && !op.children.empty() &&
 		    PlanHasAIFunction(*op.children[0]) && !AIPlanHasVolatileNonAI(*op.children[0]) &&
-		    !PlanDependsOnRowOrder(*op.children[0])) {
+		    !PlanDependsOnRowOrder(*op.children[0]) && AIPlanIsKnownToRepeat(context, *op.children[0])) {
 			cte.materialize = CTEMaterialize::CTE_MATERIALIZE_NEVER;
 			changed = true;
 		}
 	}
 	for (auto &child : op.children) {
-		if (MarkAICTEsInline(*child)) {
+		if (MarkAICTEsInline(context, *child)) {
 			changed = true;
 		}
 	}
@@ -168,7 +170,8 @@ static void AisqlPreOptimizePlan(OptimizerExtensionInput &input, unique_ptr<Logi
 		AIRewriteLateralUnnests(input.optimizer.binder, plan);
 	}
 	if (AIBoolSetting(input.optimizer.context, "ai_inline_ai_ctes", true)) {
-		MarkAICTEsInline(*plan); // DuckDB's cte_inlining (a built-in, runs next) performs the inlining
+		// DuckDB's cte_inlining (a built-in, runs next) performs the inlining
+		MarkAICTEsInline(input.optimizer.context, *plan);
 	} else {
 		AIReduceCTEsByDemand(input.optimizer.binder, plan);
 	}

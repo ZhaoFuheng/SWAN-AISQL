@@ -21,6 +21,8 @@
 
 namespace duckdb {
 
+class LogicalGet;
+
 //! Reduce a subplan to its RELATIONAL SKELETON: AI predicates in filters are neutralised to TRUE
 //! (never spliced out -- removing the node drops its projection_map and shifts output bindings).
 //! False when an AI call sits somewhere unstrippable (a join condition, a projection). This is
@@ -38,9 +40,22 @@ bool AIPlanHasVolatileNonAI(const LogicalOperator &op);
 //! Does a second run of the plan under `op` return other rows than the first: what AIPlanHasVolatileNonAI finds
 //! (a volatile function, a sample the query did not ask to repeat, also where DuckDB moved it into the scan), or
 //! a LIMIT / top-N, which keeps whichever rows arrive first (unless its order names every column, so that rows
-//! that tie are the same row)? A COPY of such a plan holds other rows than the plan itself, so nothing is reduced
-//! or gated by one: the rows only the plan itself holds would be lost.
-bool AIPlanDrawsItsRows(LogicalOperator &op);
+//! that tie are the same row), or a scan that is not known to repeat (AIScanIsKnownToRepeat: a pipe hands its rows
+//! to whoever reads first)? A COPY of such a plan holds other rows than the plan itself, so nothing is reduced or
+//! gated by one: the rows only the plan itself holds would be lost.
+bool AIPlanDrawsItsRows(ClientContext &context, LogicalOperator &op);
+//! Is a second scan of `get` KNOWN to return what the first returns? A table is, and a function that says so to
+//! DuckDB (range): DuckDB's own rule for a plan that may run twice ends there. One more is taken as known: a
+//! reader of files (read_text, read_csv, read_parquet, ..) all of whose files are plain files. The files are the
+//! ones the scan resolved when it was bound, not the paths the query writes: read_text('stdin') is /dev/stdin
+//! under file_search_path = '/dev'. A pipe or a character device is read once (text piped into
+//! read_text('/dev/stdin'), a FIFO), and so is one of the process's own descriptors, whatever is behind it (a
+//! file redirected into /dev/stdin: two scans of it share one position on macOS). Any other table function may be
+//! a stream (an Arrow record batch reader is consumed by its first scan). Nothing is reduced or probed by a copy
+//! of a scan that is not known to repeat, and a CTE over one is not inlined into its readers.
+bool AIScanIsKnownToRepeat(ClientContext &context, const LogicalGet &get);
+//! Is every scan under `op` known to repeat?
+bool AIPlanIsKnownToRepeat(ClientContext &context, const LogicalOperator &op);
 //! The same over one operator's own expression slots only (no descent into its children).
 bool AIOperatorHasVolatileNonAI(const LogicalOperator &op);
 

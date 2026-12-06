@@ -25,8 +25,8 @@ protocol behind each table, and how to rerun every system, is in [aisql-bench/RE
 | Palimpzest 1.5.3 (Abacus optimizer) | 0.752 ± 0.010† | 68,456 ± 0 | $17.88 | 4,760 ± 2 s |
 | PLOP-DP | 0.690 ± 0.015† | 19,202 ± 15 | $1.70 | 1,637 ± 5 s |
 | Sema | 0.751 | 77,888 ± 0 | $4.46 | 3,181 ± 6 s |
-| **SWAN-AISQL** | **0.818** | 18,760 ± 0 | $2.24 | 1,483 ± 0 s |
-| SWAN-AISQL (Jev) | 0.795 | 18,797 ± 1 | $0.39 | 458 ± 0 s |
+| **SWAN-AISQL** | **0.818** | 18,760 ± 0 | $2.24 | 1,483 ± 1 s |
+| SWAN-AISQL (Jev) | 0.795 | 18,798 ± 1 | $0.39 | 457 ± 0 s |
 
 †On MOVIE's unordered LIMIT queries these systems return whichever rows arrive first, so their quality varies
 between replays.
@@ -45,7 +45,7 @@ tables that mix text and images). BlendSQL, PLOP and Sema take no images.
 |---|---|---|---|---|
 | LOTUS 1.2.4 | 0.679 | 18,922 ± 0 | $2.51 | 1,359 ± 3 s |
 | Palimpzest 1.5.3 (Abacus optimizer) | 0.687 | 46,343 ± 0 | $13.79 | 3,231 ± 3 s |
-| **SWAN-AISQL** | 0.648 | 16,540 ± 0 | $2.41 | 1,261 ± 1 s |
+| **SWAN-AISQL** | 0.648 | 16,540 ± 0 | $2.41 | 1,260 ± 0 s |
 | SWAN-AISQL (Jev) | 0.599 | 14,140 ± 0 | $1.93 | 1,005 ± 0 s |
 
 **Hybrid bench** (the 30 agent_bench queries of the PLOP paper, from the authors' public fork
@@ -58,7 +58,7 @@ tables that mix text and images). BlendSQL, PLOP and Sema take no images.
 | Palimpzest 1.5.3 (Abacus optimizer) | 0.735* | 25,777 ± 0 | $6.82 | 2,037 ± 3 s |
 | PLOP-DP | 1.000 | 13,327 ± 0 | $0.50 | 903 ± 0 s |
 | Sema | 0.672* | 245,857 ± 0 | $20.40 | 13,009 ± 36 s |
-| **SWAN-AISQL** | **1.000** | **10,996 ± 1** | **$0.28** | **731 ± 0 s** |
+| **SWAN-AISQL** | **1.000** | **10,997 ± 1** | **$0.28** | **732 ± 0 s** |
 
 SWAN and PLOP consume the same recorded verdict per shared prompt, so both match the ground truth (PLOP's
 un-rewritten execution) by construction; *the other systems' verdicts are independent samples, so their
@@ -74,7 +74,7 @@ every system plans itself)
 | Palimpzest 1.5.3 (Abacus optimizer) | 0.778 | 70,925 ± 0 | $9.81 | 5,181 ± 9 s |
 | PLOP-DP | 0.698 ± 0.001 | 25,635 ± 3 | $1.11 | 10,179 ± 2 s |
 | Sema | 0.757 | 57,005 ± 0 | $3.05 | 3,246 ± 13 s |
-| **SWAN-AISQL** | 0.777 | **18,549 ± 9** | **$1.99** | **1,659 ± 3 s** |
+| **SWAN-AISQL** | 0.777 | **18,544 ± 4** | **$1.99** | **1,660 ± 4 s** |
 
 Quality is at parity among LOTUS, BlendSQL, Palimpzest, Sema and SWAN (the model's verdicts bound it); calls, cost
 and latency are the separation.

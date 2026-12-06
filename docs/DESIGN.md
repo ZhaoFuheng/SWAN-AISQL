@@ -151,7 +151,8 @@ semantic decision**, and semantic placement happens before physical factorisatio
                        aggregate, DISTINCT or EXISTS a plain predicate between two tables is a pair filter);
                        a region that reads one input of a cross product goes below it, behind a gate that
                        a one-row probe of the other input opens: an input without a row costs no call
-                       (no probe, and no push, where the other input draws its rows)
+                       (no probe, and no push, where the other input draws its rows or is not known
+                       to return them to a second reader)
   6  limit / exists    push a LIMIT k or an EXISTS into the region or graph: stop once k survivors are known
                        (through a plain DISTINCT too: then k *distinct* survivors over the DISTINCT's columns;
                        a DISTINCT, min or max that reads one side of a join is an EXISTS on that side)
@@ -620,6 +621,21 @@ sample of a base table into the scan, which is asked too), with a LIMIT (it keep
 arrive first), or with a top-N whose order leaves rows tied (one ordered by every column it returns
 keeps the same rows on every run). `test/sql/optimizer/copy_of_drawn_rows.test`.
 
+Nor is a scan copied unless a second scan of it is known to return what the first returns. A table is,
+and a function that tells DuckDB so (`range`): DuckDB's own rule for a plan that may run twice ends
+there. One more is taken as known, a reader of files (`read_text`, `read_csv`, `read_parquet`, ..) all
+of whose files are plain files. A pipe is not one (`read_text('/dev/stdin')` with text piped in): it
+hands its rows to whoever reads first, so the copy would take them from the query's own scan. Nor are
+the process's own descriptors, whatever is behind them (`/dev/stdin`, `/dev/fd/N`): with a file
+redirected in, two scans share one read position on macOS, and the second finds the end. The files
+asked are the ones the scan resolved when it was bound, not the paths the query writes: DuckDB looks a
+relative path up in `file_search_path`, expands `~`, a glob and a directory, and any of the files may
+be a link, so `read_text('stdin')` is `/dev/stdin` under `file_search_path = '/dev'`. Any other table
+function may be a stream a client hands in (an Arrow record batch reader is consumed by its first
+scan). Nothing is reduced or probed by a copy of a scan that is not known to repeat, and a CTE over
+one is not inlined into its readers.
+`test/sql/optimizer/copy_of_input_read_once.test`.
+
 ---
 
 ## 6. Duplication safety
@@ -735,7 +751,7 @@ environment variables, is [SETTINGS.md](SETTINGS.md).
 ## 9. Measured state
 
 All numbers are the mean (± standard deviation) of three replays of the recorded runs in `aisql-bench/` on one
-machine (a MacBook Air M5, 2026-11-29, SWAN 2026-12-05; chat model `gpt-5.6-luna`): the cache proxy answering every call from the
+machine (a MacBook Air M5, 2026-11-29, SWAN 2026-12-06; chat model `gpt-5.6-luna`): the cache proxy answering every call from the
 one recorded store after its recorded response time, with no provider reachable, so each cell reproduces from the
 store without a key (protocol: `aisql-bench/README.md`). Across the three, cost varied by less than $0.01 and
 quality not at all except where shown. The Jev column routes ai_filter, ai_classify
@@ -747,11 +763,11 @@ latency column also compares the provider's load on those days. Quality, calls a
 
 | benchmark | SWAN | SWAN + Jev (ai_filter/ai_classify on TypeSafe) | LOTUS / BlendSQL / Palimpzest / PLOP / Sema |
 |---|---|---|---|
-| SemBench MOVIE (10q) | **0.818**, 18,760 ± 0 calls, $2.24, 1,483 ± 0s | 0.795, 18,797 ± 1, **$0.39**, 458 ± 0s | LOTUS 0.780, 201,344 ± 0, $14.45, 10,531 ± 7s; BlendSQL 0.736 ± 0.026‡, 18,704 ± 20, $1.44, 1,157 ± 1s; Palimpzest 1.5.3 (Abacus optimizer) 0.752 ± 0.010‡, 68,456 ± 0, $17.88, 4,760 ± 2s; PLOP-DP 0.690 ± 0.015‡, 19,202 ± 15, $1.70, 1,637 ± 5s; Sema 0.751, 77,888 ± 0, $4.46, 3,181 ± 6s |
+| SemBench MOVIE (10q) | **0.818**, 18,760 ± 0 calls, $2.24, 1,483 ± 1s | 0.795, 18,798 ± 1, **$0.39**, 457 ± 0s | LOTUS 0.780, 201,344 ± 0, $14.45, 10,531 ± 7s; BlendSQL 0.736 ± 0.026‡, 18,704 ± 20, $1.44, 1,157 ± 1s; Palimpzest 1.5.3 (Abacus optimizer) 0.752 ± 0.010‡, 68,456 ± 0, $17.88, 4,760 ± 2s; PLOP-DP 0.690 ± 0.015‡, 19,202 ± 15, $1.70, 1,637 ± 5s; Sema 0.751, 77,888 ± 0, $4.46, 3,181 ± 6s |
 | SemBench ECOMM (14q) | **0.832**, 15,746 ± 0, $6.74, 1,221 ± 0s | 0.814, 15,732 ± 0, $5.77, 830 ± 0s | LOTUS 0.639, 17,805 ± 1, $6.41, 1,554 ± 10s; Palimpzest 0.739, 18,194 ± 0, $16.74, 1,396 ± 0s (q14 is our program, SemBench wrote none; q12 assembles its JSON from two generated fields) |
-| SemBench MMQA (11q) | 0.648, 16,540 ± 0, $2.41, 1,261 ± 1s | 0.599, 14,140 ± 0, $1.93, 1,005 ± 0s | LOTUS 0.679, 18,922 ± 0, $2.51, 1,359 ± 3s; Palimpzest 0.687, 46,343 ± 0, $13.79, 3,231 ± 3s |
-| agent_bench Q1–Q30 | **1.000**, 10,996 ± 1 calls, $0.28, 731 ± 0s | — | LOTUS 0.632*, 25,741 ± 0, $2.90, 1,788 ± 4s; BlendSQL 0.714*, 25,441 ± 0, $2.91, 1,955 ± 5s; Palimpzest 1.5.3 (Abacus optimizer) 0.735*, 25,777 ± 0, $6.82, 2,037 ± 3s; PLOP-DP (public Morrila fork) 1.000, 13,327 ± 0, $0.50, 903 ± 0s; Sema 0.672*, 245,857 ± 0, $20.40, 13,009 ± 36s |
-| SWAN 2.0 (120q, 4 BIRD databases) | 0.777, **18,549 ± 9** calls, **$1.99**, **1,659 ± 3s** | — | LOTUS 0.752, 69,204 ± 0, $4.04, 3,998 ± 2s; BlendSQL 0.761, 59,620 ± 0, $4.95, 4,950 ± 3s; Palimpzest (Abacus optimizer) 0.778, 70,925 ± 0, $9.81, 5,181 ± 9s; PLOP-DP 0.698 ± 0.001, 25,635 ± 3, $1.11, 10,179 ± 2s; Sema 0.757, 57,005 ± 0, $3.05, 3,246 ± 13s |
+| SemBench MMQA (11q) | 0.648, 16,540 ± 0, $2.41, 1,260 ± 0s | 0.599, 14,140 ± 0, $1.93, 1,005 ± 0s | LOTUS 0.679, 18,922 ± 0, $2.51, 1,359 ± 3s; Palimpzest 0.687, 46,343 ± 0, $13.79, 3,231 ± 3s |
+| agent_bench Q1–Q30 | **1.000**, 10,997 ± 1 calls, $0.28, 732 ± 0s | — | LOTUS 0.632*, 25,741 ± 0, $2.90, 1,788 ± 4s; BlendSQL 0.714*, 25,441 ± 0, $2.91, 1,955 ± 5s; Palimpzest 1.5.3 (Abacus optimizer) 0.735*, 25,777 ± 0, $6.82, 2,037 ± 3s; PLOP-DP (public Morrila fork) 1.000, 13,327 ± 0, $0.50, 903 ± 0s; Sema 0.672*, 245,857 ± 0, $20.40, 13,009 ± 36s |
+| SWAN 2.0 (120q, 4 BIRD databases) | 0.777, **18,544 ± 4** calls, **$1.99**, **1,660 ± 4s** | — | LOTUS 0.752, 69,204 ± 0, $4.04, 3,998 ± 2s; BlendSQL 0.761, 59,620 ± 0, $4.95, 4,950 ± 3s; Palimpzest (Abacus optimizer) 0.778, 70,925 ± 0, $9.81, 5,181 ± 9s; PLOP-DP 0.698 ± 0.001, 25,635 ± 3, $1.11, 10,179 ± 2s; Sema 0.757, 57,005 ± 0, $3.05, 3,246 ± 13s |
 
 Quality is each suite's own metric (F1 / ARI / row-multiset F1; agent_bench uses the deterministic
 LIMIT-free PLOP ground truth, generated by the public fork's un-rewritten execution; the LIMITs that select a

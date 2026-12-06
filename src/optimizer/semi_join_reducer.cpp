@@ -26,6 +26,11 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_sample.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/common/multi_file/multi_file_list.hpp"
+#include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
@@ -751,6 +756,168 @@ bool AIPlanHasVolatileNonAI(const LogicalOperator &op) {
 	return false;
 }
 
+//! Does `path` name one of the process's own descriptors: /dev/stdin, /dev/fd/N, under any spelling or link?
+//! Opening one is not opening the file behind it again on every system. macOS and the BSDs duplicate the
+//! descriptor, so two scans share one position in the file and the second finds the end where the first stopped:
+//! also over a regular file redirected into the process, which is no pipe. The canonical path tells. Where a
+//! second open is a new one (Linux, a file that has a path) it is the file's own path; otherwise it stays in the
+//! directory of the descriptors, /dev/fd or on Linux /proc/<pid>/fd.
+static bool PathNamesADescriptor(FileSystem &fs, const string &path) {
+	const auto canonical = fs.CanonicalizePath(path);
+	return StringUtil::StartsWith(canonical, "/dev/fd/") ||
+	       (StringUtil::StartsWith(canonical, "/proc/") && StringUtil::Contains(canonical, "/fd/"));
+}
+
+//! Is `path` a pipe or a character device (DuckDB's own test, the one its readers use to read such a file until
+//! its end), or one of the process's own descriptors?
+static bool PathIsReadOnce(FileSystem &fs, const string &path) {
+	return fs.IsPipe(path) || PathNamesADescriptor(fs, path);
+}
+
+//! Does `value` (an argument of a reader of files: a path, or a list of paths) name such a file as it is written?
+static bool ValueNamesAPipe(FileSystem &fs, const Value &value) {
+	if (value.IsNull()) {
+		return false;
+	}
+	switch (value.type().id()) {
+	case LogicalTypeId::VARCHAR:
+		try {
+			return PathIsReadOnce(fs, StringValue::Get(value));
+		} catch (...) {
+			return false; // not a path this file system knows: the files the scan resolved decide
+		}
+	case LogicalTypeId::LIST:
+		for (auto &child : ListValue::GetChildren(value)) {
+			if (ValueNamesAPipe(fs, child)) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+//! The readers of files DuckDB ships. Each of them binds its paths into one list of files (MultiFileBindData).
+static bool IsFileReader(const LogicalGet &get) {
+	const char *const file_readers[] = {"parquet_scan",
+	                                    "read_parquet",
+	                                    "read_csv",
+	                                    "read_csv_auto",
+	                                    "read_json",
+	                                    "read_json_auto",
+	                                    "read_json_objects",
+	                                    "read_json_objects_auto",
+	                                    "read_ndjson",
+	                                    "read_ndjson_auto",
+	                                    "read_ndjson_objects",
+	                                    "read_text",
+	                                    "read_blob"};
+	if (!get.bind_data || !get.function.get_bind_info) {
+		return false;
+	}
+	const auto name = StringUtil::Lower(get.function.GetName().GetIdentifierName());
+	for (auto reader : file_readers) {
+		if (name == reader) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! What the file scans of one query open, asked once per scan as it is written: a glob over a corpus of documents
+//! holds many files, the planner asks about a scan at every join it looks at, and a copy of a scan resolves the
+//! same paths to the same files.
+struct AIFileScanVerdicts : public ClientContextState {
+	mutex lock;
+	unordered_map<string, bool> read_once;
+
+	void QueryEnd(ClientContext &context) override {
+		lock_guard<mutex> guard(lock);
+		read_once.clear();
+	}
+};
+
+//! Does a reader of files open a file that can be read once? The path as the query writes it does not tell:
+//! DuckDB looks a relative path up in file_search_path, expands ~ to home_directory, a glob and a directory to the
+//! files in it, and each of them may be a link. read_text('stdin') under file_search_path = '/dev' is
+//! /dev/stdin. So the files are asked that the scan itself resolved when it was bound, the ones it will open.
+static bool FileReaderOpensAFileReadOnce(ClientContext &context, const LogicalGet &get) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	// as written: also a path that names no file yet
+	string scan = get.function.GetName().GetIdentifierName();
+	for (auto &parameter : get.parameters) {
+		if (ValueNamesAPipe(fs, parameter)) {
+			return true;
+		}
+		scan += '\0';
+		scan += parameter.ToString();
+	}
+	auto &list = get.bind_data->Cast<MultiFileBindData>().file_list;
+	if (!list) {
+		return true; // no list to ask
+	}
+	// A remote path resolves to remote files, and none of them is a pipe of this machine. Left unexpanded: the
+	// listing of a bucket is the scan's to make.
+	const auto written = list->GetDisplayFileList();
+	bool remote = !written.empty();
+	for (auto &path : written) {
+		remote = remote && FileSystem::IsRemoteFile(path.path);
+	}
+	if (remote) {
+		return false;
+	}
+	auto memo = context.registered_state->GetOrCreate<AIFileScanVerdicts>("aisql_file_scan_verdicts");
+	{
+		lock_guard<mutex> guard(memo->lock);
+		auto entry = memo->read_once.find(scan);
+		if (entry != memo->read_once.end()) {
+			return entry->second;
+		}
+	}
+	bool read_once = false;
+	try {
+		for (auto &file : list->GetAllFiles()) {
+			if (!FileSystem::IsRemoteFile(file.path) && PathIsReadOnce(fs, file.path)) {
+				read_once = true;
+				break;
+			}
+		}
+	} catch (...) {
+		read_once = true; // a file that cannot be looked at is not known to be a plain one
+	}
+	lock_guard<mutex> guard(memo->lock);
+	memo->read_once[scan] = read_once;
+	return read_once;
+}
+
+bool AIScanIsKnownToRepeat(ClientContext &context, const LogicalGet &get) {
+	if (get.GetTable()) {
+		return true;
+	}
+	if (get.function.is_repeatable && get.function.is_repeatable(get.bind_data.get())) {
+		return true; // DuckDB's own word: range, generate_series
+	}
+	// DuckDB's own word ends here (logical_operator_repeatability.cpp: any other table function is UNKNOWN). One
+	// more is taken as known: a reader of files all of whose files are plain files, on disk or in an object
+	// store. Such a file is the same file for a second scan. A pipe is not, nor one of the process's descriptors.
+	// Any other table function may be a stream handed in by a client (an Arrow record batch reader is consumed
+	// by its first scan), and is not copied.
+	return IsFileReader(get) && !FileReaderOpensAFileReadOnce(context, get);
+}
+
+bool AIPlanIsKnownToRepeat(ClientContext &context, const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET && !AIScanIsKnownToRepeat(context, op.Cast<LogicalGet>())) {
+		return false;
+	}
+	for (auto &child : op.children) {
+		if (!AIPlanIsKnownToRepeat(context, *child)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 //! Do the ORDER BY keys `orders` name every column of `input`? Then two rows that tie on the keys are the same
 //! row, and the first n in that order are the same rows whichever of the tied ones are kept.
 static bool OrdersByEveryColumn(const vector<BoundOrderByNode> &orders, LogicalOperator &input) {
@@ -770,12 +937,16 @@ static bool OrdersByEveryColumn(const vector<BoundOrderByNode> &orders, LogicalO
 	return true;
 }
 
-bool AIPlanDrawsItsRows(LogicalOperator &op) {
+bool AIPlanDrawsItsRows(ClientContext &context, LogicalOperator &op) {
 	// A LIMIT keeps the rows that reach it first, and which those are is the execution's business: the groups of
 	// a parallel GROUP BY come in any order, and so do a table's rows once insertion order is not preserved. A
 	// top-N keeps any of the rows that tie on its last key. Only an order over every column settles it: the 80
 	// smallest keys of a DISTINCT key list are the same 80 on every run.
-	bool draws = AIOperatorHasVolatileNonAI(op);
+	// A scan that is not known to repeat may return its rows once: whoever reads first has them, and the second
+	// reader finds the end (text piped into read_text('/dev/stdin'): the copy read the text and the query's own
+	// scan an empty one).
+	bool draws = AIOperatorHasVolatileNonAI(op) || (op.type == LogicalOperatorType::LOGICAL_GET &&
+	                                                !AIScanIsKnownToRepeat(context, op.Cast<LogicalGet>()));
 	if (op.type == LogicalOperatorType::LOGICAL_TOP_N && op.children.size() == 1) {
 		draws = draws || !OrdersByEveryColumn(op.Cast<LogicalTopN>().orders, *op.children[0]);
 	} else if (op.type == LogicalOperatorType::LOGICAL_LIMIT && op.children.size() == 1) {
@@ -787,7 +958,7 @@ bool AIPlanDrawsItsRows(LogicalOperator &op) {
 		return true;
 	}
 	for (auto &child : op.children) {
-		if (AIPlanDrawsItsRows(*child)) {
+		if (AIPlanDrawsItsRows(context, *child)) {
 			return true;
 		}
 	}
@@ -884,7 +1055,7 @@ void SemiJoinReducer::InsertReducers(vector<std::reference_wrapper<unique_ptr<Lo
 		}
 		LogicalOperatorDeepCopy deep_copy(optimizer.binder, nullptr);
 		unique_ptr<LogicalOperator> reducer_side;
-		if (AIPlanDrawsItsRows(*leaves[j].get())) {
+		if (AIPlanDrawsItsRows(optimizer.context, *leaves[j].get())) {
 			// a copy would draw its keys afresh (nextval, random, a sample) or keep other rows of a LIMIT: they
 			// would not match the real side, and the rows of leaf i that only the real side joins would be lost
 			return false;

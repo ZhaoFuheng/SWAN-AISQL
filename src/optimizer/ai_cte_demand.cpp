@@ -243,9 +243,9 @@ static bool ResolveCTERefs(Binder &binder, unique_ptr<LogicalOperator> &op,
 			return Decline("resolve: no definition found for the referenced CTE");
 		}
 		// the reference passed the key-source guard (a CTE scan has no expressions); its body must too
-		if (AIPlanDrawsItsRows(*entry->second)) {
+		if (AIPlanDrawsItsRows(binder.context, *entry->second)) {
 			return Decline("resolve: the referenced CTE's body draws its rows (a volatile expression, a sample, a "
-			               "LIMIT): a copy would hold other keys");
+			               "LIMIT, a pipe): a copy would hold other keys");
 		}
 		if (AIPlanThrowsAboveAIPredicate(*entry->second, &bodies)) {
 			return Decline("resolve: the referenced CTE's body evaluates a throwing expression above its AI "
@@ -297,9 +297,9 @@ static unique_ptr<LogicalOperator> BuildDemandUnion(Binder &binder, const vector
                                                     TableIndex reducing) {
 	vector<unique_ptr<LogicalOperator>> sources;
 	for (auto &demand : demands) {
-		if (AIPlanDrawsItsRows(**demand.neighbour)) {
-			Decline("union: the key source draws its rows (nextval, random, a sample, a LIMIT): a copy would hold "
-			        "other keys");
+		if (AIPlanDrawsItsRows(binder.context, **demand.neighbour)) {
+			Decline("union: the key source draws its rows (nextval, random, a sample, a LIMIT, a pipe): a copy would "
+			        "hold other keys");
 			return nullptr;
 		}
 		if (AIPlanThrowsAboveAIPredicate(**demand.neighbour, &bodies)) {
