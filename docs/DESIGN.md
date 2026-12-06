@@ -151,6 +151,7 @@ semantic decision**, and semantic placement happens before physical factorisatio
                        aggregate, DISTINCT or EXISTS a plain predicate between two tables is a pair filter);
                        a region that reads one input of a cross product goes below it, behind a gate that
                        a one-row probe of the other input opens: an input without a row costs no call
+                       (no probe, and no push, where the other input draws its rows)
   6  limit / exists    push a LIMIT k or an EXISTS into the region or graph: stop once k survivors are known
                        (through a plain DISTINCT too: then k *distinct* survivors over the DISTINCT's columns;
                        a DISTINCT, min or max that reads one side of a join is an EXISTS on that side)
@@ -199,8 +200,11 @@ FILTER clauses itself, under the same rule as for a projection: only a call the 
 every row (the first WHEN of a CASE, the first argument of a COALESCE; never a later branch or a
 fallback, which run for some of the rows only: `test/sql/functions/coalesce_fallback_laziness.test`).
 In a filter the later operands of an AND or OR are such positions too (`a.k < c.k OR ai_filter(a.x, c.y)`
-asks the model about the pairs the comparison leaves open), and a conjunct that only holds a call on a
-pair is tested after the predicates the planner orders: `test/sql/region/lazy_call_positions.test`. The 6,000 rows of a table with 10 distinct
+asks the model about the pairs the comparison leaves open): `test/sql/region/lazy_call_positions.test`.
+A conjunct that ties a call to a plain condition is no leaf of the node that orders a filter's
+predicates, and it is tested before that node, for every row: its plain part often decides most rows
+without a call, and a cast in it fails the query whatever the model answers to the other predicates
+(`test/sql/optimizer/mixed_condition_before_node.test`). The 6,000 rows of a table with 10 distinct
 texts are then folded before anything is asked, and over a join the region folds the joined rows, where
 the call used to meet each of them through the local cache. The test is
 `test/sql/region/aggregate_ai_calls.test`.
@@ -607,6 +611,14 @@ DuckDB's own declaration per function, with two refinements: `+`, `-` and `*` ar
 failure is overflow), and a regular-expression call whose pattern, replacement and options are constants is
 accepted after compiling the pattern and checking the replacement, since it can no longer fail on a row
 (DuckDB clears the flag itself for `regexp_extract` but not for `regexp_replace`).
+
+The reducer side is a COPY of the other leaf, run beside it, and so are the key sources of a CTE's
+demand reduction and the row probe of a cross product. A copy returns the leaf's rows only if the leaf
+returns the same rows on every run. A leaf that draws its rows is therefore never copied: one with a
+volatile function, with a sample the query did not ask to repeat (`REPEATABLE`; DuckDB moves a SYSTEM
+sample of a base table into the scan, which is asked too), with a LIMIT (it keeps whichever rows
+arrive first), or with a top-N whose order leaves rows tied (one ordered by every column it returns
+keeps the same rows on every run). `test/sql/optimizer/copy_of_drawn_rows.test`.
 
 ---
 

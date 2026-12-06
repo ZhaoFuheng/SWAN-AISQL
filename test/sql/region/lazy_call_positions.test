@@ -8,10 +8,12 @@
 #              CASE WHEN a.k < 30 THEN true ELSE ai_filter(a.x) END likewise. Above a join such a call was moved
 #              into a region all the same, and asked for every pair: 400 calls where the plan as written makes
 #              105, 410 for 49 with a predicate on one table beside it. A conjunct that only HOLDS a call
-#              (`ai_filter(a.x, c.y) OR a.k < c.k`) was asked before the predicates the planner orders, for the
-#              rows they then removed: 15 calls for 1. Now a call at such a position stays where it is, and a
-#              conjunct no node can hold is asked after the node, for the rows it keeps. Each shape runs with the
-#              whole optimizer stack off and then in both join modes, one request in flight.)
+#              (`ai_filter(a.x, c.y) OR a.k < c.k`) was asked before a predicate on one table, for the rows that
+#              predicate then removed: 15 calls for 1. Now a call at such a position stays where it is, and such a
+#              conjunct is asked for the rows the other predicate keeps. Beside a node of two predicates or more
+#              it is tested before the node, as it always was (j_first_node, the one shape here that asks more
+#              than the plan as written): mixed_condition_before_node.test has the reasons. Each shape runs with
+#              the whole optimizer stack off and then in both join modes, one request in flight.)
 
 require aisql
 
@@ -65,7 +67,9 @@ CREATE VIEW j_key AS SELECT a.k, b.k AS bk FROM a JOIN b ON a.g = b.g
 WHERE (a.k < 30 OR ai_filter('[p=50] m? ' || a.t)) AND ai_filter('[p=50] u? ' || b.t);
 
 # the call in the FIRST operand (asked for every pair as written too), beside a predicate that fails every row of b,
-# and beside a node of two predicates the first of which fails every pair
+# and beside a node of two predicates the first of which fails every pair (there the conjunct is tested before the
+# node and its call is asked for the pairs the node then rejects: the price of the place that is right when the
+# conjunct is the selective one, see mixed_condition_before_node.test)
 statement ok
 CREATE VIEW j_first AS SELECT a.k, b.k AS bk FROM a, b_one b
 WHERE (ai_filter('[p=100] po? ' || b.t || ' / ' || a.t) OR b.k < a.k) AND ai_filter('[p=0] u never? ' || b.t);
@@ -190,8 +194,15 @@ s_or	43	22
 # never more than the plan as written
 query IIII
 SELECT o.shape, o.plan, o.n, w.n FROM calls o JOIN calls w ON w.shape = o.shape AND w.plan = 'written'
-WHERE o.plan <> 'written' AND o.n > w.n ORDER BY ALL;
+WHERE o.plan <> 'written' AND o.n > w.n AND o.shape <> 'j_first_node' ORDER BY ALL;
 ----
+
+# the conjunct before the node: its call once for every pair at most, on top of what the node asks
+query I
+SELECT count(*) FROM calls o JOIN calls w ON w.shape = o.shape AND w.plan = 'written'
+WHERE o.shape = 'j_first_node' AND o.plan <> 'written' AND o.n <= 2 * w.n;
+----
+2
 
 # and where the call is asked for some rows only, exactly as many
 query IIII

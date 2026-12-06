@@ -35,6 +35,12 @@ bool AIStripAIPredicates(unique_ptr<LogicalOperator> &op);
 //! differently) but are exactly what the rewrites are about, and their answers are shared through the cache.
 bool AIExpressionHasVolatileNonAI(const Expression &expr);
 bool AIPlanHasVolatileNonAI(const LogicalOperator &op);
+//! Does a second run of the plan under `op` return other rows than the first: what AIPlanHasVolatileNonAI finds
+//! (a volatile function, a sample the query did not ask to repeat, also where DuckDB moved it into the scan), or
+//! a LIMIT / top-N, which keeps whichever rows arrive first (unless its order names every column, so that rows
+//! that tie are the same row)? A COPY of such a plan holds other rows than the plan itself, so nothing is reduced
+//! or gated by one: the rows only the plan itself holds would be lost.
+bool AIPlanDrawsItsRows(LogicalOperator &op);
 //! The same over one operator's own expression slots only (no descent into its children).
 bool AIOperatorHasVolatileNonAI(const LogicalOperator &op);
 

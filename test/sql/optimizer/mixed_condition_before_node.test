@@ -1,0 +1,263 @@
+# name: test/sql/optimizer/mixed_condition_before_node.test
+# description: A condition that ties a model call to a plain condition is tested before the predicates the planner orders
+# group: [optimizer]
+
+#              (`CASE WHEN a.k + b.k < 4 THEN ai_filter(..) ELSE false END` and `CAST(a.x AS DATE) > d OR
+#              ai_filter(..)` are no leaves of the node that orders a filter's model predicates: the answer is
+#              needed for some rows only, or the condition reads a column. Such a condition is tested BEFORE the
+#              node, for every row, and the node asks about the rows it keeps. Two things depend on that place.
+#              Calls: the plain part of the condition often decides most rows without a call, so the node behind it
+#              asks about a few rows (6 calls here) where a node in front of it asks every predicate about every
+#              row (102). Errors: a cast in the condition is evaluated whatever the model answers to the other
+#              predicates, so whether the query fails does not turn on a model's answer; behind a predicate that
+#              rejects every row the cast was never reached and the query returned 0 rows.
+#              The other side of the choice is in region/lazy_call_positions.test, j_first_node: a condition that
+#              asks the model about every pair, in front of a node that rejects every pair, costs its calls for
+#              nothing. Which side is cheaper depends on how selective the condition is, which no static rule
+#              knows; with nothing known, the condition in front is never more than one call per row from the
+#              best order, the node in front up to one call per row and predicate.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=1;
+
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS k, 'a' || i AS x FROM range(50) t(i);
+
+statement ok
+CREATE TABLE b AS SELECT i::INTEGER AS k, 'b' || i AS x FROM range(50) t(i);
+
+statement ok
+CREATE TABLE a3 AS SELECT i::INTEGER AS k, 'a' || i AS x FROM range(3) t(i);
+
+statement ok
+CREATE TABLE b3 AS SELECT i::INTEGER AS k, 'b' || i AS x FROM range(3) t(i);
+
+statement ok
+CREATE TABLE calls(shape VARCHAR, plan VARCHAR, n BIGINT);
+
+# ---- errors: the cast is reached in every mode, whatever the other predicates answer
+# the cast first in its condition, beside a node whose first predicate rejects every pair
+statement ok
+CREATE VIEW e_cast AS SELECT count(*) FROM a3 a JOIN b3 b ON a.k = b.k
+WHERE (CAST(a.x || b.x AS DATE) > DATE '2020-01-01' OR ai_filter('[p=100] maybe ' || a.x || b.x))
+  AND ai_filter('[p=0] never ' || a.x || b.x) AND ai_filter('[p=100] yes ' || a.x || b.x);
+
+# the call first in its condition: asked, answered no, and then the cast
+statement ok
+CREATE VIEW e_call_first AS SELECT count(*) FROM a3 a JOIN b3 b ON a.k = b.k
+WHERE (ai_filter('[p=0] rare ' || a.x || b.x) OR CAST(a.x || b.x AS DATE) > DATE '2020-01-01')
+  AND ai_filter('[p=0] never ' || a.x || b.x) AND ai_filter('[p=100] yes ' || a.x || b.x);
+
+# the node's predicates on one table each
+statement ok
+CREATE VIEW e_one_table AS SELECT count(*) FROM a3 a JOIN b3 b ON a.k = b.k
+WHERE (CAST(a.x || b.x AS DATE) > DATE '2020-01-01' OR ai_filter('[p=100] maybe ' || a.x || b.x))
+  AND ai_filter('[p=0] never ' || b.x) AND ai_filter('[p=100] yes ' || a.x);
+
+foreach shape e_cast e_call_first e_one_table
+
+foreach mode factor pushdown off
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+statement error
+SELECT * FROM {shape};
+----
+invalid date field format
+
+endloop
+
+# the predicates folded into one node and nothing else of the optimizer
+statement ok
+SET ai_factorize='off';
+
+statement error
+SELECT * FROM {shape};
+----
+invalid date field format
+
+# and without the node
+statement ok
+SET ai_reorder=false;
+
+statement error
+SELECT * FROM {shape};
+----
+invalid date field format
+
+statement ok
+RESET ai_join_factorize; RESET ai_factorize; RESET ai_reorder;
+
+endloop
+
+# where the cast comes first no call is paid for the query that fails
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement error
+SELECT * FROM e_cast;
+----
+invalid date field format
+
+query I
+SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+----
+0
+
+# with one predicate beside it as well: a condition that can fail is not moved behind it
+statement error
+SELECT count(*) FROM a3 a, b3 b
+WHERE (ai_filter('[p=0] rare ' || a.x || b.x) OR CAST(a.x || b.x AS DATE) > DATE '2020-01-01') AND ai_filter('[p=0] never ' || b.x);
+----
+invalid date field format
+
+statement error
+SELECT count(*) FROM a3 a, b3 b
+WHERE ai_filter('[p=0] never ' || b.x) AND (ai_filter('[p=0] rare ' || a.x || b.x) OR CAST(a.x || b.x AS DATE) > DATE '2020-01-01');
+----
+invalid date field format
+
+# ---- calls: the condition keeps two pairs, the node asks about those two
+# the condition written first, last, and between the node's predicates
+statement ok
+CREATE VIEW c_first AS SELECT a.k, b.k AS bk FROM a JOIN b ON a.k = b.k
+WHERE CASE WHEN a.k + b.k < 4 THEN ai_filter('[p=100] sel ' || a.x || b.x) ELSE false END
+  AND ai_filter('[p=100] yes ' || a.x || b.x) AND ai_filter('[p=100] also ' || a.x || b.x);
+
+statement ok
+CREATE VIEW c_last AS SELECT a.k, b.k AS bk FROM a JOIN b ON a.k = b.k
+WHERE ai_filter('[p=100] yes ' || a.x || b.x) AND ai_filter('[p=100] also ' || a.x || b.x)
+  AND CASE WHEN a.k + b.k < 4 THEN ai_filter('[p=100] sel ' || a.x || b.x) ELSE false END;
+
+statement ok
+CREATE VIEW c_middle AS SELECT a.k, b.k AS bk FROM a JOIN b ON a.k = b.k
+WHERE ai_filter('[p=100] yes ' || a.x || b.x)
+  AND CASE WHEN a.k + b.k < 4 THEN ai_filter('[p=100] sel ' || a.x || b.x) ELSE false END
+  AND ai_filter('[p=100] also ' || a.x || b.x);
+
+# the node's predicates on one table each: the plan as written asks them below the join, for every row
+statement ok
+CREATE VIEW c_one_table AS SELECT a.k, b.k AS bk FROM a JOIN b ON a.k = b.k
+WHERE CASE WHEN a.k + b.k < 4 THEN ai_filter('[p=100] sel ' || a.x || b.x) ELSE false END
+  AND ai_filter('[p=100] ya ' || a.x) AND ai_filter('[p=100] yb ' || b.x);
+
+# the call in the condition's first operand: asked for every pair, and the node for the two it keeps
+statement ok
+CREATE VIEW c_call_first AS SELECT a.k, b.k AS bk FROM a JOIN b ON a.k = b.k
+WHERE (ai_filter('[p=0] rare ' || a.x || b.x) OR a.k + b.k < 4)
+  AND ai_filter('[p=100] yes ' || a.x || b.x) AND ai_filter('[p=100] also ' || a.x || b.x);
+
+# over a cross product
+statement ok
+CREATE VIEW c_cross AS SELECT a.k, b.k AS bk FROM a, b
+WHERE CASE WHEN a.k + b.k < 4 THEN ai_filter('[p=100] sel ' || a.x || b.x) ELSE false END
+  AND ai_filter('[p=100] yes ' || a.x || b.x) AND ai_filter('[p=100] also ' || a.x || b.x);
+
+foreach shape c_first c_last c_middle c_one_table c_call_first c_cross
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE written_{shape} AS SELECT * FROM {shape};
+
+statement ok
+INSERT INTO calls SELECT '{shape}', 'written', coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+foreach mode factor pushdown
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+statement ok
+CREATE TABLE {mode}_{shape} AS SELECT * FROM {shape};
+
+statement ok
+INSERT INTO calls SELECT '{shape}', '{mode}', coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+
+# the rows of the plan as written: none more, none missing
+query I
+SELECT count(*) FROM ((SELECT * FROM {mode}_{shape} EXCEPT ALL SELECT * FROM written_{shape}) UNION ALL (SELECT * FROM written_{shape} EXCEPT ALL SELECT * FROM {mode}_{shape}));
+----
+0
+
+endloop
+
+statement ok
+RESET ai_join_factorize;
+
+endloop
+
+# two pairs come out of the key join, ten of the cross product
+query II
+SELECT (SELECT count(*) FROM written_c_first), (SELECT count(*) FROM written_c_cross);
+----
+2	10
+
+# what the plan as written asks: the condition where the query has it, a predicate on one table below the join
+query II
+SELECT shape, n FROM calls WHERE plan = 'written' ORDER BY ALL;
+----
+c_call_first	54
+c_cross	5010
+c_first	6
+c_last	102
+c_middle	54
+c_one_table	102
+
+# never more than the plan as written
+query IIII
+SELECT o.shape, o.plan, o.n, w.n FROM calls o JOIN calls w ON w.shape = o.shape AND w.plan = 'written'
+WHERE o.plan <> 'written' AND o.n > w.n ORDER BY ALL;
+----
+
+# and wherever the condition is written, what the plan that has it first asks: one call for each pair the plain
+# part does not decide, and the node's two predicates for the pairs the condition keeps
+query III
+SELECT shape, plan, n FROM calls WHERE plan <> 'written' AND shape <> 'c_cross' ORDER BY ALL;
+----
+c_call_first	factor	54
+c_call_first	pushdown	54
+c_first	factor	6
+c_first	pushdown	6
+c_last	factor	6
+c_last	pushdown	6
+c_middle	factor	6
+c_middle	pushdown	6
+c_one_table	factor	6
+c_one_table	pushdown	6
+
+query I
+SELECT count(*) FROM calls WHERE shape = 'c_cross' AND plan <> 'written' AND n <= 40;
+----
+2
+
+statement ok
+CALL ai_mock_stop();

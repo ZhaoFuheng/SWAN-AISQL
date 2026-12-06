@@ -273,10 +273,11 @@ unique_ptr<LogicalOperator> AIJoinRewrite::BuildRowProbe(unique_ptr<LogicalOpera
 			return nullptr;
 		}
 	}
-	// The copy runs beside the original, so it must find a row wherever the original has one: a draw (random(), an
-	// unseeded sample) would pick other rows, and with its AI predicates taken out the copy must not reach an
-	// expression that can fail on the rows they reject. The same conditions as the semi-join reducer's copies.
-	if (AIPlanHasVolatileNonAI(*src.get()) || AIPlanThrowsAboveAIPredicate(*src.get())) {
+	// The copy runs beside the original, so it must find a row wherever the original has one: a draw (random(), a
+	// sample, the rows a LIMIT keeps) would pick other rows, and with its AI predicates taken out the copy must
+	// not reach an expression that can fail on the rows they reject. The same conditions as the semi-join
+	// reducer's copies.
+	if (AIPlanDrawsItsRows(*src.get()) || AIPlanThrowsAboveAIPredicate(*src.get())) {
 		return nullptr;
 	}
 	LogicalOperatorDeepCopy deep_copy(optimizer.binder, nullptr);

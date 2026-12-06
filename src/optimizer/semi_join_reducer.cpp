@@ -26,6 +26,10 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_sample.hpp"
+#include "duckdb/planner/bound_result_modifier.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/function/scalar/regexp.hpp"
 #include "duckdb/planner/logical_operator_deep_copy.hpp"
@@ -421,10 +425,19 @@ bool AIExpressionHasVolatileNonAI(const Expression &expr) {
 }
 
 bool AIOperatorHasVolatileNonAI(const LogicalOperator &op) {
-	// an unseeded SAMPLE draws its rows: a copy draws other rows (a seeded one repeats them)
+	// a SAMPLE draws its rows: a copy draws other rows, unless the query asked for a sample that repeats
+	// (REPEATABLE (seed)). DuckDB moves a SYSTEM sample of a base table into the scan itself, so the scan is
+	// asked too: TABLESAMPLE SYSTEM (50%) of a four-row table is the table or nothing, and a copy that draws on
+	// its own agrees with the scan half of the time
 	if (op.type == LogicalOperatorType::LOGICAL_SAMPLE) {
 		auto &options = op.Cast<LogicalSample>().sample_options;
-		if (!options || !options->seed.IsValid()) {
+		if (!options || !options->repeatable) {
+			return true;
+		}
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &options = op.Cast<LogicalGet>().extra_info.sample_options;
+		if (options && !options->repeatable) {
 			return true;
 		}
 	}
@@ -738,6 +751,49 @@ bool AIPlanHasVolatileNonAI(const LogicalOperator &op) {
 	return false;
 }
 
+//! Do the ORDER BY keys `orders` name every column of `input`? Then two rows that tie on the keys are the same
+//! row, and the first n in that order are the same rows whichever of the tied ones are kept.
+static bool OrdersByEveryColumn(const vector<BoundOrderByNode> &orders, LogicalOperator &input) {
+	for (const auto &column : input.GetColumnBindings()) {
+		bool is_key = false;
+		for (auto &order : orders) {
+			if (order.expression->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			    order.expression->Cast<BoundColumnRefExpression>().Binding() == column) {
+				is_key = true;
+				break;
+			}
+		}
+		if (!is_key) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool AIPlanDrawsItsRows(LogicalOperator &op) {
+	// A LIMIT keeps the rows that reach it first, and which those are is the execution's business: the groups of
+	// a parallel GROUP BY come in any order, and so do a table's rows once insertion order is not preserved. A
+	// top-N keeps any of the rows that tie on its last key. Only an order over every column settles it: the 80
+	// smallest keys of a DISTINCT key list are the same 80 on every run.
+	bool draws = AIOperatorHasVolatileNonAI(op);
+	if (op.type == LogicalOperatorType::LOGICAL_TOP_N && op.children.size() == 1) {
+		draws = draws || !OrdersByEveryColumn(op.Cast<LogicalTopN>().orders, *op.children[0]);
+	} else if (op.type == LogicalOperatorType::LOGICAL_LIMIT && op.children.size() == 1) {
+		auto &child = *op.children[0];
+		draws = draws || child.type != LogicalOperatorType::LOGICAL_ORDER_BY || child.children.size() != 1 ||
+		        !OrdersByEveryColumn(child.Cast<LogicalOrder>().orders, *child.children[0]);
+	}
+	if (draws) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (AIPlanDrawsItsRows(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! The CTEs `op` reads that it does not define itself.
 static void CollectOpenCTERefs(const LogicalOperator &op, std::set<idx_t> &refs, std::set<idx_t> &defs) {
 	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
@@ -828,8 +884,10 @@ void SemiJoinReducer::InsertReducers(vector<std::reference_wrapper<unique_ptr<Lo
 		}
 		LogicalOperatorDeepCopy deep_copy(optimizer.binder, nullptr);
 		unique_ptr<LogicalOperator> reducer_side;
-		if (AIPlanHasVolatileNonAI(*leaves[j].get())) {
-			return false; // a copy would draw its keys afresh (nextval, random): they would not match the real side
+		if (AIPlanDrawsItsRows(*leaves[j].get())) {
+			// a copy would draw its keys afresh (nextval, random, a sample) or keep other rows of a LIMIT: they
+			// would not match the real side, and the rows of leaf i that only the real side joins would be lost
+			return false;
 		}
 		try {
 			reducer_side = deep_copy.DeepCopy(leaves[j].get()); // copy leaf j (possibly already reduced)

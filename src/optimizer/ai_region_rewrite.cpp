@@ -540,7 +540,17 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 				unordered_left = true;
 			}
 		}
-		if (unordered_left && !ordered.empty()) {
+		// Not where a conjunct that would then be tested after the others can raise an error (a cast that parses,
+		// a division): it is evaluated for the rows the others reject too, as it was before, so whether the query
+		// fails does not turn on what the model answers to another predicate
+		bool can_fail = false;
+		for (idx_t i = 0; i < op->expressions.size() && unordered_left; i++) {
+			if (std::find(ordered.begin(), ordered.end(), i) == ordered.end() &&
+			    AIExpressionCanThrowNonAI(*op->expressions[i])) {
+				can_fail = true;
+			}
+		}
+		if (unordered_left && !ordered.empty() && !can_fail) {
 			auto lower = make_uniq<LogicalFilter>();
 			for (idx_t n = ordered.size(); n-- > 0;) {
 				const auto at = op->expressions.begin() + NumericCast<int64_t>(ordered[n]);
