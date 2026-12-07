@@ -1,0 +1,210 @@
+# name: test/sql/optimizer/copy_of_drawn_rows.test
+# description: A subplan that draws its rows is never copied: nothing is reduced or gated by a sample or a LIMIT
+# group: [optimizer]
+
+#              (the planner runs a COPY of one input of a join beside the input itself: a semi-join reduction
+#              filters a table by the keys of the copy, the row probe of a cross product asks the copy whether
+#              the other input has a row. That is sound while the copy returns the input's rows. A sample does
+#              not: TABLESAMPLE SYSTEM (50%) of a small table is the table or nothing, and a copy draws on its
+#              own, so a key join to it returned rows in a quarter of the runs where the query returns them in
+#              half, and a join of three tables in 3 runs of 200. An unseeded sample operator was known as a
+#              draw; the SYSTEM sample that DuckDB moves into the scan itself was not. A LIMIT does not either:
+#              it keeps the rows that arrive first, the groups of a parallel GROUP BY in any order, so the copy
+#              kept another group and the join lost its row in 60 runs of 150. A top-N keeps any of the rows that
+#              tie. Such an input is now read once, and nothing is reduced or gated by it. What repeats stays as
+#              it was: a sample with REPEATABLE (seed), a top-N whose order names every column it returns.
+#              Whether the rows repeat cannot be asserted from one run, so the plans are: one scan of the table.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS k, 'a ' || i AS x FROM range(4) t(i);
+
+statement ok
+CREATE TABLE c AS SELECT i::INTEGER AS k, 'c ' || i AS y FROM range(4) t(i);
+
+statement ok
+CREATE TABLE d AS SELECT i::INTEGER AS k, 'd ' || i AS z FROM range(4) t(i);
+
+statement ok
+CREATE TABLE big AS SELECT i::INTEGER AS k, (i // 100000)::INTEGER AS g, (i % 7)::INTEGER AS o FROM range(400000) t(i);
+
+# ---- without a sample the copies are there: the key join reduces a by a copy of c, the cross product probes c
+query II
+EXPLAIN SELECT count(*) FROM a JOIN c ON a.k = c.k WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<REGEX>:(?s).*main\.c\s.*main\.c\s.*
+
+query II
+EXPLAIN SELECT count(*) FROM a, c WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<REGEX>:(?s).*main\.c\s.*main\.c\s.*
+
+# ---- a sample the query did not ask to repeat: c is read once
+# moved into the scan by DuckDB (a SYSTEM sample of a base table, by percentage and by rows)
+query II
+EXPLAIN SELECT count(*) FROM a JOIN c TABLESAMPLE SYSTEM (50%) ON a.k = c.k WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<!REGEX>:(?s).*main\.c\s.*main\.c\s.*
+
+query II
+EXPLAIN SELECT count(*) FROM a, c TABLESAMPLE SYSTEM (50%) WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<!REGEX>:(?s).*main\.c\s.*main\.c\s.*
+
+query II
+EXPLAIN SELECT count(*) FROM a, c TABLESAMPLE SYSTEM (2 ROWS) WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<!REGEX>:(?s).*main\.c\s.*main\.c\s.*
+
+query II
+EXPLAIN SELECT count(*) FROM a JOIN (SELECT * FROM c USING SAMPLE 50% (system)) s ON a.k = s.k WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<!REGEX>:(?s).*main\.c\s.*main\.c\s.*
+
+# two joins: no reduction of a or of d by the sample
+query II
+EXPLAIN SELECT count(*) FROM a JOIN c TABLESAMPLE SYSTEM (50%) ON a.k = c.k JOIN d ON c.k = d.k WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<!REGEX>:(?s).*main\.c\s.*main\.c\s.*
+
+# a sample operator (BERNOULLI stays one)
+query II
+EXPLAIN SELECT count(*) FROM a JOIN c TABLESAMPLE BERNOULLI (50%) ON a.k = c.k WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<!REGEX>:(?s).*main\.c\s.*main\.c\s.*
+
+# ---- REPEATABLE: the copy draws the rows the scan draws, and the copies stay
+query II
+EXPLAIN SELECT count(*) FROM a JOIN c TABLESAMPLE SYSTEM (50%) REPEATABLE (7) ON a.k = c.k WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<REGEX>:(?s).*main\.c\s.*main\.c\s.*
+
+query II
+EXPLAIN SELECT count(*) FROM a, c TABLESAMPLE SYSTEM (50%) REPEATABLE (7) WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<REGEX>:(?s).*main\.c\s.*main\.c\s.*
+
+# and the rows are those of the plan as written
+statement ok
+CREATE TABLE seen(plan VARCHAR, n BIGINT);
+
+foreach mode factor pushdown off
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+statement ok
+INSERT INTO seen SELECT '{mode}', count(*) FROM a JOIN c TABLESAMPLE SYSTEM (50%) REPEATABLE (7) ON a.k = c.k WHERE ai_filter('[p=100] yes ' || a.x);
+
+endloop
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+INSERT INTO seen SELECT 'written', count(*) FROM a JOIN c TABLESAMPLE SYSTEM (50%) REPEATABLE (7) ON a.k = c.k WHERE ai_filter('[p=100] yes ' || a.x);
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II
+SELECT count(*), count(DISTINCT n) FROM seen;
+----
+4	1
+
+# ---- a LIMIT without an order: big is read once
+query II
+EXPLAIN SELECT count(*) FROM a JOIN (SELECT g FROM (SELECT g FROM big GROUP BY g) LIMIT 1) s ON a.k = s.g WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<!REGEX>:(?s).*main\.big\s.*main\.big\s.*
+
+query II
+EXPLAIN SELECT count(*) FROM a JOIN (SELECT g FROM big LIMIT 3) s ON a.k = s.g WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<!REGEX>:(?s).*main\.big\s.*main\.big\s.*
+
+# below a cross product: no probe of an input whose rows a filter picks from what a LIMIT kept
+query II
+EXPLAIN SELECT count(*) FROM a, (SELECT g FROM big LIMIT 3) s WHERE s.g < 2 AND ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<!REGEX>:(?s).*main\.big\s.*main\.big\s.*
+
+# a top-N whose order leaves rows tied (ordered by o, and g is what the join reads)
+query II
+EXPLAIN SELECT count(*) FROM a JOIN (SELECT g FROM (SELECT g, o FROM big GROUP BY g, o ORDER BY o LIMIT 2)) s ON a.k = s.g WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<!REGEX>:(?s).*main\.big\s.*main\.big\s.*
+
+# ---- a top-N ordered by every column it returns: the same rows on every run, and the reduction stays
+query II
+EXPLAIN SELECT count(*) FROM a JOIN (SELECT g FROM big GROUP BY g ORDER BY g LIMIT 2) s ON a.k = s.g WHERE ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<REGEX>:(?s).*main\.big\s.*main\.big\s.*
+
+query II
+EXPLAIN SELECT count(*) FROM a, (SELECT g FROM big GROUP BY g ORDER BY g LIMIT 2) s WHERE s.g < 1 AND ai_filter('[p=100] yes ' || a.x);
+----
+physical_plan	<REGEX>:(?s).*main\.big\s.*main\.big\s.*
+
+# ---- a CTE that stays one copy (inlining switched off, two readers) is reduced by its readers' keys, a semi
+# join inside its body: not by the keys of a reader that draws them, directly or through a CTE of its own
+statement ok
+SET ai_inline_ai_ctes=false;
+
+query II
+EXPLAIN WITH s AS MATERIALIZED (SELECT a.k, a.x FROM a WHERE ai_filter('[p=100] yes ' || a.x))
+SELECT count(*) FROM s JOIN (SELECT g FROM (SELECT g FROM big GROUP BY g) LIMIT 1) n ON s.k = n.g
+UNION ALL SELECT count(*) FROM s JOIN (SELECT g FROM (SELECT g FROM big GROUP BY g) LIMIT 1) n ON s.k = n.g + 1;
+----
+physical_plan	<!REGEX>:(?s).*SEMI.*
+
+query II
+EXPLAIN WITH lim AS MATERIALIZED (SELECT g FROM (SELECT g FROM big GROUP BY g) LIMIT 1),
+s AS MATERIALIZED (SELECT a.k, a.x FROM a WHERE ai_filter('[p=100] yes ' || a.x))
+SELECT count(*) FROM s JOIN lim ON s.k = lim.g UNION ALL SELECT count(*) FROM s JOIN lim ON s.k = lim.g + 1;
+----
+physical_plan	<!REGEX>:(?s).*SEMI.*
+
+# keys that repeat still reduce it
+query II
+EXPLAIN WITH lim AS MATERIALIZED (SELECT g FROM big GROUP BY g),
+s AS MATERIALIZED (SELECT a.k, a.x FROM a WHERE ai_filter('[p=100] yes ' || a.x))
+SELECT count(*) FROM s JOIN lim ON s.k = lim.g UNION ALL SELECT count(*) FROM s JOIN lim ON s.k = lim.g + 1;
+----
+physical_plan	<REGEX>:(?s).*SEMI.*
+
+query II
+EXPLAIN WITH s AS MATERIALIZED (SELECT a.k, a.x FROM a WHERE ai_filter('[p=100] yes ' || a.x))
+SELECT count(*) FROM s JOIN (SELECT g FROM big GROUP BY g ORDER BY g LIMIT 2) n ON s.k = n.g
+UNION ALL SELECT count(*) FROM s JOIN (SELECT g FROM big GROUP BY g ORDER BY g LIMIT 2) n ON s.k = n.g + 1;
+----
+physical_plan	<REGEX>:(?s).*SEMI.*
+
+statement ok
+RESET ai_inline_ai_ctes;
+
+# ---- the row is there on every run: each of the four groups is a key of a, whichever the LIMIT keeps
+statement ok
+CREATE TABLE runs(n BIGINT);
+
+loop i 0 30
+
+statement ok
+INSERT INTO runs SELECT count(*) FROM a JOIN (SELECT g FROM (SELECT g FROM big GROUP BY g) LIMIT 1) s ON a.k = s.g WHERE ai_filter('[p=100] yes ' || a.x);
+
+endloop
+
+query III
+SELECT count(*), min(n), max(n) FROM runs;
+----
+30	1	1
+
+statement ok
+CALL ai_mock_stop();

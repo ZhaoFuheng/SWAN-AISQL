@@ -47,7 +47,7 @@ WHERE r.yr >= 2016 AND r.rating >= 4;
 
 # one call per book the outer filter can keep, not per book with any recent review (200)
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 62
 
@@ -71,7 +71,7 @@ FROM reviews r JOIN popular sp ON sp.book_id = 'bookid_' || REPLACE(r.purchase_i
 WHERE r.yr >= 2016 AND r.rating >= 4;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 200
 
@@ -108,7 +108,7 @@ FROM reviews r JOIN popular sp ON sp.book_id = 'bookid_' || REPLACE(r.purchase_i
 WHERE r.yr >= 2016 AND r.rating >= 4;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 200
 

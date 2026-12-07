@@ -13,10 +13,12 @@
 #include "duckdb/function/function_binder.hpp"
 #include "optimizer/ai_filter_tree_build.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp" // BoundLimitNode / LimitNodeType
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "plan/logical_ai_region.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
@@ -25,6 +27,7 @@
 
 #include "duckdb/planner/expression_iterator.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 
@@ -163,7 +166,13 @@ bool AILimitPushdown::ApplyLimitToRegion(LogicalOperator &filter_op, int64_t k) 
 		return false;
 	}
 	auto &region = *region_ptr;
-	if (region.limit >= 0 || region.expressions.empty()) {
+	if (region.expressions.empty()) {
+		return false;
+	}
+	if (region.limit >= 0) {
+		// the region took the LIMIT when it was built (AIRegionRewrite): the speculative leaves below it stand
+		// down as they do under a node that takes it here
+		StandDownSpeculativeBelow(*region.children[0]);
 		return false;
 	}
 	// The filter's sole predicate must be exactly the region's appended result column.
@@ -194,12 +203,22 @@ bool AILimitPushdown::ApplyLimitToRegion(LogicalOperator &filter_op, int64_t k) 
 
 // The column a projection output refers to, when the projection keeps it as a column: a plain column
 // reference, or one wrapped in DuckDB's compressed-materialization functions (`__internal_compress_*` /
-// `__internal_decompress_*`), which are injective, so distinct counts over the wrapped column equal distinct
-// counts over the column itself. Null for anything else (a computed value could merge distinct inputs).
+// `__internal_decompress_*`) or in a cast from one integer type to another (how it narrows an integer column),
+// which are injective, so distinct counts over the wrapped column equal distinct counts over the column itself.
+// Null for anything else (a computed value could merge distinct inputs).
 static const BoundColumnRefExpression *ProjectedColumn(const Expression &expr) {
 	const Expression *e = &expr;
 	while (e->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &fn = e->Cast<BoundFunctionExpression>();
+		if (BoundCastExpression::IsCast(*e)) {
+			// an integer cast keeps the value or fails; TRY_CAST makes NULL of what does not fit and can merge rows
+			if (BoundCastExpression::IsTryCast(fn) || !BoundCastExpression::SourceType(fn).IsIntegral() ||
+			    !BoundCastExpression::TargetType(fn).IsIntegral()) {
+				return nullptr;
+			}
+			e = &BoundCastExpression::Child(fn);
+			continue;
+		}
 		const string name(fn.Function().GetName().c_str());
 		if (fn.GetChildren().size() != 1 || (!StringUtil::StartsWith(name, "__internal_compress_") &&
 		                                     !StringUtil::StartsWith(name, "__internal_decompress_"))) {
@@ -214,25 +233,46 @@ static const BoundColumnRefExpression *ProjectedColumn(const Expression &expr) {
 }
 
 bool AILimitPushdown::TryPushThroughDistinct(LogicalOperator &distinct_op, int64_t k) {
-	auto &distinct = distinct_op.Cast<LogicalDistinct>();
-	if (distinct.distinct_type != DistinctType::DISTINCT || distinct.order_by || distinct.children.size() != 1) {
-		return false; // DISTINCT ON picks a row per key by order: not a plain set
+	if (distinct_op.children.size() != 1) {
+		return false;
 	}
-	// The DISTINCT keys: its explicit targets, else every column of its input.
+	// The keys of the set the LIMIT takes k rows of: a plain DISTINCT's targets (every input column when it names
+	// none), or the groups of a GROUP BY that computes no aggregate, which is the same set written another way.
 	vector<ColumnBinding> keys;
-	if (!distinct.distinct_targets.empty()) {
-		for (auto &target : distinct.distinct_targets) {
-			auto *col = ProjectedColumn(*target);
+	if (distinct_op.type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		auto &distinct = distinct_op.Cast<LogicalDistinct>();
+		if (distinct.distinct_type != DistinctType::DISTINCT || distinct.order_by) {
+			return false; // DISTINCT ON picks a row per key by order: not a plain set
+		}
+		if (!distinct.distinct_targets.empty()) {
+			for (auto &target : distinct.distinct_targets) {
+				auto *col = ProjectedColumn(*target);
+				if (!col) {
+					return false;
+				}
+				keys.push_back(col->Binding());
+			}
+		} else {
+			keys = distinct.children[0]->GetColumnBindings();
+		}
+	} else if (distinct_op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggregate = distinct_op.Cast<LogicalAggregate>();
+		if (!aggregate.expressions.empty() || aggregate.groups.empty() || aggregate.grouping_sets.size() > 1 ||
+		    !aggregate.grouping_functions.empty()) {
+			return false;
+		}
+		for (auto &group : aggregate.groups) {
+			auto *col = ProjectedColumn(*group);
 			if (!col) {
 				return false;
 			}
 			keys.push_back(col->Binding());
 		}
 	} else {
-		keys = distinct.children[0]->GetColumnBindings();
+		return false;
 	}
-	// Map the keys down through the projections to the filter the DISTINCT sits on.
-	reference<LogicalOperator> cur = *distinct.children[0];
+	// Map the keys down through the projections to what the DISTINCT sits on.
+	reference<LogicalOperator> cur = *distinct_op.children[0];
 	while (cur.get().type == LogicalOperatorType::LOGICAL_PROJECTION && cur.get().children.size() == 1) {
 		auto &proj = cur.get().Cast<LogicalProjection>();
 		for (auto &key : keys) {
@@ -248,6 +288,35 @@ bool AILimitPushdown::TryPushThroughDistinct(LogicalOperator &distinct_op, int64
 		}
 		cur = *cur.get().children[0];
 	}
+	// positions of the keys among `bindings`, the first `width` of which may be a key
+	auto positions = [&](const vector<ColumnBinding> &bindings, idx_t width, vector<idx_t> &cols) {
+		for (auto &key : keys) {
+			const auto at = std::find(bindings.begin(), bindings.begin() + NumericCast<int64_t>(width), key);
+			if (at == bindings.begin() + NumericCast<int64_t>(width)) {
+				return false;
+			}
+			cols.push_back(NumericCast<idx_t>(at - bindings.begin()));
+		}
+		return true;
+	};
+	if (auto *graph = LogicalAIFactorGraph::TryCast(cur.get())) {
+		// A semantic join: only confirmed tuples are emitted, so k distinct key values among them are k rows of
+		// the DISTINCT. The keys are columns of the sides (the graph's result and weight columns come after them).
+		if (graph->limit >= 0) {
+			return false;
+		}
+		idx_t side_columns = 0;
+		for (auto &side : graph->children) {
+			side_columns += side->GetColumnBindings().size();
+		}
+		vector<idx_t> cols;
+		if (!positions(graph->GetColumnBindings(), side_columns, cols)) {
+			return false;
+		}
+		graph->limit = k;
+		graph->limit_distinct_cols = std::move(cols);
+		return true;
+	}
 	if (cur.get().type != LogicalOperatorType::LOGICAL_FILTER || cur.get().children.size() != 1) {
 		return false;
 	}
@@ -259,18 +328,8 @@ bool AILimitPushdown::TryPushThroughDistinct(LogicalOperator &distinct_op, int64
 	// own result column is never a DISTINCT key worth counting.
 	const auto child_bindings = region->children[0]->GetColumnBindings();
 	vector<idx_t> cols;
-	for (auto &key : keys) {
-		idx_t found = child_bindings.size();
-		for (idx_t i = 0; i < child_bindings.size(); i++) {
-			if (child_bindings[i] == key) {
-				found = i;
-				break;
-			}
-		}
-		if (found == child_bindings.size()) {
-			return false;
-		}
-		cols.push_back(found);
+	if (!positions(child_bindings, child_bindings.size(), cols)) {
+		return false;
 	}
 	if (!ApplyLimitToRegion(cur.get(), k)) {
 		return false;
@@ -429,10 +488,14 @@ void AILimitPushdown::Visit(unique_ptr<LogicalOperator> &op) {
 			graph->limit = k;
 		}
 	} else if (cur.get().type == LogicalOperatorType::LOGICAL_FILTER) {
-		ApplyLimit(cur.get(), k);
-	} else if (cur.get().type == LogicalOperatorType::LOGICAL_DISTINCT) {
-		// LIMIT k over a plain DISTINCT: k distinct passing tuples are enough, so push "k distinct" into the
-		// region below (SWAN 2.0's `SELECT DISTINCT name ... WHERE ai_filter(...) AND id IN (...) LIMIT 5`).
+		if (!ApplyLimit(cur.get(), k)) {
+			ApplyLimitToRegion(cur.get(), k); // Filter[colref] over a region: see there
+		}
+	} else if (cur.get().type == LogicalOperatorType::LOGICAL_DISTINCT ||
+	           cur.get().type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		// LIMIT k over a plain DISTINCT (or a GROUP BY without aggregates): k distinct passing tuples are enough,
+		// so push "k distinct" into the region or the factor graph below (SWAN 2.0's
+		// `SELECT DISTINCT name ... WHERE ai_filter(...) AND id IN (...) LIMIT 5`).
 		TryPushThroughDistinct(cur.get(), k);
 	} else if (cur.get().type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
 		// A CROSS PRODUCT has no join condition, so every row of one side pairs with every row of the

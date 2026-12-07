@@ -36,7 +36,7 @@ SELECT breakpoint_requests FROM ai_mock_breakpoints();
 0
 
 query I
-SELECT sum(llm_calls - embed_calls) FROM ai_usage();
+SELECT sum(llm_calls) FROM ai_usage();
 ----
 40
 
@@ -61,7 +61,7 @@ SELECT breakpoint_requests FROM ai_mock_breakpoints();
 40
 
 query II
-SELECT sum(llm_calls - embed_calls), sum(cached_tokens) > 0 FROM ai_usage();
+SELECT sum(llm_calls), sum(cached_tokens) > 0 FROM ai_usage();
 ----
 40	true
 

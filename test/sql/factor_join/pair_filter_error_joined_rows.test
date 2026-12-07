@@ -1,0 +1,461 @@
+# name: test/sql/factor_join/pair_filter_error_joined_rows.test
+# description: A plain condition that fails on a pair raises its error exactly where the plain conditions join the pair's two rows, before any call
+# group: [factor_join]
+
+#              (the graph decides a plain condition between two tables itself. Where the condition cannot be
+#              computed for a pair, a.e - b.ts with an infinite timestamp or a.v + b.v overflowing, the query
+#              fails exactly when the plain conditions join the pair's two rows: that is where the join of the
+#              plan without the graph computes the condition, before the model is asked anything. The error used
+#              to be raised when the scheduler came to ask the model about the pair, which was wrong both ways.
+#              With an empty third input nothing is joined and the plan without the graph returns 0, yet the
+#              scheduler came to the pair and the query failed. Under a DISTINCT, a min or an EXISTS it stops at
+#              a row's first match, never came to the pair, and the query returned a row where the plan without
+#              the graph fails. Now the error is decided by the plain conditions alone: it does not depend on
+#              what the model answers or on what the consumer needs, and it comes before the first call.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# a's second row cannot be compared with any row of b: an infinite timestamp, and a value that overflows
+statement ok
+CREATE TABLE a AS SELECT * FROM (VALUES (1, TIMESTAMP '2024-01-10', 5, 'a one'), (2, TIMESTAMP 'infinity', 2147483647, 'a two')) v(k, e, v, x);
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES (1, TIMESTAMP '2024-01-01', 1, 'b one'), (2, TIMESTAMP '2024-01-02', 1, 'b two')) v(k, ts, v, y);
+
+statement ok
+CREATE TABLE c (k INTEGER, z VARCHAR);
+
+# ---------------------------------------------------------------------------------------------------------
+# 1. an input of the join is empty: nothing is joined, nothing is raised and nothing is asked
+# ---------------------------------------------------------------------------------------------------------
+# the plan without the graph
+statement ok
+SET ai_join_factorize='off';
+
+query I
+SELECT count(*) FROM a, b, c WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+0
+
+statement ok
+RESET ai_join_factorize;
+
+query II
+EXPLAIN SELECT count(*) FROM a, b, c WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 3.*Pair Conditions.*
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM a, b, c WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+0
+
+# the model would be asked about a row of c as well
+query I
+SELECT count(*) FROM a, b, c WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y)
+  AND ai_filter('[p=100] bc? ' || b.y || ' / ' || c.z);
+----
+0
+
+# an addition that overflows
+query I
+SELECT count(*) FROM a, b, c WHERE a.v + b.v > 0 AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+0
+
+# under a DISTINCT
+query T
+SELECT DISTINCT a.x FROM a, b, c WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+
+# no plain condition at all: an empty input still leaves nothing to ask
+query I
+SELECT count(*) FROM a, b, c WHERE ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+0
+
+query I
+SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+----
+0
+
+# an input that has rows, none of which its own join keeps: c2 JOIN d2 has no row, even keys against odd ones
+# (the reduction below the graph off, so the rows reach it)
+statement ok
+CREATE TABLE c2 AS SELECT i * 2 AS k, 'c ' || i AS z FROM range(5) r(i);
+
+statement ok
+CREATE TABLE d2 AS SELECT i * 2 + 1 AS k, 'd ' || i AS w FROM range(5) r(i);
+
+statement ok
+SET ai_semi_reduce=false;
+
+query II
+EXPLAIN SELECT count(*) FROM a, b, c2 JOIN d2 ON c2.k = d2.k WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 4.*Join Keys.*Pair Conditions.*
+
+query I
+SELECT count(*) FROM a, b, c2 JOIN d2 ON c2.k = d2.k WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+0
+
+statement ok
+RESET ai_semi_reduce;
+
+query I
+SELECT count(*) FROM a, b, c2 JOIN d2 ON c2.k = d2.k WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+0
+
+query I
+SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+----
+0
+
+# with a row in the third input the pair is joined, and the error is the query's: with the graph and without
+statement ok
+CREATE TABLE c1 AS SELECT 1 AS k, 'c one' AS z;
+
+foreach mode off factor
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+statement error
+SELECT count(*) FROM a, b, c1 c WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+endloop
+
+statement ok
+RESET ai_join_factorize;
+
+# ---------------------------------------------------------------------------------------------------------
+# 2. a DISTINCT, a min or an EXISTS above the join stops at a row's first match; the plain conditions join the
+#    pair all the same. One row of a, 300 of b, the last of which cannot be compared with it.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE a1 AS SELECT 1 AS k, TIMESTAMP '2024-01-01' AS s, 5 AS v, 'a one' AS x;
+
+statement ok
+CREATE TABLE bl AS SELECT i AS k, (CASE WHEN i = 299 THEN TIMESTAMP 'infinity' ELSE TIMESTAMP '2024-01-02' END) AS ts,
+                          (CASE WHEN i = 299 THEN 2147483647 ELSE 1 END)::INTEGER AS v, 'b ' || i AS y FROM range(300) r(i);
+
+# the plan without the graph
+statement ok
+SET ai_join_factorize='off';
+
+statement error
+SELECT DISTINCT a.x FROM a1 a, bl b WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+statement ok
+RESET ai_join_factorize;
+
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a1 a, bl b WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*Existential Side.*
+
+statement ok
+SELECT ai_usage_reset();
+
+# the same on every run
+loop i 0 5
+
+statement error
+SELECT DISTINCT a.x FROM a1 a, bl b WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+endloop
+
+statement error
+SELECT min(a.k) FROM a1 a, bl b WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+statement error
+SELECT a.x FROM a1 a WHERE EXISTS (SELECT 1 FROM bl b WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y));
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+statement error
+SELECT DISTINCT a.x FROM a1 a, bl b WHERE a.v + b.v > 0 AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+<REGEX>:.*Overflow in addition of INT32.*
+
+# every row of the join
+statement error
+SELECT count(*) FROM a1 a, bl b WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+# with a predicate of the model on one table as well
+statement error
+SELECT DISTINCT a.x FROM a1 a, bl b WHERE ai_filter('[p=100] keep a? ' || a.x) AND b.ts - a.s > INTERVAL 12 HOUR
+  AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+# the plain conditions come before the model: none of these queries paid for a call
+query I
+SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+----
+0
+
+# another join removes the row that cannot be compared (t has no row for it): nothing is wrong with the query
+statement ok
+CREATE TABLE t AS SELECT i AS k FROM range(299) r(i);
+
+query T
+SELECT DISTINCT a.x FROM a1 a, bl b JOIN t ON b.k = t.k WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+a one
+
+statement ok
+SET ai_semi_reduce=false;
+
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a1 a, bl b JOIN t ON b.k = t.k WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 3.*Join Keys.*Pair Conditions.*Existential Side.*
+
+statement ok
+SELECT ai_usage_reset();
+
+query T
+SELECT DISTINCT a.x FROM a1 a, bl b JOIN t ON b.k = t.k WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+a one
+
+# and the DISTINCT still stops at the row's first match: far fewer than the 299 pairs are asked
+query I
+SELECT sum(llm_calls) < 100 FROM ai_usage();
+----
+true
+
+statement ok
+RESET ai_semi_reduce;
+
+# ---------------------------------------------------------------------------------------------------------
+# 3. what the model would answer does not come before the plain conditions: where it would reject a row of the
+#    pair, or the pair's own text, the query fails as it does in the plans without the graph. l two cannot be
+#    compared with r one.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE l AS SELECT * FROM (VALUES (1, TIMESTAMP '2024-01-10', 'l one'), (2, TIMESTAMP 'infinity', 'l two'), (3, TIMESTAMP '2024-01-10', 'l three')) v(k, e, x);
+
+statement ok
+CREATE TABLE r AS SELECT * FROM (VALUES (1, TIMESTAMP '2024-01-01', 'r one')) v(k, ts, y);
+
+statement ok
+CREATE TABLE m AS SELECT * FROM (VALUES (1, 'm one'), (2, 'm two'), (3, 'm three')) v(k, z);
+
+statement ok
+SELECT ai_usage_reset();
+
+foreach mode off pushdown factor
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+# the model rejects l two on its own
+statement error
+SELECT count(*) FROM l, r WHERE ai_filter('[p=' || (CASE WHEN l.k = 2 THEN 0 ELSE 100 END)::VARCHAR || '] keep l? ' || l.x)
+  AND l.e - r.ts > INTERVAL 1 DAY AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+# ... or r one
+statement error
+SELECT count(*) FROM l, r WHERE ai_filter('[p=0] keep r? ' || r.y) AND l.e - r.ts > INTERVAL 1 DAY AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+# ... or the pair itself
+statement error
+SELECT count(*) FROM l, r WHERE l.e - r.ts > INTERVAL 1 DAY AND ai_filter('[p=' || (CASE WHEN l.k = 2 THEN 0 ELSE 100 END)::VARCHAR || '] lr? ' || l.x || ' / ' || r.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+# ... or, on its own, the row of m that l two joins
+statement error
+SELECT count(*) FROM l JOIN m ON l.k = m.k, r WHERE ai_filter('[p=' || (CASE WHEN m.k = 2 THEN 0 ELSE 100 END)::VARCHAR || '] keep m? ' || m.z)
+  AND l.e - r.ts > INTERVAL 1 DAY AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+# ... or the pair of l two and its row of m
+statement error
+SELECT count(*) FROM l JOIN m ON l.k = m.k, r WHERE ai_filter('[p=' || (CASE WHEN m.k = 2 THEN 0 ELSE 100 END)::VARCHAR || '] lm? ' || l.x || ' / ' || m.z)
+  AND l.e - r.ts > INTERVAL 1 DAY AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+# ... or every pair of l two with a row of m, which nothing but the model joins it to
+statement error
+SELECT count(*) FROM l, m, r WHERE ai_filter('[p=' || (CASE WHEN l.k = 2 THEN 0 ELSE 100 END)::VARCHAR || '] lm? ' || l.x || ' / ' || m.z)
+  AND l.e - r.ts > INTERVAL 1 DAY AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+# a plain condition that removes l two is another matter: m has no row for it, and the query has its answer
+query I
+SELECT count(*) FROM l JOIN (SELECT * FROM m WHERE k <> 2) m ON l.k = m.k, r WHERE ai_filter('[p=100] keep m? ' || m.z)
+  AND l.e - r.ts > INTERVAL 1 DAY AND ai_filter('[p=100] lr? ' || l.x || ' / ' || r.y);
+----
+2
+
+endloop
+
+statement ok
+RESET ai_join_factorize;
+
+# ---------------------------------------------------------------------------------------------------------
+# 4. more rows, beside the plan without the graph: every seventh row of lb cannot be compared, and kb has no
+#    row for any of them. The DISTINCT, the min and the counts are those of that plan.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE lb AS SELECT i::INTEGER AS k, (i % 4)::INTEGER AS g, (CASE WHEN i % 7 = 3 THEN TIMESTAMP 'infinity' ELSE TIMESTAMP '2024-01-10' END) AS e,
+                          'left ' || i AS x FROM range(40) t(i);
+
+statement ok
+CREATE TABLE kb AS SELECT i::INTEGER AS k, 'key ' || i AS z FROM range(40) t(i) WHERE i % 7 <> 3;
+
+statement ok
+CREATE TABLE rb AS SELECT i::INTEGER AS k, TIMESTAMP '2024-01-01' + INTERVAL (i) DAY AS ts, 'right ' || i AS y FROM range(15) t(i);
+
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+statement ok
+SET ai_join_factorize='off';
+
+statement ok
+CREATE TABLE ref_distinct AS SELECT DISTINCT lb.x FROM lb JOIN kb ON lb.k = kb.k, rb
+WHERE ai_filter('[p=70] keep? ' || lb.x) AND lb.e - rb.ts > INTERVAL 4 DAY AND ai_filter('[p=20] lr? ' || lb.x || ' / ' || rb.y);
+
+statement ok
+CREATE TABLE ref_grouped AS SELECT lb.g, min(lb.k) AS lo, count(DISTINCT lb.x) AS n, count(*) AS c FROM lb JOIN kb ON lb.k = kb.k, rb
+WHERE ai_filter('[p=70] keep? ' || lb.x) AND lb.e - rb.ts > INTERVAL 4 DAY AND ai_filter('[p=20] lr? ' || lb.x || ' / ' || rb.y) GROUP BY lb.g;
+
+statement ok
+RESET ai_join_factorize;
+
+# the rows reach the graph as they are: the reduction below it would remove them first
+statement ok
+SET ai_semi_reduce=false;
+
+query II
+EXPLAIN SELECT DISTINCT lb.x FROM lb JOIN kb ON lb.k = kb.k, rb
+WHERE ai_filter('[p=70] keep? ' || lb.x) AND lb.e - rb.ts > INTERVAL 4 DAY AND ai_filter('[p=20] lr? ' || lb.x || ' / ' || rb.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 3.*Join Keys.*Pair Conditions.*Existential Side.*
+
+statement ok
+CREATE TABLE got_distinct AS SELECT DISTINCT lb.x FROM lb JOIN kb ON lb.k = kb.k, rb
+WHERE ai_filter('[p=70] keep? ' || lb.x) AND lb.e - rb.ts > INTERVAL 4 DAY AND ai_filter('[p=20] lr? ' || lb.x || ' / ' || rb.y);
+
+statement ok
+CREATE TABLE got_grouped AS SELECT lb.g, min(lb.k) AS lo, count(DISTINCT lb.x) AS n, count(*) AS c FROM lb JOIN kb ON lb.k = kb.k, rb
+WHERE ai_filter('[p=70] keep? ' || lb.x) AND lb.e - rb.ts > INTERVAL 4 DAY AND ai_filter('[p=20] lr? ' || lb.x || ' / ' || rb.y) GROUP BY lb.g;
+
+statement ok
+RESET ai_semi_reduce;
+
+# the same rows: none more, none missing
+query I
+SELECT count(*) FROM ((SELECT * FROM got_distinct EXCEPT SELECT * FROM ref_distinct) UNION ALL (SELECT * FROM ref_distinct EXCEPT SELECT * FROM got_distinct));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_grouped EXCEPT SELECT * FROM ref_grouped) UNION ALL (SELECT * FROM ref_grouped EXCEPT SELECT * FROM got_grouped));
+----
+0
+
+# and the references are no empty tables: some rows of lb come out, not all, in every group
+query II
+SELECT (SELECT count(*) FROM ref_distinct) BETWEEN 5 AND 30, (SELECT count(*) FROM ref_grouped);
+----
+true	4
+
+statement ok
+RESET ai_local_cache_scope;
+
+# ---------------------------------------------------------------------------------------------------------
+# 5. without a matrix (rows unpacked from lists are estimated at one row; pair_filter_past_matrix_size.test)
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE packed AS SELECT (SELECT list(a) FROM a) AS a_rows, (SELECT list(b) FROM b) AS b_rows,
+                              (SELECT list(a1) FROM a1) AS a1_rows, (SELECT list(bl) FROM bl) AS bl_rows;
+
+statement ok
+CREATE VIEW ua AS SELECT u.k AS k, u.e AS e, u.v AS v, u.x AS x FROM (SELECT unnest(a_rows) AS u FROM packed);
+
+statement ok
+CREATE VIEW ub AS SELECT u.k AS k, u.ts AS ts, u.v AS v, u.y AS y FROM (SELECT unnest(b_rows) AS u FROM packed);
+
+statement ok
+CREATE VIEW ua1 AS SELECT u.k AS k, u.s AS s, u.v AS v, u.x AS x FROM (SELECT unnest(a1_rows) AS u FROM packed);
+
+statement ok
+CREATE VIEW ubl AS SELECT u.k AS k, u.ts AS ts, u.v AS v, u.y AS y FROM (SELECT unnest(bl_rows) AS u FROM packed);
+
+statement ok
+SET ai_factor_pair_limit = 1;
+
+query II
+EXPLAIN SELECT count(*) FROM ua a, ub b, c WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 3.*Pair Conditions.*
+
+statement ok
+SELECT ai_usage_reset();
+
+# an empty input
+query I
+SELECT count(*) FROM ua a, ub b, c WHERE a.e - b.ts > INTERVAL 1 DAY AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+0
+
+# a DISTINCT
+query II
+EXPLAIN SELECT DISTINCT a.x FROM ua1 a, ubl b WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Pair Conditions.*Existential Side.*
+
+statement error
+SELECT DISTINCT a.x FROM ua1 a, ubl b WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+<REGEX>:.*Cannot subtract infinite timestamps.*
+
+query I
+SELECT coalesce(sum(llm_calls), 0)::BIGINT FROM ai_usage();
+----
+0
+
+# and the row another join removes
+query T
+SELECT DISTINCT a.x FROM ua1 a, ubl b JOIN t ON b.k = t.k WHERE b.ts - a.s > INTERVAL 12 HOUR AND ai_filter('[p=100] ab? ' || a.x || ' / ' || b.y);
+----
+a one
+
+statement ok
+RESET ai_factor_pair_limit;
+
+statement ok
+CALL ai_mock_stop();

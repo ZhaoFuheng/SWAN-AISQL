@@ -1,0 +1,220 @@
+# name: test/sql/limit/limit_through_distinct_graph.test
+# description: LIMIT k over a DISTINCT over a semantic join stops once k distinct rows are confirmed
+# group: [limit]
+
+#              (a LIMIT directly above a factor graph already stops the evaluation at k confirmed rows, and a LIMIT
+#              above a DISTINCT above a single-table predicate stops its region at k distinct passers. With a
+#              DISTINCT between the LIMIT and a semantic join nothing stopped: every pair was asked to return three
+#              rows. Now the graph counts distinct values of the DISTINCT's key columns among its confirmed tuples.
+#              The same for a GROUP BY that computes no aggregate, which is a DISTINCT written another way.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# a: 30 distinct rows, two copies each; c: 40 distinct rows, two copies each: 1,200 distinct pairs
+statement ok
+CREATE TABLE a AS SELECT (i % 30) AS k, (i % 30) % 2 AS g, 'item ' || (i % 30) AS x FROM range(60) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || (i % 40) AS y, (i % 40) % 3 AS h FROM range(80) r(i);
+
+# what the DISTINCT returns without a LIMIT: every item has a match, 578 of the pairs pass
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+CREATE TABLE full_one AS SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE TABLE full_both AS SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y);
+
+query II
+SELECT (SELECT count(*) FROM full_one), (SELECT count(*) FROM full_both);
+----
+30	578
+
+# ---- (a) the DISTINCT reads one side: the limit and its key reach the graph
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Limit: 3.*Distinct On: S.*
+
+statement ok
+SELECT ai_local_cache_clear();
+
+# three rows, each one a row of the full result (what the limit saves here: section (g))
+query II
+SELECT count(*), count(*) FILTER (WHERE x IN (SELECT x FROM full_one)) FROM (SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 3);
+----
+3	3
+
+# ---- (b) the DISTINCT reads both sides
+query II
+EXPLAIN SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Limit: 5.*Distinct On: S.*S.*
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query II
+SELECT count(*), count(*) FILTER (WHERE (x, y) IN (SELECT (x, y) FROM full_both)) FROM (SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 5);
+----
+5	5
+
+# without the limit this DISTINCT asks every one of the 1,200 pairs; with it the evaluation stops a few waves
+# after the fifth row (some 25 calls here)
+query I
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()) < 600;
+----
+true
+
+# ---- (c) a GROUP BY with no aggregate is the same set
+query II
+EXPLAIN SELECT a.x FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) GROUP BY a.x LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Limit: 3.*Distinct On: S.*
+
+query II
+SELECT count(*), count(*) FILTER (WHERE x IN (SELECT x FROM full_one)) FROM (SELECT a.x FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) GROUP BY a.x LIMIT 3);
+----
+3	3
+
+# ---- (d) an integer key reaches the graph through the cast the planner narrows it with
+query II
+EXPLAIN SELECT DISTINCT a.g FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 2;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Limit: 2.*Distinct On: S.*
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I rowsort
+SELECT DISTINCT a.g FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 2;
+----
+0
+1
+
+# fewer distinct values than the limit asks for: the evaluation runs to its end and returns what there is
+query I rowsort
+SELECT DISTINCT a.g FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 5;
+----
+0
+1
+
+# copies are not rows of a DISTINCT: k = 4 over a key with two values is not satisfied by four copies of one
+query I
+SELECT count(*) FROM (SELECT DISTINCT a.g FROM a, c WHERE ai_filter('[p=100] every? ' || a.x || ' / ' || c.y) LIMIT 4);
+----
+2
+
+# ---- (e) where the limit must not reach the graph
+# a computed key could merge two values: k distinct inputs need not be k distinct rows
+query II
+EXPLAIN SELECT DISTINCT upper(a.x) FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Ai Factor Graph.*Limit: 3.*
+
+# DISTINCT ON picks a row per key by order
+query II
+EXPLAIN SELECT DISTINCT ON (a.g) a.g, a.x FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) ORDER BY a.g, a.x LIMIT 1;
+----
+physical_plan	<!REGEX>:(?s).*Ai Factor Graph.*Limit: 1.*
+
+# an ORDER BY needs every row to find the first k
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) ORDER BY a.x LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Ai Factor Graph.*Limit: 3.*
+
+query I
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) ORDER BY a.x LIMIT 3;
+----
+item 0
+item 1
+item 10
+
+# a GROUP BY that computes an aggregate needs every row of its groups
+query II
+EXPLAIN SELECT a.x, count(*) FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) GROUP BY a.x LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Ai Factor Graph.*Limit: 3.*
+
+query I
+SELECT count(*) FROM (SELECT a.x, count(*) AS n FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) GROUP BY a.x LIMIT 3) WHERE (x, n) IN
+  (SELECT (a.x, count(*)) FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) GROUP BY a.x);
+----
+3
+
+# ---- (f) a LIMIT directly above the join is as before: rows stream to it, copies included
+query II
+SELECT count(*), count(*) FILTER (WHERE (x, y) IN (SELECT (x, y) FROM full_both)) FROM (SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 5);
+----
+5	5
+
+# ---- (g) what the limit saves on the one-sided DISTINCT, with one request at a time
+#      (that query stops at an item's first match, so with twenty requests in flight its cost moves with the
+#      timing, 100 to 275 calls from run to run, and so does what a limit leaves in flight. One request at a time
+#      the counts hold still: 76 calls for the thirty rows, 5 or 6 for three of them, 3 or 4 for two groups.)
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y));
+----
+30
+
+statement ok
+CREATE TABLE full_calls AS SELECT sum(llm_calls)::BIGINT AS n FROM ai_usage();
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 3);
+----
+3
+
+query I
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()) * 2 < (SELECT n FROM full_calls);
+----
+true
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT a.g FROM a, c WHERE ai_filter('[p=50] lm? ' || a.x || ' / ' || c.y) LIMIT 2);
+----
+2
+
+query I
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()) * 2 < (SELECT n FROM full_calls);
+----
+true
+
+statement ok
+RESET ai_concurrency;
+
+statement ok
+CALL ai_mock_stop();

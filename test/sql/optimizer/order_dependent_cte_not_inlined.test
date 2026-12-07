@@ -1,0 +1,172 @@
+# name: test/sql/optimizer/order_dependent_cte_not_inlined.test
+# description: A CTE whose rows are numbered or cut off in arrival order is not inlined: each reference would number its own copy
+# group: [optimizer]
+
+#              (a CTE that holds an AI call is inlined, so that each reference's predicates are reduced in that
+#              reference's scope. That is the same query only where every copy of the body returns the same rows.
+#              DuckDB decorrelates a subquery that reads the outer row through a predicate alone, WHERE EXISTS
+#              (SELECT 1 FROM d WHERE ai_filter(d.y, o.x)), by numbering the outer rows in a CTE of its own,
+#              row_number() over no order, and joining the subquery's verdicts back on that number. Inlined, the
+#              outer plan ran once per reference; the two copies were then rewritten differently (a semi-join
+#              reduction in one, the other build side in the other), numbered the rows in different orders, and
+#              each outer row got the verdict of another: 48 rows where the answer is 112, with the semi-join
+#              reduction alone switched on. Now a body with a window, a LIMIT or a sample stays one CTE. The
+#              answer is computed predicate by predicate first, and every mode must return it.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS ak, (i % 3)::INTEGER AS ag, 'a ' || i AS ta FROM range(14) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT i::INTEGER AS bk, (i % 2)::INTEGER AS bg, 'b ' || i AS tb FROM range(10) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT i::INTEGER AS ck, (i % 2)::INTEGER AS cg, 'c ' || (i % 5) AS tc FROM range(16) r(i);
+
+statement ok
+CREATE TABLE d AS SELECT i::INTEGER AS dk, (i % 2)::INTEGER AS dg, 'd ' || i AS td FROM range(8) r(i);
+
+# ---- the answer, each predicate asked on its own
+statement ok
+CREATE TABLE s_ba AS SELECT b.bk, b.tb, b.bg FROM b JOIN a ON b.bg = a.ag WHERE ai_filter('[p=50] onk? ' || b.tb || ' / ' || a.ta);
+
+statement ok
+CREATE TABLE s_d AS SELECT * FROM d WHERE ai_filter('[p=50] in? ' || td);
+
+statement ok
+CREATE TABLE s_seen AS SELECT DISTINCT x.tb FROM (SELECT DISTINCT tb FROM b) x, s_d WHERE ai_filter('[p=50] ep? ' || s_d.td || ' / ' || x.tb);
+
+statement ok
+CREATE TABLE answer_exists AS SELECT x.bk, x.tb, c.tc AS t2, c.cg AS g2 FROM s_ba x, c WHERE x.bg = c.cg AND x.tb IN (SELECT tb FROM s_seen);
+
+statement ok
+CREATE TABLE answer_not_exists AS SELECT x.bk, x.tb, c.tc AS t2, c.cg AS g2 FROM s_ba x, c WHERE x.bg = c.cg AND x.tb NOT IN (SELECT tb FROM s_seen);
+
+query II
+SELECT (SELECT count(*) FROM answer_exists), (SELECT count(*) FROM answer_not_exists);
+----
+112	88
+
+# ---- the queries: the outer row reaches the subquery through the predicate alone
+statement ok
+CREATE VIEW v_exists AS SELECT b.bk, b.tb, c.tc AS t2, c.cg AS g2
+FROM b JOIN a ON b.bg = a.ag AND ai_filter('[p=50] onk? ' || b.tb || ' / ' || a.ta), c
+WHERE b.bg = c.cg AND EXISTS (SELECT 1 FROM (SELECT * FROM d WHERE ai_filter('[p=50] in? ' || td)) d WHERE ai_filter('[p=50] ep? ' || d.td || ' / ' || b.tb));
+
+statement ok
+CREATE VIEW v_not_exists AS SELECT b.bk, b.tb, c.tc AS t2, c.cg AS g2
+FROM b JOIN a ON b.bg = a.ag AND ai_filter('[p=50] onk? ' || b.tb || ' / ' || a.ta), c
+WHERE b.bg = c.cg AND NOT EXISTS (SELECT 1 FROM (SELECT * FROM d WHERE ai_filter('[p=50] in? ' || td)) d WHERE ai_filter('[p=50] ep? ' || d.td || ' / ' || b.tb));
+
+# the numbering CTE is in the plan, once
+query II
+EXPLAIN SELECT * FROM v_exists;
+----
+physical_plan	<REGEX>:(?s).*CTE Name.*Streaming Window.*
+
+query II
+EXPLAIN SELECT * FROM v_exists;
+----
+physical_plan	<!REGEX>:(?s).*Streaming Window.*Streaming Window.*
+
+# every single stage of the optimizer alone, both join modes with all of them, and the plan as written
+foreach settings ai_semi_reduce ai_pullup ai_reorder none
+
+foreach shape exists not_exists
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+SET ai_pullup = (CASE WHEN '{settings}' = 'ai_pullup' THEN true ELSE false END);
+
+statement ok
+SET ai_semi_reduce = (CASE WHEN '{settings}' = 'ai_semi_reduce' THEN true ELSE false END);
+
+statement ok
+SET ai_reorder = (CASE WHEN '{settings}' = 'ai_reorder' THEN true ELSE false END);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM v_{shape} EXCEPT ALL SELECT * FROM answer_{shape}) UNION ALL (SELECT * FROM answer_{shape} EXCEPT ALL SELECT * FROM v_{shape}));
+----
+0
+
+endloop
+
+endloop
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+foreach mode factor pushdown off
+
+foreach shape exists not_exists
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+query I
+SELECT count(*) FROM ((SELECT * FROM v_{shape} EXCEPT ALL SELECT * FROM answer_{shape}) UNION ALL (SELECT * FROM answer_{shape} EXCEPT ALL SELECT * FROM v_{shape}));
+----
+0
+
+endloop
+
+endloop
+
+statement ok
+RESET ai_join_factorize;
+
+# ---- a CTE of the query's own: with a row number or a LIMIT it stays one CTE, without them it is inlined as before
+query II
+EXPLAIN WITH q AS (SELECT bk, tb, row_number() OVER () AS rn FROM b WHERE ai_filter('[p=50] keep? ' || tb))
+SELECT count(*) FROM q x JOIN q y ON x.rn = y.rn;
+----
+physical_plan	<REGEX>:(?s).*CTE Name.*
+
+query II
+WITH q AS (SELECT bk, tb, row_number() OVER () AS rn FROM b WHERE ai_filter('[p=50] keep? ' || tb))
+SELECT count(*) = (SELECT count(*) FROM b WHERE ai_filter('[p=50] keep? ' || tb)), count(*) FILTER (WHERE x.bk <> y.bk) FROM q x JOIN q y ON x.rn = y.rn;
+----
+true	0
+
+query II
+EXPLAIN WITH q AS (SELECT bk, tb FROM b WHERE ai_filter('[p=50] keep? ' || tb) LIMIT 3)
+SELECT count(*) FROM q x JOIN q y ON x.bk = y.bk;
+----
+physical_plan	<REGEX>:(?s).*CTE Name.*
+
+query I
+WITH q AS (SELECT bk, tb FROM b WHERE ai_filter('[p=50] keep? ' || tb) LIMIT 3)
+SELECT count(*) FROM q x JOIN q y ON x.bk = y.bk;
+----
+3
+
+# ORDER BY ... LIMIT (rows that tie are cut off as they come) and a sample with a seed (it keeps the rows that come first)
+query II
+EXPLAIN WITH q AS (SELECT bk, tb FROM b WHERE ai_filter('[p=50] keep? ' || tb) ORDER BY bg LIMIT 3)
+SELECT count(*) FROM q x JOIN q y ON x.bk = y.bk;
+----
+physical_plan	<REGEX>:(?s).*CTE Name.*
+
+query II
+EXPLAIN WITH q AS (SELECT bk, tb FROM b WHERE ai_filter('[p=50] keep? ' || tb) USING SAMPLE reservoir(5 ROWS) REPEATABLE (42))
+SELECT count(*) FROM q x JOIN q y ON x.bk = y.bk;
+----
+physical_plan	<REGEX>:(?s).*CTE Name.*
+
+query II
+EXPLAIN WITH q AS (SELECT bk, tb FROM b WHERE ai_filter('[p=50] keep? ' || tb))
+SELECT count(*) FROM q x JOIN q y ON x.bk = y.bk;
+----
+physical_plan	<!REGEX>:(?s).*CTE Name.*
+
+statement ok
+CALL ai_mock_stop();

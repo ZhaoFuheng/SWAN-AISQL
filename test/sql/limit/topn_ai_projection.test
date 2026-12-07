@@ -24,7 +24,7 @@ CREATE TABLE fast AS SELECT name, weight, ai_classify('Which publisher? name: ' 
 FROM heroes ORDER BY weight DESC, id LIMIT 5;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls) + sum(cache_hits))::BIGINT FROM ai_usage();
+SELECT (sum(llm_calls) + sum(cache_hits))::BIGINT FROM ai_usage();
 ----
 5
 
@@ -39,7 +39,7 @@ CREATE TABLE slow AS SELECT name, weight, ai_classify('Which publisher? name: ' 
 FROM heroes ORDER BY weight DESC, id LIMIT 5;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls) + sum(cache_hits))::BIGINT FROM ai_usage();
+SELECT (sum(llm_calls) + sum(cache_hits))::BIGINT FROM ai_usage();
 ----
 200
 
@@ -68,7 +68,7 @@ CREATE TABLE by_ai AS SELECT name, ai_classify('Which publisher? name: ' || name
 FROM heroes ORDER BY publisher, id LIMIT 5;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls) + sum(cache_hits))::BIGINT FROM ai_usage();
+SELECT (sum(llm_calls) + sum(cache_hits))::BIGINT FROM ai_usage();
 ----
 200
 
@@ -101,6 +101,6 @@ SELECT count(*), count(d) FROM computed;
 7	7
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls) + sum(cache_hits))::BIGINT FROM ai_usage();
+SELECT (sum(llm_calls) + sum(cache_hits))::BIGINT FROM ai_usage();
 ----
 7

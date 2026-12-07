@@ -1,0 +1,79 @@
+# name: test/sql/functions/usage_columns.test
+# description: ai_usage(): llm_calls and the token columns are the chat model's, embedding requests have columns of their own
+# group: [functions]
+
+#              Through 0.3.2 an embedding request added 1 to llm_calls and its reported usage to input_tokens and
+#              total_tokens, and every reader subtracted embed_calls to get the model's calls (the tokens were
+#              read as they were). Now llm_calls, input_tokens, output_tokens and total_tokens count the chat
+#              model only, and embed_calls / embed_tokens the embedding endpoint.
+#
+#              The mock answers every chat request with 8 prompt and 2 completion tokens, and an embedding
+#              request with one "token" per input (what the local embedding server reports too).
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+# ---- an embedding request alone touches no model column
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT len(ai_embed('one text')) > 0;
+----
+true
+
+query IIIIII
+SELECT sum(llm_calls)::BIGINT, sum(embed_calls)::BIGINT, sum(embed_tokens)::BIGINT, sum(input_tokens)::BIGINT, sum(output_tokens)::BIGINT, sum(total_tokens)::BIGINT FROM ai_usage();
+----
+0	1	1	0	0	0
+
+# ---- a model request alone touches no embedding column
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT ai_filter('[p=100] is water wet?');
+----
+true
+
+query IIIIII
+SELECT sum(llm_calls)::BIGINT, sum(embed_calls)::BIGINT, sum(embed_tokens)::BIGINT, sum(input_tokens)::BIGINT, sum(output_tokens)::BIGINT, sum(total_tokens)::BIGINT FROM ai_usage();
+----
+1	0	0	8	2	10
+
+# ---- a query that makes both: two predicates over six rows are ordered per row, which embeds their inputs
+statement ok
+CREATE TABLE t AS SELECT i AS id, 'document number ' || i AS x FROM range(6) r(i);
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM t WHERE ai_filter('[p=100] is it long? ' || x) AND ai_filter('[p=100] is it clear? ' || x);
+----
+6
+
+# twelve model requests of 8 + 2 tokens, whatever was embedded beside them
+query IIII
+SELECT sum(llm_calls)::BIGINT, sum(input_tokens)::BIGINT, sum(output_tokens)::BIGINT, sum(total_tokens)::BIGINT FROM ai_usage();
+----
+12	96	24	120
+
+query II
+SELECT sum(embed_calls) > 0, sum(embed_tokens) > 0 FROM ai_usage();
+----
+true	true
+
+statement ok
+CALL ai_mock_stop();

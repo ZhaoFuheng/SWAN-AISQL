@@ -12,7 +12,7 @@ cache-fold + single-flight dedup) reduces chat calls / latency over the native p
 
 5 representative CASE shapes (2-3 AI leaves per WHEN). Each query returns (k,v); the OFF vs ON (k,v) set
 MUST match (reordering is answer-preserving) -- the correctness guard. Metrics from ai_usage() inside the
-process: chat_calls = llm_calls - embed_calls (embeddings are internal to the node). Chat replays the
+process: chat_calls = llm_calls (embedding requests are counted apart, in embed_calls). Chat replays the
 persistent proxy cache, so re-runs are ~$0 and ON reuses OFF's prompts (not artificially fast).
 Env: CASE_DOCS (default 100)  BENCH_PROXY  BENCH_CONCURRENCY.
 """
@@ -113,7 +113,7 @@ def run(query, reorder_on, oh):
     wall = time.perf_counter() - t0
     res = next(r for r in rows if "n" in r)
     u = next(r for r in rows if "llm" in r)
-    return {"n": int(res["n"]), "ck": res["ck"], "calls": int(u["llm"]) - int(u["emb"]),
+    return {"n": int(res["n"]), "ck": res["ck"], "calls": int(u["llm"]),
             "cost": float(u["cost"]), "lat": max(0.0, wall - oh)}
 
 

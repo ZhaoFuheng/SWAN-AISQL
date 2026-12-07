@@ -1,0 +1,472 @@
+# name: test/sql/factor_join/aggregate_weighted_forms.test
+# description: Which aggregates over a semantic join read the multiplicity, which ignore copies, which need every row
+# group: [factor_join]
+
+#              (the weighted form of an aggregate is the aggregate itself, taking a row in `weight` times: count,
+#              sum and avg of every type they accept, count_if, the variance family. Its state and result type are
+#              the plain aggregate's, so DuckDB's own plans around it keep working: the states a ROLLUP or an
+#              aggregate below a join hands on. Aggregates that the copies of a row cannot change need no weight;
+#              the rest keep the expanded rows for the whole operator. aggregate_parity_grid.test checks the
+#              answers of all of them; this file pins which plan each gets.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# a: 10 distinct rows, three copies each; c: 20 distinct rows, two copies each; e: 21 rows, three per key
+statement ok
+CREATE TABLE a AS SELECT (i % 10) AS k, (i % 10) % 2 AS g, 'item ' || (i % 10) AS x, ((i % 10) * 0.25)::DOUBLE AS v,
+       ((i % 10) * 1.5)::DECIMAL(9,2) AS price, ((i % 10) * 1000000007)::HUGEINT AS big,
+       ((i % 10) + 18446744073709551000)::UBIGINT AS ub, ((i % 10) - 4)::SMALLINT AS sm, (i % 10) % 3 = 0 AS b,
+       TIMESTAMP '2024-01-01 00:00:00' + to_hours(i % 10) AS ts, to_days(i % 10) AS iv,
+       ((i % 10) * 1.000001)::DECIMAL(38,6) AS d38 FROM range(30) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || (i % 20) AS y, CASE WHEN (i % 20) % 4 = 0 THEN NULL ELSE (i % 20) END AS w,
+       ((i % 20) * 0.5)::DOUBLE AS d, (i % 20) % 3 AS h FROM range(40) r(i);
+
+statement ok
+CREATE TABLE e AS SELECT (i % 7) AS bid, i AS q FROM range(21) r(i);
+
+# ---- (a) sums and averages of every type are weighted, with the type the plain aggregate returns
+query II
+EXPLAIN SELECT sum(a.price), sum(a.big), sum(a.ub), sum(a.sm), sum(a.b), sum(a.d38), avg(a.price), avg(a.big), avg(a.ts), avg(a.iv), avg(a.d38)
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_sum.*Ai Factor Graph.*one row per distinct tuple.*
+
+query I
+SELECT list_sort(list(DISTINCT col)) FROM (SELECT unnest([typeof(s1), typeof(s2), typeof(s3)]) AS col FROM (
+  SELECT sum(a.price) AS s1, sum(a.d38) AS s2, sum(a.price) FILTER (WHERE a.k > 2) AS s3 FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y)));
+----
+['DECIMAL(38,2)', 'DECIMAL(38,6)']
+
+query IIIIII
+SELECT typeof(sum(a.big)), typeof(sum(a.ub)), typeof(sum(a.sm)), typeof(sum(a.b)), typeof(avg(a.ts)), typeof(avg(a.iv)) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+HUGEINT	HUGEINT	HUGEINT	HUGEINT	TIMESTAMP	INTERVAL
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIIIIIIIIII nosort types
+SELECT sum(a.price), sum(a.big), sum(a.ub), sum(a.sm), sum(a.b), sum(a.d38), avg(a.price), avg(a.big), avg(a.ts), avg(a.iv), avg(a.d38)
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIIIIIIIIII nosort types
+SELECT sum(a.price), sum(a.big), sum(a.ub), sum(a.sm), sum(a.b), sum(a.d38), avg(a.price), avg(a.big), avg(a.ts), avg(a.iv), avg(a.d38)
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+
+# A sum whose kernel DuckDB's statistics pass has swapped (here a DECIMAL sum inside a correlated subquery gets the
+# no-overflow integer kernel): the function then says HUGEINT where the expression says DECIMAL. The weighted form
+# returns what the expression returns.
+query II
+EXPLAIN SELECT c.y, (SELECT sum(a.price) FROM a WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y)) FROM c;
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_sum.*one row per distinct tuple, with its.*
+
+query I
+SELECT DISTINCT typeof((SELECT sum(a.price) FROM a WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y))) FROM c;
+----
+DECIMAL(38,2)
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort swapped_kernel
+SELECT c.y, (SELECT sum(a.price) FROM a WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y)), (SELECT count(*) FROM a WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort swapped_kernel
+SELECT c.y, (SELECT sum(a.price) FROM a WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y)), (SELECT count(*) FROM a WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+# count_if and the variance family too
+query II
+EXPLAIN SELECT a.g, count_if(c.w > 5), stddev_samp(a.v), var_pop(c.d) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_count_if.*ai_weighted_.*one row per distinct tuple, with its.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIII rowsort moments
+SELECT a.g, count_if(c.w > 5), round(stddev_samp(a.v), 9), round(var_pop(c.d), 9) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIII rowsort moments
+SELECT a.g, count_if(c.w > 5), round(stddev_samp(a.v), 9), round(var_pop(c.d), 9) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+# ---- (b) aggregates the copies of a row cannot change sit beside the weighted ones: the operator is not declined
+query II
+EXPLAIN SELECT a.g, count(*), any_value(a.g), arg_max(c.y, c.d), arg_min(a.x, a.k), bit_or(a.k), min(c.y), bool_or(a.b)
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_count_star.*one row per distinct tuple, with its.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIIIIIII rowsort copies
+SELECT a.g, count(*), any_value(a.g), arg_max(c.y, c.d), arg_min(a.x, a.k), bit_or(a.k), min(c.y), bool_or(a.b)
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIIIIIII rowsort copies
+SELECT a.g, count(*), any_value(a.g), arg_max(c.y, c.d), arg_min(a.x, a.k), bit_or(a.k), min(c.y), bool_or(a.b)
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+# alone, they need no multiplicity column at all
+query II
+EXPLAIN SELECT c.h, arg_max(a.x, a.k), bit_and(a.k), any_value(c.h) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY c.h;
+----
+physical_plan	<REGEX>:(?s).*one row per distinct tuple.*
+
+query II
+EXPLAIN SELECT c.h, arg_max(a.x, a.k), bit_and(a.k), any_value(c.h) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY c.h;
+----
+physical_plan	<!REGEX>:(?s).*with its.*multiplicity.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIII rowsort copies_alone
+SELECT c.h, arg_max(a.x, a.k), bit_and(a.k), any_value(c.h) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY c.h;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIII rowsort copies_alone
+SELECT c.h, arg_max(a.x, a.k), bit_and(a.k), any_value(c.h) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY c.h;
+----
+
+# ---- (c) aggregates that need every copy keep the expanded rows, and take the whole operator with them
+foreach agg list_sort(list(c.y)) median(a.k) quantile_cont(a.v,0.5) max(a.k,2)
+
+query II
+EXPLAIN SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<!REGEX>:(?s).*one row per distinct tuple.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort expanded
+SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort expanded
+SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+reset label expanded
+
+endloop
+
+# ---- (c2) aggregates whose states merge: the multiplicity is applied by merging a row's state with itself
+#      (covariance, correlation and the regression family keep counts, means and co-moments; skewness and
+#      kurtosis keep power sums; the compensated sums add; a product multiplies; n equal values XOR to the value or
+#      to zero. None has a repeat count in its combine, so DuckDB doubles: log n merges. The results are rounded
+#      because a merged state and a state fed row by row differ in the last bits.)
+foreach agg bit_xor(a.k) round(ln(product(a.v+1)),6) round(corr(a.k,c.d),9) round(covar_pop(a.k,c.d),9) round(covar_samp(a.k,c.d),9) round(regr_slope(c.d,a.k),9) round(regr_intercept(c.d,a.k),9) round(regr_r2(c.d,a.k),9) regr_count(c.d,a.k) round(skewness(a.v),9) round(kurtosis(a.v),9) round(kurtosis_pop(a.v),9) round(sem(a.v),9) round(fsum(a.v),9) round(favg(a.v),9) round(kahan_sum(c.d),9)
+
+query II
+EXPLAIN SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_.*ai_weighted_.*one row per distinct tuple, with its.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort merged
+SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort merged
+SELECT a.g, count(*), {agg} FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+reset label merged
+
+endloop
+
+# string_agg with an ORDER BY, and an ordered list
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort ordered
+SELECT a.g, string_agg(c.y, ',' ORDER BY c.y), list(a.k ORDER BY a.k, c.y) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort ordered
+SELECT a.g, string_agg(c.y, ',' ORDER BY c.y), list(a.k ORDER BY a.k, c.y) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+# ---- (d) a state DuckDB hands to an operator above stays that aggregate's state
+# ROLLUP / CUBE / GROUPING SETS aggregate the finest set once and combine its states
+query II
+EXPLAIN SELECT a.g, a.b, count(*), sum(a.price), avg(c.d) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY ROLLUP (a.g, a.b);
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_.*Ai Factor Graph.*one row per distinct tuple, with its.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIIII rowsort rollup
+SELECT a.g, a.b, count(*), sum(a.price), avg(c.d) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY ROLLUP (a.g, a.b);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIIII rowsort rollup
+SELECT a.g, a.b, count(*), sum(a.price), avg(c.d) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY ROLLUP (a.g, a.b);
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIIIII rowsort cube
+SELECT a.g, c.h, grouping(a.g, c.h), count(*), sum(c.w), min(a.x) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY CUBE (a.g, c.h);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIIIII rowsort cube
+SELECT a.g, c.h, grouping(a.g, c.h), count(*), sum(c.w), min(a.x) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY CUBE (a.g, c.h);
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIIII rowsort sets
+SELECT a.g, c.h, count(c.w), sum(a.big), avg(a.price) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY GROUPING SETS ((a.g), (c.h), (a.g, c.h), ());
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIIII rowsort sets
+SELECT a.g, c.h, count(c.w), sum(a.big), avg(a.price) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY GROUPING SETS ((a.g), (c.h), (a.g, c.h), ());
+----
+
+# a relational join beside the semantic one: the aggregate still reads one row per distinct tuple
+query II
+EXPLAIN SELECT a.g, count(*), sum(c.w), sum(e.q) FROM a, c, e WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) AND e.bid = a.k GROUP BY a.g;
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_.*Ai Factor Graph.*one row per distinct tuple, with its.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIII rowsort semrel
+SELECT a.g, count(*), sum(c.w), sum(e.q) FROM a, c, e WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) AND e.bid = a.k GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIII rowsort semrel
+SELECT a.g, count(*), sum(c.w), sum(e.q) FROM a, c, e WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) AND e.bid = a.k GROUP BY a.g;
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort semrel2
+SELECT e.bid, count(*), avg(a.price) FROM a, c, e WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) AND e.bid = a.k GROUP BY e.bid;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort semrel2
+SELECT e.bid, count(*), avg(a.price) FROM a, c, e WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) AND e.bid = a.k GROUP BY e.bid;
+----
+
+# ... also when the joined table is large enough for DuckDB to aggregate below the join (states combined above)
+statement ok
+CREATE TABLE big_e AS SELECT (i % 7) AS bid, i AS q FROM range(7000) r(i);
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIII rowsort eager
+SELECT a.g, count(*), sum(c.w), sum(big_e.q) FROM a, c, big_e WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) AND big_e.bid = a.k GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIII rowsort eager
+SELECT a.g, count(*), sum(c.w), sum(big_e.q) FROM a, c, big_e WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) AND big_e.bid = a.k GROUP BY a.g;
+----
+
+# ---- (e) at a multiplicity no row-by-row plan reaches: seven aliases of 256 identical rows, 256^7 copies
+statement ok
+CREATE TABLE t AS SELECT 'k' AS x, 300::SMALLINT AS s, 300 AS i, true AS b, 0.5::DOUBLE AS v FROM range(256);
+
+# a SMALLINT sum has a 64-bit state in DuckDB; its weighted form sums the value as a BIGINT and stays exact
+query IIIIII
+SELECT count(*), sum(t1.s), sum(t1.i), sum(t1.b), avg(t1.i), sum(t1.v) FROM t t1, t t2, t t3, t t4, t t5, t t6, t t7
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x);
+----
+72057594037927936	21617278211378380800	21617278211378380800	72057594037927936	300.0	3.602879701896397e+16
+
+# the aggregates that merge states, at 128^6 copies of each of 64 distinct tuples (2^48 rows): two values, 3 and 5,
+# in equal numbers. Doubling takes 42 merges per tuple. (+ 0.0 turns a negative zero into a zero.)
+statement ok
+CREATE TABLE tw AS SELECT CASE WHEN i % 2 = 0 THEN 'k' ELSE 'm' END AS x, CASE WHEN i % 2 = 0 THEN 3 ELSE 5 END AS v FROM range(256) r(i);
+
+query IIIIIIIIII
+SELECT count(*), bit_xor(t1.v), round(stddev_pop(t1.v), 9), round(covar_pop(t1.v, t2.v), 9) + 0.0, round(corr(t1.v, t1.v), 9),
+       round(skewness(t1.v), 9) + 0.0, round(kurtosis_pop(t1.v), 9), round(regr_slope(t1.v, t1.v), 9), fsum(t1.v), favg(t1.v)
+FROM tw t1, tw t2, tw t3, tw t4, tw t5, tw t6
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x);
+----
+281474976710656	0	1.0	0.0	1.0	0.0	-2.0	1.0	1125899906842624.0	4.0
+
+# regr_count returns a 32-bit count: 2^48 rows do not fit it, with every copy counted or with none written out
+statement error
+SELECT regr_count(t1.v, t2.v) FROM tw t1, tw t2, tw t3, tw t4, tw t5, tw t6
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x);
+----
+<REGEX>:.*does not fit.*
+
+# ---- (f) a sum that does not fit its type fails as the plain sum fails
+statement ok
+CREATE TABLE edge AS SELECT 'k' AS x, 9223372036854775807 AS big, 85070591730234615865843651857942052863::HUGEINT AS huge,
+       1234567890123456789012345678901.123456::DECIMAL(38,6) AS dec FROM range(256);
+
+# BIGINT values sum into a HUGEINT: 65,536 copies of the largest BIGINT fit
+query II
+SELECT count(*), sum(t1.big) FROM edge t1, edge t2 WHERE ai_filter('[p=100] b1 ' || t1.x || t2.x);
+----
+65536	604462909807314587287552
+
+statement error
+SELECT sum(t1.huge) FROM edge t1, edge t2 WHERE ai_filter('[p=100] b1 ' || t1.x || t2.x);
+----
+<REGEX>:.*Overflow.*
+
+statement error
+SELECT sum(t1.dec) FROM edge t1, edge t2 WHERE ai_filter('[p=100] b1 ' || t1.x || t2.x);
+----
+<REGEX>:.*Overflow.*
+
+statement ok
+SET ai_join_factorize='off';
+
+statement error
+SELECT sum(t1.huge) FROM edge t1, edge t2 WHERE ai_filter('[p=100] b1 ' || t1.x || t2.x);
+----
+<REGEX>:.*Overflow.*
+
+statement ok
+RESET ai_join_factorize;
+
+# ---- (g) more tuples than one vector holds, and thousands of groups: 90 x 80 distinct rows, about 3,600 surviving
+# tuples that stand for about 10,800 rows
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+statement ok
+CREATE TABLE la AS SELECT k::INTEGER AS k, (k % 7)::INTEGER AS g, 'item ' || k AS x, (k * 1.5)::DECIMAL(9,2) AS price,
+       (k * 0.25)::DOUBLE AS v FROM range(90) r(k), range(3) c(j) WHERE j <= k % 3;
+
+statement ok
+CREATE TABLE lc AS SELECT i::INTEGER AS id, 'note ' || i AS y, CASE WHEN i % 4 = 0 THEN NULL ELSE i END AS w,
+       (i % 5)::INTEGER AS h FROM range(80) r(i), range(2) c(j) WHERE j <= i % 2;
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIIIII rowsort big_groups
+SELECT la.k, lc.id, count(*), sum(lc.w), sum(la.price), avg(la.v) FROM la, lc WHERE ai_filter('[p=50] big? ' || la.x || ' / ' || lc.y) GROUP BY la.k, lc.id;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIIIII rowsort big_groups
+SELECT la.k, lc.id, count(*), sum(lc.w), sum(la.price), avg(la.v) FROM la, lc WHERE ai_filter('[p=50] big? ' || la.x || ' / ' || lc.y) GROUP BY la.k, lc.id;
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIIIIIII rowsort big_rollup
+SELECT la.g, lc.h, count(*), count(lc.w), sum(la.price), avg(lc.w), round(stddev_samp(la.v), 9), min(la.x)
+FROM la, lc WHERE ai_filter('[p=50] big? ' || la.x || ' / ' || lc.y) GROUP BY ROLLUP (la.g, lc.h);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIIIIIII rowsort big_rollup
+SELECT la.g, lc.h, count(*), count(lc.w), sum(la.price), avg(lc.w), round(stddev_samp(la.v), 9), min(la.x)
+FROM la, lc WHERE ai_filter('[p=50] big? ' || la.x || ' / ' || lc.y) GROUP BY ROLLUP (la.g, lc.h);
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIII nosort big_total
+SELECT count(*), sum(la.k), sum(la.price), avg(lc.w) FROM la, lc WHERE ai_filter('[p=50] big? ' || la.x || ' / ' || lc.y);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIII nosort big_total
+SELECT count(*), sum(la.k), sum(la.price), avg(lc.w) FROM la, lc WHERE ai_filter('[p=50] big? ' || la.x || ' / ' || lc.y);
+----
+
+# the tuples are fewer than the rows they stand for
+query I
+SELECT (SELECT count(*) FROM (SELECT DISTINCT la.x, lc.y FROM la, lc WHERE ai_filter('[p=50] big? ' || la.x || ' / ' || lc.y))) * 2 < (SELECT count(*) FROM la, lc WHERE ai_filter('[p=50] big? ' || la.x || ' / ' || lc.y));
+----
+true
+
+statement ok
+RESET ai_local_cache_scope;
+
+statement ok
+CALL ai_mock_stop();

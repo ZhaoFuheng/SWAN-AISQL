@@ -1,0 +1,928 @@
+# name: test/sql/factor_join/aggregate_parity_special_shapes.test
+# description: Aggregates and DISTINCT over a semantic join in every surrounding the grid knows: the rows of the plan as written
+# group: [factor_join]
+
+#              (hand-written shapes: a DISTINCT and its relatives, an aggregate over an aggregate, windows, set operations,
+#              CTEs read twice, volatile consumers, sides that are empty or hold one row, NULL group keys, GROUPING SETS over
+#              expressions, correlated counts, two semantic joins, a plain predicate beside the AI one, ai_agg and AI calls
+#              over aggregates, and several aggregates that share one join. Each query runs with the whole optimizer stack
+#              off and then with it on, under one label: the two results must be equal row for row.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# the same prompt is asked by many queries: answer it once (the mock gives a prompt one answer anyway)
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+statement ok
+CREATE TABLE a AS SELECT k::INTEGER AS k, (k % 2)::INTEGER AS g, 'item ' || k AS x, (k * 0.25)::DOUBLE AS v,
+       (k * 1.5)::DECIMAL(9,2) AS price, (k * 1000000007)::HUGEINT AS big, (k + 18446744073709551000)::UBIGINT AS ub,
+       (k - 2)::SMALLINT AS sm, (k - 3)::TINYINT AS ti, (k * 0.5)::FLOAT AS f, k % 3 = 0 AS b,
+       DATE '2024-01-01' + k::INTEGER AS dt, TIMESTAMP '2024-01-01 00:00:00' + to_hours(k) AS ts, to_days(k) AS iv,
+       (k * 12345.6789)::DECIMAL(18,4) AS d18, (k * 1.000001)::DECIMAL(38,6) AS d38, (k * 0.5)::DECIMAL(4,1) AS d4,
+       CASE WHEN k % 4 = 1 THEN NULL ELSE k END AS kn
+FROM range(6) r(k), range(3) c(j) WHERE j <= k % 3;
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || i AS y, CASE WHEN i % 4 = 0 THEN NULL ELSE i END AS w, (i * 0.5)::DOUBLE AS d,
+       (i % 3)::INTEGER AS h, (i * 2.125)::DECIMAL(12,3) AS cp
+FROM range(8) r(i), range(2) c(j) WHERE j <= i % 2;
+
+statement ok
+CREATE TABLE d AS SELECT 'tag ' || i AS z, i::INTEGER AS n FROM range(4) r(i), range(2) c(j) WHERE j <= i % 2;
+
+statement ok
+CREATE TABLE b AS SELECT (i % 5)::INTEGER AS bid, 'part ' || i AS t, i::INTEGER AS q FROM range(12) r(i);
+
+# ---------------------------------------------------------------------------------------------------------
+# the plans as written: the whole optimizer stack off
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II rowsort sp_distinct_both
+SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query I rowsort sp_distinct_one
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query I rowsort sp_distinct_expr
+SELECT DISTINCT a.g + c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query IIIIIIIIIIIIIIIIIIIIIII rowsort sp_distinct_star
+SELECT DISTINCT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query III rowsort sp_distinct_on
+SELECT DISTINCT ON (a.g) a.g, a.k, c.w FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) ORDER BY a.g, a.k DESC, c.w DESC NULLS LAST, c.y;
+----
+
+query I rowsort sp_distinct_limit
+SELECT count(*) FROM (SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) LIMIT 3);
+----
+
+query II rowsort sp_distinct_orderlimit
+SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) ORDER BY a.x, c.y LIMIT 5;
+----
+
+query I rowsort sp_distinct_count_over
+SELECT count(*) FROM (SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query I rowsort sp_distinct_groupby_noagg
+SELECT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.x;
+----
+
+query II rowsort sp_distinct_groupby_noagg2
+SELECT a.g, c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g, c.h;
+----
+
+query I rowsort sp_distinct_union
+SELECT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) UNION SELECT c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query I rowsort sp_distinct_intersect
+SELECT a.g FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) INTERSECT SELECT c.h FROM c;
+----
+
+query II rowsort sp_distinct_agg_arg
+SELECT count(DISTINCT a.x), count(DISTINCT c.y) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query IIIII rowsort sp_distinct_agg_mixed
+SELECT a.g, count(*), count(DISTINCT c.y), min(a.x), sum(DISTINCT a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query IIII rowsort sp_distinct_agg_two_distincts
+SELECT a.g, count(DISTINCT c.y), count(DISTINCT a.x), sum(c.w) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query I rowsort sp_nested_count_groups
+SELECT count(*) FROM (SELECT a.g, c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g, c.h);
+----
+
+query III rowsort sp_nested_avg_of_counts
+SELECT avg(n), max(n), sum(n) FROM (SELECT a.x, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.x);
+----
+
+query II rowsort sp_nested_order_limit
+SELECT a.x, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.x ORDER BY n DESC, a.x LIMIT 3;
+----
+
+query I rowsort sp_nested_limit_only
+SELECT count(*) FROM (SELECT a.x, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.x LIMIT 2);
+----
+
+query III rowsort sp_nested_window_over_agg
+SELECT a.g, count(*) AS n, sum(count(*)) OVER () AS total FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query III rowsort sp_nested_window_rows
+SELECT a.x, c.y, count(*) OVER (PARTITION BY a.x) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query I rowsort sp_nested_window_then_agg
+SELECT sum(n) FROM (SELECT count(*) OVER (PARTITION BY a.g) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query II rowsort sp_nested_qualify
+SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) QUALIFY row_number() OVER (PARTITION BY a.x ORDER BY c.y) = 1;
+----
+
+query II rowsort sp_nested_agg_join_back
+SELECT a.k, t.n FROM a JOIN (SELECT a.g AS g, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g) t ON t.g = a.g;
+----
+
+query II rowsort sp_nested_scalar_subquery
+SELECT a.k, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) AS n FROM a;
+----
+
+query II rowsort sp_nested_scalar_subquery_sum
+SELECT a.x, (SELECT sum(c.w) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) AS s FROM a;
+----
+
+query II rowsort sp_nested_uncorrelated_scalar
+SELECT a.k, (SELECT count(*) FROM a a2, c WHERE ai_filter('[p=50] m? ' || a2.x || ' / ' || c.y)) AS n FROM a;
+----
+
+query I rowsort sp_nested_in_aggregate
+SELECT a.k FROM a WHERE a.k IN (SELECT max(a2.k) FROM a a2, c WHERE ai_filter('[p=50] m? ' || a2.x || ' / ' || c.y) GROUP BY c.h);
+----
+
+query III rowsort sp_nested_cte_twice
+WITH j AS (SELECT a.g, a.k, c.w FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) SELECT (SELECT count(*) FROM j), (SELECT sum(k) FROM j), (SELECT count(DISTINCT g) FROM j);
+----
+
+query III rowsort sp_nested_cte_mat
+WITH j AS MATERIALIZED (SELECT a.g, a.k, c.w FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) SELECT g, count(*), sum(w) FROM j GROUP BY g;
+----
+
+query II rowsort sp_nested_union_all
+SELECT count(*), sum(k) FROM (SELECT a.k FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) UNION ALL SELECT a.k FROM a WHERE ai_filter('[p=50] keep a? ' || a.x));
+----
+
+query III rowsort sp_nested_subquery_proj
+SELECT count(*), sum(s), avg(len) FROM (SELECT a.k + c.h AS s, length(a.x || c.y) AS len FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query II rowsort sp_nested_subquery_filter
+SELECT count(*), sum(s) FROM (SELECT a.k + c.h AS s FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) WHERE s > 3;
+----
+
+query III rowsort sp_nested_subquery_star
+SELECT count(*), sum(k), sum(w) FROM (SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query III rowsort sp_nested_agg_of_ai_proj
+SELECT cls, count(*), sum(k) FROM (SELECT ai_classify(a.x, ['red', 'blue', 'green']) AS cls, a.k FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) GROUP BY cls;
+----
+
+query II rowsort sp_nested_agg_of_ai_proj_pair
+SELECT cls, count(*) FROM (SELECT ai_classify(a.x || c.y, ['red', 'blue', 'green']) AS cls FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) GROUP BY cls;
+----
+
+query II rowsort sp_nested_ai_filter_above_graph
+SELECT count(*), sum(k) FROM (SELECT a.k, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) WHERE ai_filter('[p=50] late? ' || y);
+----
+
+query I rowsort sp_nested_having_only
+SELECT a.g FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g HAVING sum(c.w) > 10 AND count(*) > 2;
+----
+
+query I rowsort sp_nested_order_by_agg
+SELECT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.x ORDER BY count(*) DESC, a.x;
+----
+
+query I rowsort sp_nested_count_star_only_sub
+SELECT (SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) + (SELECT count(*) FROM a WHERE ai_filter('[p=50] keep a? ' || a.x));
+----
+
+query I rowsort sp_volatile_count_random
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND random() >= 0;
+----
+
+query II rowsort sp_volatile_sum_rowid
+SELECT count(*), count(DISTINCT rn) FROM (SELECT row_number() OVER () AS rn FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query I rowsort sp_volatile_uuid
+SELECT count(DISTINCT u) FROM (SELECT uuid() AS u FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query IIIIII rowsort sp_edge_none
+SELECT count(*), count(c.w), sum(a.k), avg(c.d), min(a.x), sum(a.price) FROM a, c WHERE ai_filter('[p=0] none? ' || a.x || c.y);
+----
+
+query III rowsort sp_edge_none_grouped
+SELECT a.g, count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=0] none? ' || a.x || c.y) GROUP BY a.g;
+----
+
+query IIIIII rowsort sp_edge_all
+SELECT count(*), count(c.w), sum(a.k), avg(c.d), sum(a.price), sum(a.d38) FROM a, c WHERE ai_filter('[p=100] all? ' || a.x || c.y);
+----
+
+query III rowsort sp_edge_null_prompt
+SELECT count(*), sum(a.k), count(a.kn) FROM a, c WHERE ai_filter('[p=100] np? ' || a.kn || ' / ' || c.w);
+----
+
+query II rowsort sp_edge_empty_side
+SELECT count(*), sum(a.k) FROM a, (SELECT * FROM c WHERE false) c WHERE ai_filter('[p=100] e? ' || a.x || c.y);
+----
+
+query II rowsort sp_edge_empty_side_grouped
+SELECT a.g, count(*) FROM a, (SELECT * FROM c WHERE false) c WHERE ai_filter('[p=100] e? ' || a.x || c.y) GROUP BY a.g;
+----
+
+query III rowsort sp_edge_one_row_sides
+SELECT count(*), sum(a.k), avg(c.d) FROM (SELECT * FROM a LIMIT 1) a, (SELECT * FROM c LIMIT 1) c WHERE ai_filter('[p=100] o? ' || a.x || c.y);
+----
+
+query III rowsort sp_edge_self_join
+SELECT count(*), sum(a1.k), sum(a2.k) FROM a a1, a a2 WHERE ai_filter('[p=50] self? ' || a1.x || ' / ' || a2.x);
+----
+
+query IIII rowsort sp_edge_group_by_all
+SELECT a.g, c.h, count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY ALL;
+----
+
+query III rowsort sp_edge_group_const
+SELECT 1 AS one, count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY 1;
+----
+
+query IIIIII rowsort sp_edge_agg_const
+SELECT count(1), sum(2), avg(3), min(4), sum(2.5), sum(NULL::INTEGER) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query IIIII rowsort sp_edge_agg_same_twice
+SELECT count(*), count(*), sum(a.k), sum(a.k) + 1, avg(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query III rowsort sp_edge_expr_of_aggs
+SELECT sum(a.k) * 1.0 / count(*), sum(a.k) + sum(c.w), count(*) - count(c.w) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query III rowsort sp_edge_case_in_sum
+SELECT a.g, sum(CASE WHEN c.h = 0 THEN a.k ELSE -a.k END), count(CASE WHEN c.w > 2 THEN 1 END) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query IIIIII rowsort sp_edge_cast_in_sum
+SELECT sum(a.k::BIGINT), sum(a.k::DOUBLE), sum(a.k::DECIMAL(10,2)), sum(a.k::HUGEINT), sum(a.k::UTINYINT), sum(a.k::FLOAT) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query IIII rowsort sp_edge_negative_decimal
+SELECT sum(-a.price), sum(a.price - 3.25), avg(-a.d18), sum(a.d38 * -1) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query IIII rowsort sp_edge_sum_interval_avg
+SELECT a.g, avg(a.iv), avg(a.ts), avg(a.dt) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query III rowsort sp_edge_big_values
+SELECT sum(x), avg(x), count(*) FROM (SELECT 9223372036854775807 AS x, 'p' AS s FROM range(3)) t, c WHERE ai_filter('[p=100] big? ' || t.s || c.y);
+----
+
+query II rowsort sp_edge_huge_values
+SELECT sum(x), count(*) FROM (SELECT 85070591730234615865843651857942052863::HUGEINT AS x, 'p' AS s) t, (SELECT * FROM c LIMIT 1) c WHERE ai_filter('[p=100] huge? ' || t.s || c.y);
+----
+
+query IIIIIII rowsort sp_edge_pivot
+SELECT * FROM (PIVOT (SELECT a.g, c.h, a.k FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) ON h USING sum(k), count(*) GROUP BY g);
+----
+
+query II rowsort sp_edge_grouping_sets_empty
+SELECT count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY GROUPING SETS (());
+----
+
+query IIIII rowsort sp_edge_three_way_star
+SELECT a.g, count(*), sum(c.w), sum(d.n), avg(a.price) FROM a, c, d WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] ad? ' || a.x || ' / ' || d.z) GROUP BY a.g;
+----
+
+query II rowsort sp_edge_triangle
+SELECT count(*), sum(a.k + d.n) FROM a, c, d WHERE ai_filter('[p=50] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] cd? ' || c.y || ' / ' || d.z) AND ai_filter('[p=50] ad? ' || a.x || ' / ' || d.z);
+----
+
+query III rowsort sp_edge_four_chain
+SELECT count(*), sum(b.q), min(d.z) FROM a, c, d, b WHERE ai_filter('[p=50] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] cd? ' || c.y || ' / ' || d.z) AND ai_filter('[p=50] db? ' || d.z || ' / ' || b.t);
+----
+
+query III rowsort sp_edge_keyed_three
+SELECT a.g, count(*), sum(b.q) FROM a JOIN c ON a.g = c.h JOIN b ON b.bid = a.k WHERE ai_filter('[p=60] a fine? ' || a.x) AND ai_filter('[p=60] c fine? ' || c.y) AND ai_filter('[p=60] b fine? ' || b.t) GROUP BY a.g;
+----
+
+query IIII rowsort sp_more_null_group_key
+SELECT a.kn, count(*), sum(c.w), avg(a.price) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.kn;
+----
+
+query IIII rowsort sp_more_null_group_key2
+SELECT a.kn, c.w, count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.kn, c.w;
+----
+
+query IIII rowsort sp_more_rollup_ai_key
+SELECT ai_classify(a.x, ['red', 'blue', 'green']) AS cls, c.h, count(*), sum(a.price) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY ROLLUP (cls, c.h);
+----
+
+query IIII rowsort sp_more_cube_ai_arg
+SELECT a.g, c.h, count(*) FILTER (WHERE ai_filter('[p=50] in? ' || c.y)), sum(ai_score('[p=50] sc ' || a.x)) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY CUBE (a.g, c.h);
+----
+
+query IIII rowsort sp_more_gsets_expr
+SELECT a.k % 2, c.h + 1, count(*), sum(c.cp) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY GROUPING SETS ((a.k % 2), (c.h + 1), (a.k % 2, c.h + 1));
+----
+
+query II rowsort sp_more_correlated_count_where
+SELECT a.k, a.x FROM a WHERE (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) > 5;
+----
+
+query III rowsort sp_more_correlated_sum_select
+SELECT a.x, (SELECT sum(c.cp) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)), (SELECT count(DISTINCT c.h) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM a;
+----
+
+query III rowsort sp_more_lateral_agg
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query III rowsort sp_more_two_semantic_joins
+SELECT t1.g, count(*), sum(t2.n) FROM (SELECT a.g AS g, a.k AS k FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t1 JOIN (SELECT d.n AS n FROM d, c WHERE ai_filter('[p=50] dc? ' || d.z || ' / ' || c.y)) t2 ON t2.n = t1.k % 4 GROUP BY t1.g;
+----
+
+query II rowsort sp_more_agg_feeds_semantic_join
+SELECT count(*), sum(t.n) FROM (SELECT a.x AS x, count(*) AS n FROM a GROUP BY a.x) t, c WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || c.y);
+----
+
+query III rowsort sp_more_distinct_feeds_semantic_join
+SELECT count(*), count(DISTINCT t.x), sum(c.w) FROM (SELECT DISTINCT a.x AS x FROM a) t, c WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || c.y);
+----
+
+query II rowsort sp_more_semantic_join_of_aggregates
+SELECT count(*), sum(t.n * u.m) FROM (SELECT a.x AS x, count(*) AS n FROM a GROUP BY a.x) t, (SELECT c.y AS y, count(*) AS m FROM c GROUP BY c.y) u WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || u.y);
+----
+
+query II rowsort sp_more_having_count_distinct
+SELECT a.g, sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g HAVING count(DISTINCT c.y) > 2;
+----
+
+query III rowsort sp_more_order_limit_weighted
+SELECT c.y, sum(a.price) AS s, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.y ORDER BY s DESC, c.y LIMIT 4;
+----
+
+query II rowsort sp_more_filter_on_group_after
+SELECT g, n FROM (SELECT a.g AS g, count(*) AS n, avg(c.d) AS m FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g) WHERE m > 0;
+----
+
+query III rowsort sp_more_agg_in_case
+SELECT a.g, CASE WHEN count(*) > 10 THEN sum(a.k) ELSE min(a.k) END, count(*) + sum(c.h) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query I rowsort sp_more_limit_distinct_int
+SELECT count(*) FROM (SELECT DISTINCT a.g FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) LIMIT 2);
+----
+
+query I rowsort sp_more_limit_distinct_both
+SELECT count(*) FROM (SELECT DISTINCT a.x, c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) LIMIT 7);
+----
+
+query I rowsort sp_more_limit_distinct_more_than_exist
+SELECT count(*) FROM (SELECT DISTINCT a.g, c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) LIMIT 50);
+----
+
+query I rowsort sp_more_limit_groupby_noagg
+SELECT count(*) FROM (SELECT c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h LIMIT 2);
+----
+
+query IIII rowsort sp_more_plain_conjunct_agg
+SELECT a.g, count(*), sum(c.w), min(a.x) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k * c.h < 6 GROUP BY a.g;
+----
+
+query II rowsort sp_more_plain_conjunct_three
+SELECT count(*), sum(d.n) FROM a, c, d WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z) AND a.k + d.n > 3;
+----
+
+query II rowsort sp_more_plain_conjunct_keyed
+SELECT a.g, count(*) FROM a JOIN c ON a.g = c.h WHERE ai_filter('[p=50] pair? ' || a.x || ' / ' || c.y) AND a.k + c.w > 4 GROUP BY a.g;
+----
+
+query II rowsort sp_ai_agg_list
+SELECT a.g, ai_agg(list(c.y ORDER BY c.y), 'summarize') FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query II rowsort sp_ai_agg_list_distinct
+SELECT a.g, ai_agg(list(DISTINCT c.y ORDER BY c.y), 'summarize') FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query II rowsort sp_ai_complete_over_agg
+SELECT a.g, ai_complete('[p=50] sum up ' || string_agg(c.y, ',' ORDER BY c.y)) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query II rowsort sp_ai_filter_over_agg
+SELECT g, n FROM (SELECT a.g AS g, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g) WHERE ai_filter('[p=100] big group? ' || n);
+----
+
+query IIII rowsort sp_ai_classify_key_and_arg
+SELECT ai_classify(a.x, ['red', 'blue', 'green']) AS cls, count(*), sum(ai_score('[p=50] sc ' || c.y)), count(*) FILTER (WHERE ai_filter('[p=50] in? ' || c.y)) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY cls;
+----
+
+query III rowsort sp_ai_score_avg
+SELECT a.g, avg(ai_score('[p=50] sc ' || a.x)), min(ai_score('[p=50] sc ' || a.x)) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query III rowsort sp_ai_pair_call_in_agg
+SELECT a.g, count(*) FILTER (WHERE ai_filter('[p=50] pair in? ' || a.x || ' / ' || c.y)), count(*) FROM a, c GROUP BY a.g;
+----
+
+query III rowsort sp_ai_pair_score_in_agg
+SELECT a.g, sum(ai_score('[p=50] ps ' || a.x || ' / ' || c.y)), count(*) FROM a, c GROUP BY a.g;
+----
+
+query III rowsort sp_ai_classify_over_join
+SELECT ai_classify(a.x, ['red', 'blue', 'green']) AS cls, count(*), sum(b.q) FROM a JOIN b ON b.bid = a.k GROUP BY cls;
+----
+
+query III rowsort sp_ai_filter_agg_over_join
+SELECT a.g, count(*) FILTER (WHERE ai_filter('[p=50] in a? ' || a.x)), sum(b.q) FROM a JOIN b ON b.bid = a.k GROUP BY a.g;
+----
+
+query III rowsort sp_ai_case_agg_over_join
+SELECT b.bid, sum(CASE WHEN ai_filter('[p=50] in b? ' || b.t) THEN 1 ELSE 0 END), count(*) FROM a JOIN b ON b.bid = a.k GROUP BY b.bid;
+----
+
+query III rowsort sp_ai_score_agg_over_left_join
+SELECT a.k, sum(ai_score('[p=50] sb ' || b.t)), count(b.t) FROM a LEFT JOIN b ON b.bid = a.k GROUP BY a.k;
+----
+
+query II rowsort shared_hand_two_subqueries
+SELECT (SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)), (SELECT count(DISTINCT a.x) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query II rowsort shared_hand_distinct_in_having
+SELECT a.g, count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g HAVING count(DISTINCT c.y) > 2;
+----
+
+query II rowsort shared_hand_distinct_in_order
+SELECT a.g, sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g ORDER BY count(DISTINCT c.y), a.g;
+----
+
+query II rowsort shared_hand_outer_reads_agg
+SELECT n * 2, d FROM (SELECT count(*) AS n, count(DISTINCT a.x) AS d FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort shared_hand_union_of_two
+SELECT count(*), count(DISTINCT a.x) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) UNION ALL SELECT count(*), count(DISTINCT c.y) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query II rowsort shared_hand_correlated
+SELECT c.y, (SELECT count(DISTINCT a.x) + count(*) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+# ---------------------------------------------------------------------------------------------------------
+# the optimized plans: the same rows
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II rowsort sp_distinct_both
+SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query I rowsort sp_distinct_one
+SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query I rowsort sp_distinct_expr
+SELECT DISTINCT a.g + c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query IIIIIIIIIIIIIIIIIIIIIII rowsort sp_distinct_star
+SELECT DISTINCT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query III rowsort sp_distinct_on
+SELECT DISTINCT ON (a.g) a.g, a.k, c.w FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) ORDER BY a.g, a.k DESC, c.w DESC NULLS LAST, c.y;
+----
+
+query I rowsort sp_distinct_limit
+SELECT count(*) FROM (SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) LIMIT 3);
+----
+
+query II rowsort sp_distinct_orderlimit
+SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) ORDER BY a.x, c.y LIMIT 5;
+----
+
+query I rowsort sp_distinct_count_over
+SELECT count(*) FROM (SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query I rowsort sp_distinct_groupby_noagg
+SELECT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.x;
+----
+
+query II rowsort sp_distinct_groupby_noagg2
+SELECT a.g, c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g, c.h;
+----
+
+query I rowsort sp_distinct_union
+SELECT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) UNION SELECT c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query I rowsort sp_distinct_intersect
+SELECT a.g FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) INTERSECT SELECT c.h FROM c;
+----
+
+query II rowsort sp_distinct_agg_arg
+SELECT count(DISTINCT a.x), count(DISTINCT c.y) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query IIIII rowsort sp_distinct_agg_mixed
+SELECT a.g, count(*), count(DISTINCT c.y), min(a.x), sum(DISTINCT a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query IIII rowsort sp_distinct_agg_two_distincts
+SELECT a.g, count(DISTINCT c.y), count(DISTINCT a.x), sum(c.w) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query I rowsort sp_nested_count_groups
+SELECT count(*) FROM (SELECT a.g, c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g, c.h);
+----
+
+query III rowsort sp_nested_avg_of_counts
+SELECT avg(n), max(n), sum(n) FROM (SELECT a.x, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.x);
+----
+
+query II rowsort sp_nested_order_limit
+SELECT a.x, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.x ORDER BY n DESC, a.x LIMIT 3;
+----
+
+query I rowsort sp_nested_limit_only
+SELECT count(*) FROM (SELECT a.x, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.x LIMIT 2);
+----
+
+query III rowsort sp_nested_window_over_agg
+SELECT a.g, count(*) AS n, sum(count(*)) OVER () AS total FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query III rowsort sp_nested_window_rows
+SELECT a.x, c.y, count(*) OVER (PARTITION BY a.x) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query I rowsort sp_nested_window_then_agg
+SELECT sum(n) FROM (SELECT count(*) OVER (PARTITION BY a.g) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query II rowsort sp_nested_qualify
+SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) QUALIFY row_number() OVER (PARTITION BY a.x ORDER BY c.y) = 1;
+----
+
+query II rowsort sp_nested_agg_join_back
+SELECT a.k, t.n FROM a JOIN (SELECT a.g AS g, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g) t ON t.g = a.g;
+----
+
+query II rowsort sp_nested_scalar_subquery
+SELECT a.k, (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) AS n FROM a;
+----
+
+query II rowsort sp_nested_scalar_subquery_sum
+SELECT a.x, (SELECT sum(c.w) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) AS s FROM a;
+----
+
+query II rowsort sp_nested_uncorrelated_scalar
+SELECT a.k, (SELECT count(*) FROM a a2, c WHERE ai_filter('[p=50] m? ' || a2.x || ' / ' || c.y)) AS n FROM a;
+----
+
+query I rowsort sp_nested_in_aggregate
+SELECT a.k FROM a WHERE a.k IN (SELECT max(a2.k) FROM a a2, c WHERE ai_filter('[p=50] m? ' || a2.x || ' / ' || c.y) GROUP BY c.h);
+----
+
+query III rowsort sp_nested_cte_twice
+WITH j AS (SELECT a.g, a.k, c.w FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) SELECT (SELECT count(*) FROM j), (SELECT sum(k) FROM j), (SELECT count(DISTINCT g) FROM j);
+----
+
+query III rowsort sp_nested_cte_mat
+WITH j AS MATERIALIZED (SELECT a.g, a.k, c.w FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) SELECT g, count(*), sum(w) FROM j GROUP BY g;
+----
+
+query II rowsort sp_nested_union_all
+SELECT count(*), sum(k) FROM (SELECT a.k FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) UNION ALL SELECT a.k FROM a WHERE ai_filter('[p=50] keep a? ' || a.x));
+----
+
+query III rowsort sp_nested_subquery_proj
+SELECT count(*), sum(s), avg(len) FROM (SELECT a.k + c.h AS s, length(a.x || c.y) AS len FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query II rowsort sp_nested_subquery_filter
+SELECT count(*), sum(s) FROM (SELECT a.k + c.h AS s FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) WHERE s > 3;
+----
+
+query III rowsort sp_nested_subquery_star
+SELECT count(*), sum(k), sum(w) FROM (SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query III rowsort sp_nested_agg_of_ai_proj
+SELECT cls, count(*), sum(k) FROM (SELECT ai_classify(a.x, ['red', 'blue', 'green']) AS cls, a.k FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) GROUP BY cls;
+----
+
+query II rowsort sp_nested_agg_of_ai_proj_pair
+SELECT cls, count(*) FROM (SELECT ai_classify(a.x || c.y, ['red', 'blue', 'green']) AS cls FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) GROUP BY cls;
+----
+
+query II rowsort sp_nested_ai_filter_above_graph
+SELECT count(*), sum(k) FROM (SELECT a.k, c.y FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) WHERE ai_filter('[p=50] late? ' || y);
+----
+
+query I rowsort sp_nested_having_only
+SELECT a.g FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g HAVING sum(c.w) > 10 AND count(*) > 2;
+----
+
+query I rowsort sp_nested_order_by_agg
+SELECT a.x FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.x ORDER BY count(*) DESC, a.x;
+----
+
+query I rowsort sp_nested_count_star_only_sub
+SELECT (SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) + (SELECT count(*) FROM a WHERE ai_filter('[p=50] keep a? ' || a.x));
+----
+
+query I rowsort sp_volatile_count_random
+SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND random() >= 0;
+----
+
+query II rowsort sp_volatile_sum_rowid
+SELECT count(*), count(DISTINCT rn) FROM (SELECT row_number() OVER () AS rn FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query I rowsort sp_volatile_uuid
+SELECT count(DISTINCT u) FROM (SELECT uuid() AS u FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query IIIIII rowsort sp_edge_none
+SELECT count(*), count(c.w), sum(a.k), avg(c.d), min(a.x), sum(a.price) FROM a, c WHERE ai_filter('[p=0] none? ' || a.x || c.y);
+----
+
+query III rowsort sp_edge_none_grouped
+SELECT a.g, count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=0] none? ' || a.x || c.y) GROUP BY a.g;
+----
+
+query IIIIII rowsort sp_edge_all
+SELECT count(*), count(c.w), sum(a.k), avg(c.d), sum(a.price), sum(a.d38) FROM a, c WHERE ai_filter('[p=100] all? ' || a.x || c.y);
+----
+
+query III rowsort sp_edge_null_prompt
+SELECT count(*), sum(a.k), count(a.kn) FROM a, c WHERE ai_filter('[p=100] np? ' || a.kn || ' / ' || c.w);
+----
+
+query II rowsort sp_edge_empty_side
+SELECT count(*), sum(a.k) FROM a, (SELECT * FROM c WHERE false) c WHERE ai_filter('[p=100] e? ' || a.x || c.y);
+----
+
+query II rowsort sp_edge_empty_side_grouped
+SELECT a.g, count(*) FROM a, (SELECT * FROM c WHERE false) c WHERE ai_filter('[p=100] e? ' || a.x || c.y) GROUP BY a.g;
+----
+
+query III rowsort sp_edge_one_row_sides
+SELECT count(*), sum(a.k), avg(c.d) FROM (SELECT * FROM a LIMIT 1) a, (SELECT * FROM c LIMIT 1) c WHERE ai_filter('[p=100] o? ' || a.x || c.y);
+----
+
+query III rowsort sp_edge_self_join
+SELECT count(*), sum(a1.k), sum(a2.k) FROM a a1, a a2 WHERE ai_filter('[p=50] self? ' || a1.x || ' / ' || a2.x);
+----
+
+query IIII rowsort sp_edge_group_by_all
+SELECT a.g, c.h, count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY ALL;
+----
+
+query III rowsort sp_edge_group_const
+SELECT 1 AS one, count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY 1;
+----
+
+query IIIIII rowsort sp_edge_agg_const
+SELECT count(1), sum(2), avg(3), min(4), sum(2.5), sum(NULL::INTEGER) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query IIIII rowsort sp_edge_agg_same_twice
+SELECT count(*), count(*), sum(a.k), sum(a.k) + 1, avg(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query III rowsort sp_edge_expr_of_aggs
+SELECT sum(a.k) * 1.0 / count(*), sum(a.k) + sum(c.w), count(*) - count(c.w) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query III rowsort sp_edge_case_in_sum
+SELECT a.g, sum(CASE WHEN c.h = 0 THEN a.k ELSE -a.k END), count(CASE WHEN c.w > 2 THEN 1 END) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query IIIIII rowsort sp_edge_cast_in_sum
+SELECT sum(a.k::BIGINT), sum(a.k::DOUBLE), sum(a.k::DECIMAL(10,2)), sum(a.k::HUGEINT), sum(a.k::UTINYINT), sum(a.k::FLOAT) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query IIII rowsort sp_edge_negative_decimal
+SELECT sum(-a.price), sum(a.price - 3.25), avg(-a.d18), sum(a.d38 * -1) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query IIII rowsort sp_edge_sum_interval_avg
+SELECT a.g, avg(a.iv), avg(a.ts), avg(a.dt) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query III rowsort sp_edge_big_values
+SELECT sum(x), avg(x), count(*) FROM (SELECT 9223372036854775807 AS x, 'p' AS s FROM range(3)) t, c WHERE ai_filter('[p=100] big? ' || t.s || c.y);
+----
+
+query II rowsort sp_edge_huge_values
+SELECT sum(x), count(*) FROM (SELECT 85070591730234615865843651857942052863::HUGEINT AS x, 'p' AS s) t, (SELECT * FROM c LIMIT 1) c WHERE ai_filter('[p=100] huge? ' || t.s || c.y);
+----
+
+query IIIIIII rowsort sp_edge_pivot
+SELECT * FROM (PIVOT (SELECT a.g, c.h, a.k FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) ON h USING sum(k), count(*) GROUP BY g);
+----
+
+query II rowsort sp_edge_grouping_sets_empty
+SELECT count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY GROUPING SETS (());
+----
+
+query IIIII rowsort sp_edge_three_way_star
+SELECT a.g, count(*), sum(c.w), sum(d.n), avg(a.price) FROM a, c, d WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] ad? ' || a.x || ' / ' || d.z) GROUP BY a.g;
+----
+
+query II rowsort sp_edge_triangle
+SELECT count(*), sum(a.k + d.n) FROM a, c, d WHERE ai_filter('[p=50] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] cd? ' || c.y || ' / ' || d.z) AND ai_filter('[p=50] ad? ' || a.x || ' / ' || d.z);
+----
+
+query III rowsort sp_edge_four_chain
+SELECT count(*), sum(b.q), min(d.z) FROM a, c, d, b WHERE ai_filter('[p=50] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] cd? ' || c.y || ' / ' || d.z) AND ai_filter('[p=50] db? ' || d.z || ' / ' || b.t);
+----
+
+query III rowsort sp_edge_keyed_three
+SELECT a.g, count(*), sum(b.q) FROM a JOIN c ON a.g = c.h JOIN b ON b.bid = a.k WHERE ai_filter('[p=60] a fine? ' || a.x) AND ai_filter('[p=60] c fine? ' || c.y) AND ai_filter('[p=60] b fine? ' || b.t) GROUP BY a.g;
+----
+
+query IIII rowsort sp_more_null_group_key
+SELECT a.kn, count(*), sum(c.w), avg(a.price) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.kn;
+----
+
+query IIII rowsort sp_more_null_group_key2
+SELECT a.kn, c.w, count(*), sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.kn, c.w;
+----
+
+query IIII rowsort sp_more_rollup_ai_key
+SELECT ai_classify(a.x, ['red', 'blue', 'green']) AS cls, c.h, count(*), sum(a.price) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY ROLLUP (cls, c.h);
+----
+
+query IIII rowsort sp_more_cube_ai_arg
+SELECT a.g, c.h, count(*) FILTER (WHERE ai_filter('[p=50] in? ' || c.y)), sum(ai_score('[p=50] sc ' || a.x)) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY CUBE (a.g, c.h);
+----
+
+query IIII rowsort sp_more_gsets_expr
+SELECT a.k % 2, c.h + 1, count(*), sum(c.cp) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY GROUPING SETS ((a.k % 2), (c.h + 1), (a.k % 2, c.h + 1));
+----
+
+query II rowsort sp_more_correlated_count_where
+SELECT a.k, a.x FROM a WHERE (SELECT count(*) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) > 5;
+----
+
+query III rowsort sp_more_correlated_sum_select
+SELECT a.x, (SELECT sum(c.cp) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)), (SELECT count(DISTINCT c.h) FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM a;
+----
+
+query III rowsort sp_more_lateral_agg
+SELECT a.k, t.n, t.s FROM a, LATERAL (SELECT count(*) AS n, sum(c.w) AS s FROM c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query III rowsort sp_more_two_semantic_joins
+SELECT t1.g, count(*), sum(t2.n) FROM (SELECT a.g AS g, a.k AS k FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t1 JOIN (SELECT d.n AS n FROM d, c WHERE ai_filter('[p=50] dc? ' || d.z || ' / ' || c.y)) t2 ON t2.n = t1.k % 4 GROUP BY t1.g;
+----
+
+query II rowsort sp_more_agg_feeds_semantic_join
+SELECT count(*), sum(t.n) FROM (SELECT a.x AS x, count(*) AS n FROM a GROUP BY a.x) t, c WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || c.y);
+----
+
+query III rowsort sp_more_distinct_feeds_semantic_join
+SELECT count(*), count(DISTINCT t.x), sum(c.w) FROM (SELECT DISTINCT a.x AS x FROM a) t, c WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || c.y);
+----
+
+query II rowsort sp_more_semantic_join_of_aggregates
+SELECT count(*), sum(t.n * u.m) FROM (SELECT a.x AS x, count(*) AS n FROM a GROUP BY a.x) t, (SELECT c.y AS y, count(*) AS m FROM c GROUP BY c.y) u WHERE ai_filter('[p=50] m? ' || t.x || ' / ' || u.y);
+----
+
+query II rowsort sp_more_having_count_distinct
+SELECT a.g, sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g HAVING count(DISTINCT c.y) > 2;
+----
+
+query III rowsort sp_more_order_limit_weighted
+SELECT c.y, sum(a.price) AS s, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.y ORDER BY s DESC, c.y LIMIT 4;
+----
+
+query II rowsort sp_more_filter_on_group_after
+SELECT g, n FROM (SELECT a.g AS g, count(*) AS n, avg(c.d) AS m FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g) WHERE m > 0;
+----
+
+query III rowsort sp_more_agg_in_case
+SELECT a.g, CASE WHEN count(*) > 10 THEN sum(a.k) ELSE min(a.k) END, count(*) + sum(c.h) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query I rowsort sp_more_limit_distinct_int
+SELECT count(*) FROM (SELECT DISTINCT a.g FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) LIMIT 2);
+----
+
+query I rowsort sp_more_limit_distinct_both
+SELECT count(*) FROM (SELECT DISTINCT a.x, c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) LIMIT 7);
+----
+
+query I rowsort sp_more_limit_distinct_more_than_exist
+SELECT count(*) FROM (SELECT DISTINCT a.g, c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) LIMIT 50);
+----
+
+query I rowsort sp_more_limit_groupby_noagg
+SELECT count(*) FROM (SELECT c.h FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY c.h LIMIT 2);
+----
+
+query IIII rowsort sp_more_plain_conjunct_agg
+SELECT a.g, count(*), sum(c.w), min(a.x) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k * c.h < 6 GROUP BY a.g;
+----
+
+query II rowsort sp_more_plain_conjunct_three
+SELECT count(*), sum(d.n) FROM a, c, d WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z) AND a.k + d.n > 3;
+----
+
+query II rowsort sp_more_plain_conjunct_keyed
+SELECT a.g, count(*) FROM a JOIN c ON a.g = c.h WHERE ai_filter('[p=50] pair? ' || a.x || ' / ' || c.y) AND a.k + c.w > 4 GROUP BY a.g;
+----
+
+query II rowsort sp_ai_agg_list
+SELECT a.g, ai_agg(list(c.y ORDER BY c.y), 'summarize') FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query II rowsort sp_ai_agg_list_distinct
+SELECT a.g, ai_agg(list(DISTINCT c.y ORDER BY c.y), 'summarize') FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query II rowsort sp_ai_complete_over_agg
+SELECT a.g, ai_complete('[p=50] sum up ' || string_agg(c.y, ',' ORDER BY c.y)) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query II rowsort sp_ai_filter_over_agg
+SELECT g, n FROM (SELECT a.g AS g, count(*) AS n FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g) WHERE ai_filter('[p=100] big group? ' || n);
+----
+
+query IIII rowsort sp_ai_classify_key_and_arg
+SELECT ai_classify(a.x, ['red', 'blue', 'green']) AS cls, count(*), sum(ai_score('[p=50] sc ' || c.y)), count(*) FILTER (WHERE ai_filter('[p=50] in? ' || c.y)) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY cls;
+----
+
+query III rowsort sp_ai_score_avg
+SELECT a.g, avg(ai_score('[p=50] sc ' || a.x)), min(ai_score('[p=50] sc ' || a.x)) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+query III rowsort sp_ai_pair_call_in_agg
+SELECT a.g, count(*) FILTER (WHERE ai_filter('[p=50] pair in? ' || a.x || ' / ' || c.y)), count(*) FROM a, c GROUP BY a.g;
+----
+
+query III rowsort sp_ai_pair_score_in_agg
+SELECT a.g, sum(ai_score('[p=50] ps ' || a.x || ' / ' || c.y)), count(*) FROM a, c GROUP BY a.g;
+----
+
+query III rowsort sp_ai_classify_over_join
+SELECT ai_classify(a.x, ['red', 'blue', 'green']) AS cls, count(*), sum(b.q) FROM a JOIN b ON b.bid = a.k GROUP BY cls;
+----
+
+query III rowsort sp_ai_filter_agg_over_join
+SELECT a.g, count(*) FILTER (WHERE ai_filter('[p=50] in a? ' || a.x)), sum(b.q) FROM a JOIN b ON b.bid = a.k GROUP BY a.g;
+----
+
+query III rowsort sp_ai_case_agg_over_join
+SELECT b.bid, sum(CASE WHEN ai_filter('[p=50] in b? ' || b.t) THEN 1 ELSE 0 END), count(*) FROM a JOIN b ON b.bid = a.k GROUP BY b.bid;
+----
+
+query III rowsort sp_ai_score_agg_over_left_join
+SELECT a.k, sum(ai_score('[p=50] sb ' || b.t)), count(b.t) FROM a LEFT JOIN b ON b.bid = a.k GROUP BY a.k;
+----
+
+query II rowsort shared_hand_two_subqueries
+SELECT (SELECT count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)), (SELECT count(DISTINCT a.x) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y));
+----
+
+query II rowsort shared_hand_distinct_in_having
+SELECT a.g, count(*) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g HAVING count(DISTINCT c.y) > 2;
+----
+
+query II rowsort shared_hand_distinct_in_order
+SELECT a.g, sum(a.k) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) GROUP BY a.g ORDER BY count(DISTINCT c.y), a.g;
+----
+
+query II rowsort shared_hand_outer_reads_agg
+SELECT n * 2, d FROM (SELECT count(*) AS n, count(DISTINCT a.x) AS d FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) t;
+----
+
+query II rowsort shared_hand_union_of_two
+SELECT count(*), count(DISTINCT a.x) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) UNION ALL SELECT count(*), count(DISTINCT c.y) FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+----
+
+query II rowsort shared_hand_correlated
+SELECT c.y, (SELECT count(DISTINCT a.x) + count(*) FROM a WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y)) FROM c;
+----
+
+statement ok
+CALL ai_mock_stop();

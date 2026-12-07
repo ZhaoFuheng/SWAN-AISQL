@@ -1,0 +1,205 @@
+# name: test/sql/factor_join/pair_filter_join_removed_rows.test
+# description: A plain condition between two joined tables is not evaluated for a row another join's key removes
+# group: [factor_join]
+
+#              (l JOIN m ON l.k = m.k keeps the rows of l that have a row in m. With r beside it and a condition
+#              between l and r, DuckDB joins on the key first and evaluates the condition for the rows that are
+#              left, so a row of l the join removes never meets it. The graph holds l, m and r as three sides and
+#              decided the condition for every row of l with every row of r before the key had removed anything:
+#              l.v + r.v overflowed on the row with no partner in m, and a query that returns 2 raised an error.
+#              pair_filter_unmatched_pairs.test is the case of a key between the condition's own two tables.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# l's second row holds the value that overflows with any row of r, and m has no row for its key. The key (2) lies
+# inside m's key range (1 to 3): a key outside it is cut off by the range filter DuckDB derives for the scan of l,
+# and the row never reaches the graph.
+statement ok
+CREATE TABLE l AS SELECT * FROM (VALUES (1, 1, 'l one'), (2, 2147483647, 'l two'), (3, 1, 'l three')) v(k, v, x);
+
+statement ok
+CREATE TABLE m AS SELECT * FROM (VALUES (1, 10), (3, 30)) v(k, j);
+
+statement ok
+CREATE TABLE r AS SELECT * FROM (VALUES (1, 1, 'r one')) v(k, v, y);
+
+# plain DuckDB, no AI predicate
+query I
+SELECT count(*) FROM l JOIN m ON l.k = m.k, r WHERE l.v + r.v > 0;
+----
+2
+
+# the join is a factor graph of three sides: the key joins l and m, the condition is between l and r
+query II
+EXPLAIN SELECT count(*) FROM l JOIN m ON l.k = m.k, r WHERE l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 3.*Join Keys.*Pair Conditions.*
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM l JOIN m ON l.k = m.k, r WHERE l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+2
+
+# and the model is asked for the two pairs the join keeps, not for the removed row
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+2
+
+# written with JOIN ... ON
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l JOIN m ON l.k = m.k JOIN r ON l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+2
+
+# under the other consumers that give the graph its pair domains
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT DISTINCT l.x FROM l JOIN m ON l.k = m.k, r WHERE l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y) ORDER BY 1;
+----
+l one
+l three
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(DISTINCT r.y) FROM l JOIN m ON l.k = m.k, r WHERE l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y);
+----
+1
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query TI
+SELECT l.x, count(*) FROM l JOIN m ON l.k = m.k, r WHERE l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y) GROUP BY l.x ORDER BY 1;
+----
+l one	1
+l three	1
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l WHERE EXISTS (SELECT 1 FROM m, r WHERE l.k = m.k AND l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y));
+----
+2
+
+# the rows themselves (no consumer above: the join is not a graph with pair domains) were right before
+statement ok
+SELECT ai_local_cache_clear();
+
+query TT
+SELECT l.x, r.y FROM l JOIN m ON l.k = m.k, r WHERE l.v + r.v > 0 AND ai_filter('[p=100] m? ' || l.x || ' / ' || r.y) ORDER BY 1;
+----
+l one	r one
+l three	r one
+
+# the removed row is on the condition's other side
+statement ok
+CREATE TABLE rr AS SELECT * FROM (VALUES (1, 1, 'r one'), (2, 2147483647, 'r two'), (3, 1, 'r three')) v(k, v, y);
+
+statement ok
+CREATE TABLE ll AS SELECT * FROM (VALUES (5, 1, 'l five')) v(k, v, x);
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM ll, rr JOIN m ON rr.k = m.k WHERE ll.v + rr.v > 0 AND ai_filter('[p=100] m? ' || ll.x || ' / ' || rr.y);
+----
+2
+
+# a NULL key joins nothing
+statement ok
+CREATE TABLE ln AS SELECT * FROM (VALUES (1, 1, 'l one'), (NULL, 2147483647, 'l null'), (3, 1, 'l three')) v(k, v, x);
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM ln JOIN m ON ln.k = m.k, r WHERE ln.v + r.v > 0 AND ai_filter('[p=100] m? ' || ln.x || ' / ' || r.y);
+----
+2
+
+# two joins away: l2's third row has a row in m2, and that row has none in q
+statement ok
+CREATE TABLE l2 AS SELECT * FROM (VALUES (1, 1, 'l one'), (2, 1, 'l two'), (3, 2147483647, 'l three'), (4, 1, 'l four')) v(k, v, x);
+
+statement ok
+CREATE TABLE m2 AS SELECT * FROM (VALUES (1, 10), (2, 20), (3, 30), (4, 40)) v(k, j);
+
+statement ok
+CREATE TABLE q AS SELECT * FROM (VALUES (10), (20), (40)) v(j);
+
+query II
+EXPLAIN SELECT count(*) FROM l2 JOIN m2 ON l2.k = m2.k JOIN q ON m2.j = q.j, r WHERE l2.v + r.v > 0 AND ai_filter('[p=100] m? ' || l2.x || ' / ' || r.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 4.*Join Keys.*Pair Conditions.*
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM l2 JOIN m2 ON l2.k = m2.k JOIN q ON m2.j = q.j, r WHERE l2.v + r.v > 0 AND ai_filter('[p=100] m? ' || l2.x || ' / ' || r.y);
+----
+3
+
+# a key of two columns
+statement ok
+CREATE TABLE lc AS SELECT * FROM (VALUES (1, 1, 1, 'l one'), (1, 2, 2147483647, 'l two'), (2, 2, 1, 'l three')) v(k1, k2, v, x);
+
+statement ok
+CREATE TABLE mc AS SELECT * FROM (VALUES (1, 1), (2, 2), (2, 1)) v(k1, k2);
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM lc JOIN mc ON lc.k1 = mc.k1 AND lc.k2 = mc.k2, r WHERE lc.v + r.v > 0 AND ai_filter('[p=100] m? ' || lc.x || ' / ' || r.y);
+----
+2
+
+# more rows: every row of lb that has its key in mb is judged with every row of rb, no other row of lb is
+statement ok
+CREATE TABLE lb AS SELECT i::INTEGER AS k, CASE WHEN i % 3 = 1 THEN 2147483647 ELSE i END::INTEGER AS v, 'left ' || i AS x FROM range(60) t(i);
+
+statement ok
+CREATE TABLE mb AS SELECT i::INTEGER AS k FROM range(60) t(i) WHERE i % 3 <> 1;
+
+statement ok
+CREATE TABLE rb AS SELECT (i + 1)::INTEGER AS v, 'right ' || i AS y FROM range(20) t(i);
+
+statement ok
+SET ai_join_factorize = 'pushdown';
+
+statement ok
+CREATE TABLE ref_big AS SELECT count(*) AS n FROM lb JOIN mb ON lb.k = mb.k, rb WHERE lb.v + rb.v > 30 AND ai_filter('[p=50] m? ' || lb.x || ' / ' || rb.y);
+
+statement ok
+RESET ai_join_factorize;
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT (SELECT count(*) FROM lb JOIN mb ON lb.k = mb.k, rb WHERE lb.v + rb.v > 30 AND ai_filter('[p=50] m? ' || lb.x || ' / ' || rb.y)) = (SELECT n FROM ref_big);
+----
+true
+
+statement ok
+CALL ai_mock_stop();

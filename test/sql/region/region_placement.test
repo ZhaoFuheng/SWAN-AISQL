@@ -65,7 +65,7 @@ SELECT count(*) FROM (SELECT d FROM docs WHERE ai_filter('nice? '||d) LIMIT 100)
 
 # chat calls bounded by the distinct domain (embed calls are the node's MLP features, not LLM work)
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT <= 20 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 20 FROM ai_usage();
 ----
 true
 

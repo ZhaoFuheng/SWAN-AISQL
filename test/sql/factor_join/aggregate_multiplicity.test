@@ -1,0 +1,360 @@
+# name: test/sql/factor_join/aggregate_multiplicity.test
+# description: count, sum and avg over a semantic join are computed from each surviving tuple's multiplicity
+# group: [factor_join]
+
+#              (the factor graph holds one representative per distinct row of a side and how often it occurs; an
+#              aggregate above it used to receive every duplicate as a row. Now the graph hands over each distinct
+#              tuple once with its multiplicity, and count, sum and avg take a row in that many times in one step:
+#              the query's own aggregate, with its own state, arithmetic and result type. min, max and DISTINCT
+#              aggregates need no weight. An aggregate with no such form keeps the expanded rows.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# a: 10 distinct rows, three copies each (v a DOUBLE, price a DECIMAL); c: 20 distinct rows, two copies each (w is
+# NULL on five of them); d: 6 rows
+statement ok
+CREATE TABLE a AS SELECT (i % 10) AS k, (i % 10) % 2 AS g, 'item ' || (i % 10) AS x, ((i % 10) * 0.25)::DOUBLE AS v,
+       ((i % 10) * 1.5)::DECIMAL(9,2) AS price FROM range(30) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || (i % 20) AS y, CASE WHEN (i % 20) % 4 = 0 THEN NULL ELSE (i % 20) END AS w,
+       ((i % 20) * 0.5)::DOUBLE AS d, (i % 20) % 3 AS h FROM range(40) r(i);
+
+statement ok
+CREATE TABLE d AS SELECT 'tag ' || i AS z, i AS n FROM range(6) r(i);
+
+# ---- references: the whole stack off (the mock answers a prompt the same way every time)
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+CREATE TABLE ref_all AS SELECT count(*) AS n, count(c.w) AS nw, sum(a.k) AS sk, sum(c.w) AS sw, sum(a.v) AS sv, sum(c.d) AS sd,
+       avg(a.k) AS ak, avg(c.w) AS aw, avg(c.d) AS ad, min(a.k) AS lo, max(c.d) AS hi
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE TABLE ref_group AS SELECT a.g, count(*) AS n, count(c.w) AS nw, sum(a.k) AS sk, sum(c.w) AS sw, sum(c.d) AS sd,
+       avg(a.k) AS ak, avg(c.d) AS ad, min(c.y) AS lo
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+statement ok
+CREATE TABLE ref_group2 AS SELECT a.g, c.h, count(*) AS n, sum(a.k + c.w) AS s, avg(a.v * 2) AS m
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g, c.h;
+
+statement ok
+CREATE TABLE ref_filter AS SELECT a.g, count(*) FILTER (WHERE c.w > 6) AS n, sum(a.k) FILTER (WHERE a.k % 2 = 1) AS s,
+       avg(c.d) FILTER (WHERE c.h = 1) AS m, count(c.w) FILTER (WHERE c.h <> 0) AS nw
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+statement ok
+CREATE TABLE ref_having AS SELECT c.h, count(*) AS n FROM a, c
+WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY c.h HAVING count(*) > 10;
+
+statement ok
+CREATE TABLE ref_mixed AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS dy, sum(DISTINCT a.k) AS dk
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+statement ok
+CREATE TABLE ref_other AS SELECT a.g, count(*) AS n, string_agg(c.y, ',' ORDER BY c.y) AS ys, median(a.k) AS med
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+statement ok
+CREATE TABLE ref_decimal AS SELECT a.g, count(*) AS n, sum(a.price) AS s, avg(a.price) AS m
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+statement ok
+CREATE TABLE ref_expr AS SELECT count(*) AS n, sum(len) AS s FROM (SELECT length(a.x || c.y) AS len FROM a, c
+WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y));
+
+statement ok
+CREATE TABLE ref_three AS SELECT a.g, count(*) AS n, sum(d.n) AS s, avg(c.d) AS m FROM a, c, d
+WHERE ai_filter('[p=30] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=30] cd? ' || c.y || ' / ' || d.z) GROUP BY a.g;
+
+statement ok
+CREATE TABLE ref_keyed AS SELECT a.g, count(*) AS n, sum(c.w) AS s FROM a JOIN c ON a.k = c.h
+WHERE ai_filter('[p=50] is a fine? ' || a.x) AND ai_filter('[p=50] is c fine? ' || c.y) GROUP BY a.g;
+
+statement ok
+CREATE TABLE ref_none AS SELECT count(*) AS n, count(c.w) AS nw, sum(a.k) AS s, avg(c.d) AS m
+FROM a, c WHERE ai_filter('[p=0] none match? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE TABLE ref_distinct AS SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE TABLE ref_rows AS SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+# the instance has duplicates to weigh: six copies of every surviving pair
+query II
+SELECT (SELECT n FROM ref_all) > 0, (SELECT n FROM ref_all) = 6 * (SELECT count(*) FROM ref_distinct);
+----
+true	true
+
+# ---- (a) one aggregate of every kind, ungrouped: the graph emits distinct tuples, the aggregates weigh them
+query II
+EXPLAIN SELECT count(*), count(c.w), sum(a.k), sum(c.w), sum(a.v), sum(c.d), avg(a.k), avg(c.w), avg(c.d), min(a.k), max(c.d)
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_count.*Ai Factor Graph.*one row per distinct tuple.*
+
+statement ok
+CREATE TABLE got_all AS SELECT count(*) AS n, count(c.w) AS nw, sum(a.k) AS sk, sum(c.w) AS sw, sum(a.v) AS sv, sum(c.d) AS sd,
+       avg(a.k) AS ak, avg(c.w) AS aw, avg(c.d) AS ad, min(a.k) AS lo, max(c.d) AS hi
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_all EXCEPT SELECT * FROM ref_all) UNION ALL (SELECT * FROM ref_all EXCEPT SELECT * FROM got_all));
+----
+0
+
+# the column types are the ones the plain aggregates have
+query I
+SELECT (SELECT string_agg(column_type, ',' ORDER BY column_name) FROM (DESCRIBE got_all))
+     = (SELECT string_agg(column_type, ',' ORDER BY column_name) FROM (DESCRIBE ref_all));
+----
+true
+
+# ---- (b) grouped by one side, by both sides
+statement ok
+CREATE TABLE got_group AS SELECT a.g, count(*) AS n, count(c.w) AS nw, sum(a.k) AS sk, sum(c.w) AS sw, sum(c.d) AS sd,
+       avg(a.k) AS ak, avg(c.d) AS ad, min(c.y) AS lo
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_group EXCEPT SELECT * FROM ref_group) UNION ALL (SELECT * FROM ref_group EXCEPT SELECT * FROM got_group));
+----
+0
+
+statement ok
+CREATE TABLE got_group2 AS SELECT a.g, c.h, count(*) AS n, sum(a.k + c.w) AS s, avg(a.v * 2) AS m
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g, c.h;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_group2 EXCEPT SELECT * FROM ref_group2) UNION ALL (SELECT * FROM ref_group2 EXCEPT SELECT * FROM got_group2));
+----
+0
+
+# ---- (c) FILTER clauses and HAVING
+statement ok
+CREATE TABLE got_filter AS SELECT a.g, count(*) FILTER (WHERE c.w > 6) AS n, sum(a.k) FILTER (WHERE a.k % 2 = 1) AS s,
+       avg(c.d) FILTER (WHERE c.h = 1) AS m, count(c.w) FILTER (WHERE c.h <> 0) AS nw
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_filter EXCEPT SELECT * FROM ref_filter) UNION ALL (SELECT * FROM ref_filter EXCEPT SELECT * FROM got_filter));
+----
+0
+
+statement ok
+CREATE TABLE got_having AS SELECT c.h, count(*) AS n FROM a, c
+WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY c.h HAVING count(*) > 10;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_having EXCEPT SELECT * FROM ref_having) UNION ALL (SELECT * FROM ref_having EXCEPT SELECT * FROM got_having));
+----
+0
+
+# ---- (d) beside DISTINCT aggregates (the planner may share the join's output between groupings)
+statement ok
+CREATE TABLE got_mixed AS SELECT a.g, count(*) AS n, count(DISTINCT c.y) AS dy, sum(DISTINCT a.k) AS dk
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_mixed EXCEPT SELECT * FROM ref_mixed) UNION ALL (SELECT * FROM ref_mixed EXCEPT SELECT * FROM got_mixed));
+----
+0
+
+# ---- (e) an aggregate that has no weighted form keeps the expanded rows for the whole operator
+query II
+EXPLAIN SELECT a.g, count(*), string_agg(c.y, ',' ORDER BY c.y), median(a.k)
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<!REGEX>:(?s).*one row per distinct tuple.*
+
+statement ok
+CREATE TABLE got_other AS SELECT a.g, count(*) AS n, string_agg(c.y, ',' ORDER BY c.y) AS ys, median(a.k) AS med
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_other EXCEPT SELECT * FROM ref_other) UNION ALL (SELECT * FROM ref_other EXCEPT SELECT * FROM got_other));
+----
+0
+
+# a sum over a DECIMAL is not one of them: it is the DECIMAL sum itself, taking each row in `weight` times
+query II
+EXPLAIN SELECT a.g, count(*), sum(a.price), avg(a.price)
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_sum.*one row per distinct tuple.*
+
+statement ok
+CREATE TABLE got_decimal AS SELECT a.g, count(*) AS n, sum(a.price) AS s, avg(a.price) AS m
+FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_decimal EXCEPT SELECT * FROM ref_decimal) UNION ALL (SELECT * FROM ref_decimal EXCEPT SELECT * FROM got_decimal));
+----
+0
+
+query I
+SELECT (SELECT string_agg(column_type, ',' ORDER BY column_name) FROM (DESCRIBE got_decimal))
+     = (SELECT string_agg(column_type, ',' ORDER BY column_name) FROM (DESCRIBE ref_decimal));
+----
+true
+
+# ---- (f) an expression over both sides between the join and the aggregate
+statement ok
+CREATE TABLE got_expr AS SELECT count(*) AS n, sum(len) AS s FROM (SELECT length(a.x || c.y) AS len FROM a, c
+WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y));
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_expr EXCEPT SELECT * FROM ref_expr) UNION ALL (SELECT * FROM ref_expr EXCEPT SELECT * FROM got_expr));
+----
+0
+
+# ---- (g) three sides; an equi-join inside the graph
+statement ok
+CREATE TABLE got_three AS SELECT a.g, count(*) AS n, sum(d.n) AS s, avg(c.d) AS m FROM a, c, d
+WHERE ai_filter('[p=30] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=30] cd? ' || c.y || ' / ' || d.z) GROUP BY a.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_three EXCEPT SELECT * FROM ref_three) UNION ALL (SELECT * FROM ref_three EXCEPT SELECT * FROM got_three));
+----
+0
+
+statement ok
+CREATE TABLE got_keyed AS SELECT a.g, count(*) AS n, sum(c.w) AS s FROM a JOIN c ON a.k = c.h
+WHERE ai_filter('[p=50] is a fine? ' || a.x) AND ai_filter('[p=50] is c fine? ' || c.y) GROUP BY a.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_keyed EXCEPT SELECT * FROM ref_keyed) UNION ALL (SELECT * FROM ref_keyed EXCEPT SELECT * FROM got_keyed));
+----
+0
+
+# ---- (h) nothing survives: 0, 0, NULL, NULL
+statement ok
+CREATE TABLE got_none AS SELECT count(*) AS n, count(c.w) AS nw, sum(a.k) AS s, avg(c.d) AS m
+FROM a, c WHERE ai_filter('[p=0] none match? ' || a.x || ' / ' || c.y);
+
+query IIII
+SELECT * FROM got_none;
+----
+0	0	NULL	NULL
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_none EXCEPT SELECT * FROM ref_none) UNION ALL (SELECT * FROM ref_none EXCEPT SELECT * FROM got_none));
+----
+0
+
+# ---- (i) a DISTINCT over both sides needs every pair once, and gets it once
+query II
+EXPLAIN SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*one row per distinct tuple.*
+
+# ... and no multiplicity column: nothing above reads one
+query II
+EXPLAIN SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*with its.*multiplicity.*
+
+statement ok
+CREATE TABLE got_distinct AS SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_distinct EXCEPT SELECT * FROM ref_distinct) UNION ALL (SELECT * FROM ref_distinct EXCEPT SELECT * FROM got_distinct));
+----
+0
+
+# A DISTINCT passes its input's columns on, so nothing may be added under it. These run the DISTINCT as the
+# query's last operator and read the rows directly (SWAN 2.0's california_schools-04 and -11 have the shape:
+# a table created from the query would hide one column too many, the query itself does not).
+query II rowsort
+SELECT DISTINCT a.g, c.h FROM a, c WHERE ai_filter('[p=100] root match? ' || a.x || ' / ' || c.y);
+----
+0	0
+0	1
+0	2
+1	0
+1	1
+1	2
+
+query I rowsort
+SELECT DISTINCT a.g FROM a, c WHERE ai_filter('[p=100] root one side? ' || a.x || ' / ' || c.y);
+----
+0
+1
+
+query II
+SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=100] root ordered? ' || a.x || ' / ' || c.y) ORDER BY a.x, c.y LIMIT 2;
+----
+item 0	note 0
+item 0	note 1
+
+# over equi-joins with an OR across the sides (two terms), as in SWAN 2.0
+query I rowsort
+SELECT DISTINCT a.x FROM a JOIN c ON a.k = c.h JOIN d ON d.n = a.k
+WHERE a.k < 3 AND (ai_filter('[p=0] never ' || c.y)
+                   OR (ai_filter('[p=100] always d ' || d.z) AND ai_filter('[p=100] always c ' || c.y)));
+----
+item 0
+item 1
+item 2
+
+# ---- (j) a consumer that wants the rows still gets every copy
+query II
+EXPLAIN SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*one row per distinct tuple.*
+
+query I
+SELECT (SELECT count(*) FROM (SELECT a.x, c.y FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y))) = (SELECT count(*) FROM ref_rows);
+----
+true
+
+# ---- (k) a count no row-by-row plan could reach: six aliases of 256 identical rows, one surviving tuple with
+# 256^6 copies. One representative per side, five calls, and the count is exact.
+statement ok
+CREATE TABLE t AS SELECT 'k' AS x FROM range(256);
+
+query I
+SELECT count(*) FROM t t1, t t2, t t3, t t4, t t5, t t6
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x);
+----
+281474976710656
+
+# sums at that multiplicity: an integer, a DECIMAL and an average, exact
+statement ok
+CREATE TABLE tv AS SELECT 'k' AS x, 3 AS v, 1.25::DECIMAL(9,2) AS p FROM range(256);
+
+query IIII
+SELECT count(*), sum(t1.v), sum(t1.p), avg(t1.v) FROM tv t1, tv t2, tv t3, tv t4, tv t5, tv t6
+WHERE ai_filter('[p=100] v1 ' || t1.x || t2.x) AND ai_filter('[p=100] v2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] v3 ' || t3.x || t4.x) AND ai_filter('[p=100] v4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] v5 ' || t5.x || t6.x);
+----
+281474976710656	844424930131968	351843720888320.00	3.0
+
+# eight aliases: 256^8 copies do not fit BIGINT, and the query says so
+statement error
+SELECT count(*) FROM t t1, t t2, t t3, t t4, t t5, t t6, t t7, t t8
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x)
+  AND ai_filter('[p=100] e7 ' || t7.x || t8.x);
+----
+<REGEX>:.*(exceeds|overflow|Overflow|out of range).*
+
+statement ok
+CALL ai_mock_stop();

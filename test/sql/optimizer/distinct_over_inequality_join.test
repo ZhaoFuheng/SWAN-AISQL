@@ -1,0 +1,136 @@
+# name: test/sql/optimizer/distinct_over_inequality_join.test
+# description: A DISTINCT over one side of a join without an equality runs: the join becomes a SEMI join with that side on the left
+# group: [optimizer]
+
+#              (a DISTINCT, a min or a count(DISTINCT) that reads one side of a join needs no more of the join
+#              than which rows of that side have a match, so the join becomes a semi join. Where the side stood
+#              on the right it became a RIGHT_SEMI join, which only a hash join can run: on a condition without
+#              an equality, l.w < m.w, the query failed with "Unimplemented type RIGHT_SEMI for nested loop
+#              join". DuckDB never turns a semi join on such a condition round for the same reason. Now the two
+#              inputs change places and the join is a SEMI join.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+statement ok
+CREATE TABLE l AS SELECT i AS k, i AS w, 'l ' || i AS x FROM range(6) t(i);
+
+statement ok
+CREATE TABLE m AS SELECT i AS k, i + 3 AS w, 'm ' || i AS x FROM range(4) t(i);
+
+statement ok
+CREATE TABLE r AS SELECT i AS k, 'r ' || i AS x FROM range(3) t(i);
+
+# the other size order, so that either input of the join is the one that is kept, whichever DuckDB puts first
+statement ok
+CREATE TABLE l_few AS SELECT i AS k, i AS w, 'l ' || i AS x FROM range(3) t(i);
+
+statement ok
+CREATE TABLE m_many AS SELECT i AS k, i % 9 AS w, 'm ' || i AS x FROM range(60) t(i);
+
+# ---- the plan as written, the whole stack off
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+CREATE TABLE ref_one AS SELECT DISTINCT l.x FROM l JOIN m ON l.w < m.w - 4 WHERE ai_filter('[p=70] keep? ' || l.x);
+
+statement ok
+CREATE TABLE ref_few AS SELECT DISTINCT l.x FROM l_few l JOIN m_many m ON l.w < m.w - 4 WHERE ai_filter('[p=70] keep? ' || l.x);
+
+statement ok
+CREATE TABLE ref_three AS SELECT DISTINCT l.x FROM l JOIN m ON l.w < m.w - 4, r
+WHERE l.w < r.k + 9 AND ai_filter('[p=70] lr? ' || l.x || ' / ' || r.x) AND ai_filter('[p=60] l? ' || l.x) AND ai_filter('[p=50] r? ' || r.x);
+
+statement ok
+CREATE TABLE ref_agg AS SELECT min(l.k) AS lo, count(DISTINCT l.x) AS n FROM l JOIN m ON l.w <= m.w - 4 AND l.k <> m.k WHERE ai_filter('[p=70] keep? ' || l.x);
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+# the references are no empty tables, and the join removes rows of l (l.w < m.w - 4 holds for l 0 and l 1 only)
+query IIII
+SELECT (SELECT count(*) FROM ref_one), (SELECT count(*) FROM ref_few) BETWEEN 1 AND 3, (SELECT count(*) FROM ref_three) BETWEEN 1 AND 2, (SELECT n FROM ref_agg) BETWEEN 1 AND 2;
+----
+2	true	true	true
+
+# ---- a semi join in the plan, never a RIGHT_SEMI one
+query II
+EXPLAIN SELECT DISTINCT l.x FROM l JOIN m ON l.w < m.w - 4 WHERE ai_filter('[p=70] keep? ' || l.x);
+----
+physical_plan	<REGEX>:(?s).*Join Type: SEMI.*
+
+query II
+EXPLAIN SELECT DISTINCT l.x FROM l JOIN m ON l.w < m.w - 4 WHERE ai_filter('[p=70] keep? ' || l.x);
+----
+physical_plan	<!REGEX>:(?s).*RIGHT_SEMI.*
+
+query II
+EXPLAIN SELECT DISTINCT l.x FROM l_few l JOIN m_many m ON l.w < m.w - 4 WHERE ai_filter('[p=70] keep? ' || l.x);
+----
+physical_plan	<REGEX>:(?s).*Join Type: SEMI.*
+
+query II
+EXPLAIN SELECT DISTINCT l.x FROM l_few l JOIN m_many m ON l.w < m.w - 4 WHERE ai_filter('[p=70] keep? ' || l.x);
+----
+physical_plan	<!REGEX>:(?s).*RIGHT_SEMI.*
+
+# ---- the rows of the plan as written: none more, none missing
+statement ok
+CREATE TABLE got_one AS SELECT DISTINCT l.x FROM l JOIN m ON l.w < m.w - 4 WHERE ai_filter('[p=70] keep? ' || l.x);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_one EXCEPT SELECT * FROM ref_one) UNION ALL (SELECT * FROM ref_one EXCEPT SELECT * FROM got_one));
+----
+0
+
+statement ok
+CREATE TABLE got_few AS SELECT DISTINCT l.x FROM l_few l JOIN m_many m ON l.w < m.w - 4 WHERE ai_filter('[p=70] keep? ' || l.x);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_few EXCEPT SELECT * FROM ref_few) UNION ALL (SELECT * FROM ref_few EXCEPT SELECT * FROM got_few));
+----
+0
+
+# with a semantic join to a third table beside it
+statement ok
+CREATE TABLE got_three AS SELECT DISTINCT l.x FROM l JOIN m ON l.w < m.w - 4, r
+WHERE l.w < r.k + 9 AND ai_filter('[p=70] lr? ' || l.x || ' / ' || r.x) AND ai_filter('[p=60] l? ' || l.x) AND ai_filter('[p=50] r? ' || r.x);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_three EXCEPT SELECT * FROM ref_three) UNION ALL (SELECT * FROM ref_three EXCEPT SELECT * FROM got_three));
+----
+0
+
+# a min and a count(DISTINCT), two conditions without an equality
+query II
+SELECT (SELECT min(l.k) FROM l JOIN m ON l.w <= m.w - 4 AND l.k <> m.k WHERE ai_filter('[p=70] keep? ' || l.x)) IS NOT DISTINCT FROM (SELECT lo FROM ref_agg),
+       (SELECT count(DISTINCT l.x) FROM l JOIN m ON l.w <= m.w - 4 AND l.k <> m.k WHERE ai_filter('[p=70] keep? ' || l.x)) = (SELECT n FROM ref_agg);
+----
+true	true
+
+# the side that is kept written second
+query I
+SELECT count(*) FROM ((SELECT DISTINCT l.x FROM m JOIN l ON l.w < m.w - 4 WHERE ai_filter('[p=70] keep? ' || l.x) EXCEPT SELECT * FROM ref_one)
+                      UNION ALL (SELECT * FROM ref_one EXCEPT SELECT DISTINCT l.x FROM m JOIN l ON l.w < m.w - 4 WHERE ai_filter('[p=70] keep? ' || l.x)));
+----
+0
+
+# ---- a join with an equality is as it was: the side on the right stays there, in a hash join
+query II
+EXPLAIN SELECT DISTINCT l.x FROM l_few l JOIN m_many m ON l.k = m.k AND l.w < m.w + 100 WHERE ai_filter('[p=70] keep? ' || l.x);
+----
+physical_plan	<REGEX>:(?s).*(Hash Join|HASH_JOIN).*
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT l.x FROM l_few l JOIN m_many m ON l.k = m.k AND l.w < m.w + 100 WHERE ai_filter('[p=100] keep? ' || l.x));
+----
+3
+
+statement ok
+CALL ai_mock_stop();

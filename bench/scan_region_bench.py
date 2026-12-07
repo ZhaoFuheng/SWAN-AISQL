@@ -98,7 +98,7 @@ def measure(sql, extra=None):
               "SELECT coalesce(string_agg(s, '|' ORDER BY s), '') FROM "
               "(SELECT rn::VARCHAR||'/'||coalesce(c::VARCHAR,'N') AS s FROM r) q;\n"
               "SELECT count(*) FROM r;\n"
-              "SELECT coalesce(sum(llm_calls),0)-coalesce(sum(embed_calls),0) FROM ai_usage();\n")
+              "SELECT coalesce(sum(llm_calls),0) FROM ai_usage();\n")
     rows, err = duck(script, extra)
     m = DBG.search(err)
     dbg = None

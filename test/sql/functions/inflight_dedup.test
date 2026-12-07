@@ -35,7 +35,7 @@ WITH sel AS (SELECT k, nm FROM t WHERE ai_filter('[p=50][sleep=200] keep? '||nm)
 SELECT k FROM sel UNION ALL SELECT k FROM sel UNION ALL SELECT k FROM sel;
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 60
 
@@ -84,6 +84,6 @@ SELECT count(*) > 0 FROM t WHERE ai_filter('[p=100][sleep=10] fresh? '||nm);
 true
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 60

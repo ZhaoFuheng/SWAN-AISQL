@@ -55,7 +55,7 @@ def setup(slot=0):
 def run(sql_body, prefix_on, slot):
     script = setup(slot) + f"\nSET ai_prefix_cache = {'true' if prefix_on else 'false'};\nSELECT ai_usage_reset();\n" + \
         f"CREATE TABLE out AS {sql_body}\n" + \
-        "SELECT 'USAGE', sum(llm_calls - embed_calls), sum(input_tokens), sum(cache_write_tokens), sum(cached_tokens), round(sum(cost_usd), 4) FROM ai_usage();\n" + \
+        "SELECT 'USAGE', sum(llm_calls), sum(input_tokens), sum(cache_write_tokens), sum(cached_tokens), round(sum(cost_usd), 4) FROM ai_usage();\n" + \
         ("SELECT 'BP', breakpoint_requests FROM ai_mock_breakpoints();\n" if MOCK else "")
     p = subprocess.run([BIN, "-csv", "-noheader"], input=script, env=ENV, text=True, capture_output=True, timeout=3600)
     usage = next((l for l in p.stdout.splitlines() if l.startswith("USAGE,")), None)

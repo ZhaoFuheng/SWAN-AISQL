@@ -44,7 +44,7 @@ SELECT count(*) FROM docs WHERE lower(ai_complete('Return a single yes or no. [p
 
 # the selective (10%) completion leaf short-circuits the filter leaf on rows it fails
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT < 400 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 400 FROM ai_usage();
 ----
 true
 
@@ -64,7 +64,7 @@ SELECT count(*) FROM docs WHERE lower(ai_complete('Return a single yes or no. [p
 13
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 400
 
@@ -104,7 +104,7 @@ SELECT count(*) FROM docs WHERE ai_score(txt, 'quality') * 10 > 5 AND ai_filter(
 175
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT < 400 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 400 FROM ai_usage();
 ----
 true
 
@@ -135,7 +135,7 @@ SELECT count(*) FROM docs WHERE NOT (length(ai_complete('Return a single yes or 
 51
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT < 400 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 400 FROM ai_usage();
 ----
 true
 
@@ -171,7 +171,7 @@ SELECT count(*) FROM docs WHERE CASE WHEN try_cast(ai_complete('Return a single 
 93
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT < 400 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 400 FROM ai_usage();
 ----
 true
 
@@ -207,7 +207,7 @@ SELECT count(*) FROM docs WHERE (ai_filter('[p=40] a? '||txt) = false) AND ai_fi
 114
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT < 400 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 400 FROM ai_usage();
 ----
 true
 
@@ -248,7 +248,7 @@ SELECT count(*) FROM docs JOIN picks USING (id) WHERE lower(ai_complete('Return 
 
 # only the 10 join survivors are asked
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 10
 
@@ -288,7 +288,7 @@ SELECT count(*) FROM d20 d, qs q WHERE lower(ai_complete('Return a single yes or
 
 # one call per distinct pair
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 80
 

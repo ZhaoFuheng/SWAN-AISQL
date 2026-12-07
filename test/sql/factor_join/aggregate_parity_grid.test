@@ -1,0 +1,178 @@
+# name: test/sql/factor_join/aggregate_parity_grid.test
+# description: Every aggregate kind over every AI plan shape gives the rows the unoptimized plan gives
+# group: [factor_join]
+
+#              (a grid: aggregate x plan shape x grouping. Each cell runs the query twice, with the whole optimizer
+#              stack off and with it on, as the statement itself, and the two results must be equal row for row:
+#              the same label means the same result hash. The benchmarks hold a handful of aggregate shapes; this
+#              is where the others are checked: sums over every numeric type (DECIMAL of each width, HUGEINT,
+#              UBIGINT, BOOLEAN), averages over timestamps and intervals, FILTER clauses, DISTINCT aggregates, the
+#              top-n forms of min / max / arg_max, aggregates that ignore copies, aggregates with no weighted form,
+#              AI calls inside the aggregate, ROLLUP and CUBE.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# the same prompt is asked by many cells: answer it once (the mock gives a prompt one answer anyway)
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+# every distinct row occurs 1, 2 or 3 times, so that a tuple's multiplicity differs from tuple to tuple
+statement ok
+CREATE TABLE a AS SELECT k::INTEGER AS k, (k % 2)::INTEGER AS g, 'item ' || k AS x, (k * 0.25)::DOUBLE AS v,
+       (k * 1.5)::DECIMAL(9,2) AS price, (k * 1000000007)::HUGEINT AS big, (k + 18446744073709551000)::UBIGINT AS ub,
+       (k - 2)::SMALLINT AS sm, (k - 3)::TINYINT AS ti, (k * 0.5)::FLOAT AS f, k % 3 = 0 AS b,
+       TIMESTAMP '2024-01-01 00:00:00' + to_hours(k) AS ts, to_days(k) AS iv, (k * 12345.6789)::DECIMAL(18,4) AS d18,
+       (k * 1.000001)::DECIMAL(38,6) AS d38, (k * 0.5)::DECIMAL(4,1) AS d4, CASE WHEN k % 4 = 1 THEN NULL ELSE k END AS kn
+FROM range(6) r(k), range(3) c(j) WHERE j <= k % 3;
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || i AS y, CASE WHEN i % 4 = 0 THEN NULL ELSE i END AS w, (i * 0.5)::DOUBLE AS d,
+       (i % 3)::INTEGER AS h, (i * 2.125)::DECIMAL(12,3) AS cp
+FROM range(8) r(i), range(2) c(j) WHERE j <= i % 2;
+
+statement ok
+CREATE TABLE d AS SELECT 'tag ' || i AS z, i::INTEGER AS n FROM range(4) r(i), range(2) c(j) WHERE j <= i % 2;
+
+statement ok
+CREATE TABLE e AS SELECT (i % 5)::INTEGER AS bid, 'part ' || i AS t, i::INTEGER AS q FROM range(12) r(i);
+
+# ---- the plan shapes, each a view the planner inlines
+# a semantic join of two tables
+statement ok
+CREATE VIEW v_sem AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y);
+
+# ... with a predicate on one side as well
+statement ok
+CREATE VIEW v_semu AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=70] a ok? ' || a.x);
+
+# ... an OR of two pair predicates (two terms)
+statement ok
+CREATE VIEW v_or AS SELECT * FROM a, c
+WHERE ai_filter('[p=30] m1? ' || a.x || ' / ' || c.y) OR ai_filter('[p=30] m2? ' || a.x || ' / ' || c.y);
+
+# an equi-join with a predicate on each side (the join's key becomes an exact edge of the graph)
+statement ok
+CREATE VIEW v_keyed AS SELECT * FROM a JOIN c ON a.g = c.h
+WHERE ai_filter('[p=60] a fine? ' || a.x) AND ai_filter('[p=60] c fine? ' || c.y);
+
+# three tables in a chain
+statement ok
+CREATE VIEW v_chain AS SELECT * FROM a, c, d
+WHERE ai_filter('[p=40] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=40] cd? ' || c.y || ' / ' || d.z);
+
+# a semantic join and a relational join (DuckDB aggregates below the relational join and combines the states)
+statement ok
+CREATE VIEW v_semrel AS SELECT * FROM a, c, e WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND e.bid = a.k;
+
+# a pair predicate beside a plain one over both tables (a pair filter of the graph)
+statement ok
+CREATE VIEW v_plain AS SELECT * FROM a, c WHERE ai_filter('[p=50] m? ' || a.x || ' / ' || c.y) AND a.k + c.h > 2;
+
+# a relational join with a predicate on one side (no graph: a region below the join)
+statement ok
+CREATE VIEW v_rel AS SELECT * FROM a JOIN c ON a.g = c.h WHERE ai_filter('[p=50] keep a? ' || a.x);
+
+foreach shape v_sem v_semu v_or v_keyed v_chain v_semrel v_plain v_rel
+
+foreach agg count(*) count(w) count(kn) count(DISTINCT(y)) sum(k) sum(kn) sum(w) sum(v) sum(price) sum(big) sum(ub) sum(sm) sum(ti) sum(f) sum(b) sum(d4) sum(d18) sum(d38) sum(cp) sum(k+w) sum(price*cp) sum(DISTINCT(k)) avg(k) avg(kn) avg(price) avg(big) avg(sm) avg(d38) avg(ts) avg(iv) min(x) max(d) min(k,2) max(w,3) arg_max(x,k) arg_max(x,k,2) bool_or(b) bit_or(k) any_value(g*0+7) count_if(k>2) list_sort(list(y)) median(k) quantile_disc(w,0.25) round(stddev_samp(v),9) round(var_pop(d),9) count(*)FILTER(WHERE(w>3)) sum(k)FILTER(WHERE(k%2=1)) avg(d)FILTER(WHERE(h=1)) sum(price)FILTER(WHERE(k>2)) count(*)FILTER(WHERE(ai_filter('[p=50]in?'||y))) max(ai_score('[p=50]sc'||x))
+
+# ungrouped
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query I nosort ungrouped
+SELECT {agg} FROM {shape};
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query I nosort ungrouped
+SELECT {agg} FROM {shape};
+----
+
+reset label ungrouped
+
+# grouped by one key: of one side, of the other, an expression
+foreach grp g h k%3
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II rowsort one_key
+SELECT {grp}, {agg} FROM {shape} GROUP BY {grp};
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II rowsort one_key
+SELECT {grp}, {agg} FROM {shape} GROUP BY {grp};
+----
+
+reset label one_key
+
+endloop
+
+# grouped by a key of each side
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort two_keys
+SELECT g, h, {agg} FROM {shape} GROUP BY g, h;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort two_keys
+SELECT g, h, {agg} FROM {shape} GROUP BY g, h;
+----
+
+reset label two_keys
+
+# grouping sets: DuckDB aggregates the finest set once and combines its states for the others
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort rollup
+SELECT g, b, {agg} FROM {shape} GROUP BY ROLLUP (g, b);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort rollup
+SELECT g, b, {agg} FROM {shape} GROUP BY ROLLUP (g, b);
+----
+
+reset label rollup
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIII rowsort cube
+SELECT g, h, grouping(g, h), {agg} FROM {shape} GROUP BY CUBE (g, h);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIII rowsort cube
+SELECT g, h, grouping(g, h), {agg} FROM {shape} GROUP BY CUBE (g, h);
+----
+
+reset label cube
+
+endloop
+
+endloop
+
+statement ok
+CALL ai_mock_stop();

@@ -29,7 +29,7 @@ CREATE TABLE r_on AS SELECT id FROM products
   WHERE ai_filter('[p=50] is this a dress? ' || ai_image(img)) AND ai_filter('[p=50] is the text about clothing? ' || txt);
 
 statement ok
-CREATE TABLE u_on AS SELECT sum(embed_calls)::BIGINT AS embeds, (sum(llm_calls) - sum(embed_calls))::BIGINT AS calls FROM ai_usage();
+CREATE TABLE u_on AS SELECT sum(embed_calls)::BIGINT AS embeds, sum(llm_calls)::BIGINT AS calls FROM ai_usage();
 
 # --- image leaf neutral (ai_embed_images = false) ---------------------------------------------------
 statement ok
@@ -46,7 +46,7 @@ CREATE TABLE r_off AS SELECT id FROM products
   WHERE ai_filter('[p=50] is this a dress? ' || ai_image(img)) AND ai_filter('[p=50] is the text about clothing? ' || txt);
 
 statement ok
-CREATE TABLE u_off AS SELECT sum(embed_calls)::BIGINT AS embeds, (sum(llm_calls) - sum(embed_calls))::BIGINT AS calls FROM ai_usage();
+CREATE TABLE u_off AS SELECT sum(embed_calls)::BIGINT AS embeds, sum(llm_calls)::BIGINT AS calls FROM ai_usage();
 
 statement ok
 SET ai_embed_images = true;

@@ -47,11 +47,16 @@ public:
 		}
 	}
 
-	//! Remap every snapshotted map of an operator still in `root`'s tree by binding identity.
+	//! Remap every snapshotted map of an operator still in `root`'s tree by binding identity. Children before
+	//! their parents: a child's columns as they are now are read through the maps below it, and those have to
+	//! be right first. (The entries were taken parent first; in that order a filter over two joins was remapped
+	//! against the upper join's stale map whenever a region had widened the lower join's output, took one column
+	//! twice and lost another: "Failed to bind column reference".)
 	void Remap(LogicalOperator &root) const {
 		std::unordered_set<const LogicalOperator *> live;
 		Collect(root, live);
-		for (auto &entry : entries) {
+		for (idx_t i = entries.size(); i-- > 0;) {
+			auto &entry = entries[i];
 			if (!live.count(entry.op) || entry.op->children.size() <= entry.child) {
 				continue;
 			}

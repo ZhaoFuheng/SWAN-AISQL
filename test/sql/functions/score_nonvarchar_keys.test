@@ -76,6 +76,6 @@ SELECT count(*) FROM c a JOIN c b ON a.k = b.k;
 6
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT <= 6 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 6 FROM ai_usage();
 ----
 true

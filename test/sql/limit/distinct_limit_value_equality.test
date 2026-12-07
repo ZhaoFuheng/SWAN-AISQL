@@ -1,0 +1,193 @@
+# name: test/sql/limit/distinct_limit_value_equality.test
+# description: A LIMIT pushed through a DISTINCT counts the DISTINCT's rows as DuckDB groups them: by value
+# group: [limit]
+
+#              (the LIMIT stops the evaluation once k distinct rows are known, so what it counts has to be what the
+#              DISTINCT above will output. Two defects, each returning fewer rows than the query has. Over a semantic
+#              join the count told -0.0 from 0.0 by their bits: with those two zeros and 5.0 passing, LIMIT 2 stopped
+#              at the two zeros and the DISTINCT made one row of them. In a region the count knew a row by the HASH
+#              of its values: 1 and 18446744073709551616 share DuckDB's hash as HUGEINT, the second one was taken
+#              for a row already in the answer, was never asked, and was missing from the result.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# one request in flight: the order in which tuples are confirmed is the order they are asked in
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || i AS y FROM range(2) r(i);
+
+# ---------------------------------------------------------------------------------------------------------
+# (a) over a semantic join: values DuckDB groups together are one row of the DISTINCT
+# the two zeros first, last, and apart: whatever order the graph confirms tuples in, one arrangement has both
+# zeros before 5.0
+statement ok
+CREATE TABLE z1 AS SELECT * FROM (VALUES (CAST('-0.0' AS DOUBLE), 'item 0'), (CAST('0.0' AS DOUBLE), 'item 1'), (CAST('5.0' AS DOUBLE), 'item 2')) t(k, x);
+
+statement ok
+CREATE TABLE z2 AS SELECT * FROM (VALUES (CAST('5.0' AS DOUBLE), 'item 2'), (CAST('-0.0' AS DOUBLE), 'item 0'), (CAST('0.0' AS DOUBLE), 'item 1')) t(k, x);
+
+statement ok
+CREATE TABLE z3 AS SELECT * FROM (VALUES (CAST('0.0' AS DOUBLE), 'item 1'), (CAST('5.0' AS DOUBLE), 'item 2'), (CAST('-0.0' AS DOUBLE), 'item 0')) t(k, x);
+
+# the limit and its key reach the graph
+query II
+EXPLAIN SELECT DISTINCT a.k FROM z1 a, c WHERE ai_filter('[p=100] lm? ' || a.x || ' / ' || c.y) LIMIT 2;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Limit: 2.*Distinct On.*
+
+foreach tbl z1 z2 z3
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT a.k FROM {tbl} a, c WHERE ai_filter('[p=100] lm? ' || a.x || ' / ' || c.y) LIMIT 2);
+----
+2
+
+# a GROUP BY that computes no aggregate is the same set
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT a.k FROM {tbl} a, c WHERE ai_filter('[p=100] lm? ' || a.x || ' / ' || c.y) GROUP BY a.k LIMIT 2);
+----
+2
+
+endloop
+
+# the same value inside other types: FLOAT, a STRUCT, a LIST; and two spellings of one INTERVAL
+statement ok
+CREATE TABLE zf AS SELECT k::FLOAT AS k, x FROM z1;
+
+statement ok
+CREATE TABLE zs AS SELECT {'a': k, 'b': 1} AS k, x FROM z1;
+
+statement ok
+CREATE TABLE zl AS SELECT [k] AS k, x FROM z1;
+
+statement ok
+CREATE TABLE iv AS SELECT * FROM (VALUES (INTERVAL '30 days', 'item 0'), (INTERVAL '1 month', 'item 1'), (INTERVAL '2 days', 'item 2')) t(k, x);
+
+foreach tbl zf zs zl iv
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT a.k FROM {tbl} a, c WHERE ai_filter('[p=100] lm? ' || a.x || ' / ' || c.y) LIMIT 2);
+----
+2
+
+endloop
+
+# NULLs are one row
+statement ok
+CREATE TABLE zn AS SELECT * FROM (VALUES (NULL::DOUBLE, 'item 0'), (NULL::DOUBLE, 'item 1'), (CAST('5.0' AS DOUBLE), 'item 2')) t(k, x);
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT a.k FROM zn a, c WHERE ai_filter('[p=100] lm? ' || a.x || ' / ' || c.y) LIMIT 2);
+----
+2
+
+# ---------------------------------------------------------------------------------------------------------
+# (b) in a region: two values that share a hash are two rows
+# 1 and 2^64 hash alike as HUGEINT, UHUGEINT and DECIMAL(38,0) (the hash combines the two 64-bit halves)
+query III
+SELECT hash(1::HUGEINT) = hash(18446744073709551616::HUGEINT), hash(1::UHUGEINT) = hash(18446744073709551616::UHUGEINT), hash(1::DECIMAL(38,0)) = hash(18446744073709551616::DECIMAL(38,0));
+----
+true	true	true
+
+# 200 rows of which rows 0 and 100 pass, holding the two values. (One negative key keeps DuckDB from narrowing
+# the column before the DISTINCT, which would keep the LIMIT out of the region.)
+statement ok
+CREATE TABLE h AS SELECT CASE WHEN i = 0 THEN 1::HUGEINT WHEN i = 100 THEN 18446744073709551616::HUGEINT WHEN i = 199 THEN (-7)::HUGEINT ELSE (1000 + i)::HUGEINT END AS k,
+                         CASE WHEN i IN (0, 100) THEN 100 ELSE 0 END AS p, 'row ' || i AS x FROM range(200) r(i);
+
+query II
+EXPLAIN SELECT DISTINCT k FROM h WHERE ai_filter('[p=' || p || '] ok? ' || x) LIMIT 2;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 2.*Distinct On.*Limit Served: by row.*
+
+foreach k 2 3
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT k FROM (SELECT DISTINCT k FROM h WHERE ai_filter('[p=' || p || '] ok? ' || x) LIMIT {k}) ORDER BY k;
+----
+1
+18446744073709551616
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT k FROM (SELECT k FROM h WHERE ai_filter('[p=' || p || '] ok? ' || x) GROUP BY k LIMIT {k}) ORDER BY k;
+----
+1
+18446744073709551616
+
+endloop
+
+# the same with every row passing and the LIMIT at the number of distinct values: no row may be missing
+statement ok
+CREATE TABLE h3 AS SELECT * FROM (VALUES (1::HUGEINT, 'item 0'), (18446744073709551616::HUGEINT, 'item 1'), ((-7)::HUGEINT, 'item 2')) t(k, x);
+
+statement ok
+CREATE TABLE u3 AS SELECT * FROM (VALUES (1::UHUGEINT, 'item 0'), (18446744073709551616::UHUGEINT, 'item 1'), (340282366920938463463374607431768211455::UHUGEINT, 'item 2')) t(k, x);
+
+statement ok
+CREATE TABLE d3 AS SELECT * FROM (VALUES (1::DECIMAL(38,0), 'item 0'), (18446744073709551616::DECIMAL(38,0), 'item 1'), ((-7)::DECIMAL(38,0), 'item 2')) t(k, x);
+
+foreach tbl h3 u3 d3
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT k FROM {tbl} WHERE ai_filter('[p=100] ok? ' || x) LIMIT 3);
+----
+3
+
+# ... and over a semantic join
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT a.k FROM {tbl} a, c WHERE ai_filter('[p=100] lm? ' || a.x || ' / ' || c.y) LIMIT 3);
+----
+3
+
+endloop
+
+# values DuckDB groups together are still one row in a region (the earlier defect, kept from coming back)
+foreach tbl z1 z2 z3 zf zs zl iv zn
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT k FROM {tbl} WHERE ai_filter('[p=100] ok? ' || x) LIMIT 2);
+----
+2
+
+endloop
+
+statement ok
+RESET ai_concurrency;
+
+statement ok
+CALL ai_mock_stop();

@@ -1,0 +1,199 @@
+# name: test/sql/functions/coalesce_fallback_laziness.test
+# description: An AI call in a COALESCE fallback runs only for the rows that reach it, wherever the COALESCE stands
+# group: [functions]
+
+#              (COALESCE evaluates an argument for the rows whose earlier arguments are all NULL. A call lifted out
+#              of a later argument into a region ran for every row: the model was asked for rows that needed no
+#              answer, and an expression inside the call that only the remaining rows can be computed for raised
+#              an error, as CAST(txt AS INTEGER) does below on the rows that have their n. In a projection this was
+#              so before; inside an aggregate, a GROUP BY key and an ORDER BY key it came with the regions for the
+#              calls there. CASE branches were already left in place: case_branch_laziness.test.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# rows a and b have their n and a text that is no number; rows c, d, e need the model and have a number as text
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1, 'not numeric', 'a'), (2, 'also not', 'b'), (NULL, '7', 'c'), (NULL, '8', 'd'), (NULL, '7', 'e')) v(n, txt, tag);
+
+# 40 rows, every second one with its n
+statement ok
+CREATE TABLE u AS SELECT i AS id, CASE WHEN i % 2 = 0 THEN i END AS n, 'text ' || i AS s FROM range(40) r(i);
+
+# ---- what the queries return with every rewrite off
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+CREATE TABLE ref_proj AS SELECT tag, COALESCE(n, ai_score((txt::INTEGER)::VARCHAR, 'rate')) AS v FROM t;
+
+statement ok
+CREATE TABLE ref_u AS SELECT id, COALESCE(n, ai_score(s, 'rate')) AS v FROM u;
+
+statement ok
+CREATE TABLE ref_filter AS SELECT id FROM u WHERE COALESCE(n > 10, ai_filter('[p=50] ok? ' || s));
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+# the single row of the report: n is there, the text is no number, the fallback is never reached
+query I
+SELECT SUM(COALESCE(n, ai_score((txt::INTEGER)::VARCHAR, 'rate'))) FROM t WHERE tag = 'a';
+----
+1.0
+
+# ---- an expression only the fallback's rows can be computed for
+# in a projection
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT tag, COALESCE(n, ai_score((txt::INTEGER)::VARCHAR, 'rate')) AS v FROM t) q JOIN ref_proj USING (tag) WHERE q.v = ref_proj.v;
+----
+5
+
+# inside an aggregate, alone and grouped; IFNULL is the same operator
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT (SELECT SUM(COALESCE(n, ai_score((txt::INTEGER)::VARCHAR, 'rate'))) FROM t) = (SELECT SUM(v) FROM ref_proj);
+----
+true
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT (SELECT SUM(IFNULL(n, ai_score((txt::INTEGER)::VARCHAR, 'rate'))) FROM t) = (SELECT SUM(v) FROM ref_proj);
+----
+true
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT tag < 'c' AS g, SUM(COALESCE(n, ai_score((txt::INTEGER)::VARCHAR, 'rate'))) AS v FROM t GROUP BY ALL) q
+JOIN (SELECT tag < 'c' AS g, SUM(v) AS v FROM ref_proj GROUP BY ALL) w USING (g) WHERE q.v = w.v;
+----
+2
+
+# as a GROUP BY key and as an ORDER BY key
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT COALESCE(n, ai_score((txt::INTEGER)::VARCHAR, 'rate')) AS g, count(*) AS c FROM t GROUP BY ALL) q
+JOIN (SELECT v AS g, count(*) AS c FROM ref_proj GROUP BY ALL) w USING (g) WHERE q.c = w.c;
+----
+4
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT (SELECT list(tag) FROM (SELECT tag FROM t ORDER BY COALESCE(n, ai_score((txt::INTEGER)::VARCHAR, 'rate')), tag)) = (SELECT list(tag ORDER BY v, tag) FROM ref_proj);
+----
+true
+
+# in a filter
+statement ok
+SELECT ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM t WHERE COALESCE(n > 0, ai_filter('[p=100] ok? ' || (txt::INTEGER)::VARCHAR));
+----
+5
+
+# ---- the model is asked for the rows that reach the fallback, 20 of the 40, and for no other
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT (SELECT SUM(COALESCE(n, ai_score(s, 'rate'))) FROM u) = (SELECT SUM(v) FROM ref_u);
+----
+true
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+20
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM (SELECT id, COALESCE(n, ai_score(s, 'rate')) AS v FROM u) q JOIN ref_u USING (id) WHERE q.v = ref_u.v;
+----
+40
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+20
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT (SELECT min(COALESCE(n, ai_score(s, 'rate'))) FROM u) = (SELECT min(v) FROM ref_u);
+----
+true
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+20
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT (SELECT count(*) FROM u WHERE COALESCE(n > 10, ai_filter('[p=50] ok? ' || s))) = (SELECT count(*) FROM ref_filter);
+----
+true
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+20
+
+# ---- a call in the FIRST argument runs for every row, and may still be shared between rows with one input
+statement ok
+CREATE TABLE d AS SELECT 'text ' || (i % 5) AS s, i AS id FROM range(30) r(i);
+
+statement ok
+SELECT ai_local_cache_clear();
+
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(v) FROM (SELECT id, COALESCE(ai_score(s, 'rate'), -1) AS v FROM d);
+----
+30
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+5
+
+statement ok
+CALL ai_mock_stop();

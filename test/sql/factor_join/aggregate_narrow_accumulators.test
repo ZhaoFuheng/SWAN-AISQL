@@ -1,0 +1,171 @@
+# name: test/sql/factor_join/aggregate_narrow_accumulators.test
+# description: A sum or an average over a 16-bit value is exact at any multiplicity a graph can hold
+# group: [factor_join]
+
+#              (DuckDB adds up SMALLINT values, and DECIMALs of up to four digits, which it stores in 16 bits, in a
+#              64-bit accumulator: enough for any number of rows a plan can read. A graph hands an aggregate one
+#              row per distinct tuple with its multiplicity, and seven aliases of 256 identical rows are one tuple
+#              with 256^7 copies: 300 times that is past 64 bits, while the result, a HUGEINT, a DECIMAL(38) or a
+#              DOUBLE, holds it. Only sum(SMALLINT) took its value in as a BIGINT; a sum over such a DECIMAL and
+#              an average over either raised "Overflow in repeated aggregate state combine". An average without
+#              a FILTER or a GROUP BY escaped by chance: DuckDB rewrites it to a sum and a count.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# the same prompt is asked by many queries: answer it once
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+statement ok
+CREATE TABLE tv AS SELECT 'k' AS x, 300::SMALLINT AS s, 300::DECIMAL(4,0) AS d, 99.9::DECIMAL(3,1) AS d1, 12.25::DECIMAL(4,2) AS d2,
+                          (-300)::SMALLINT AS ns, (-300)::DECIMAL(4,0) AS nd, i % 2 = 0 AS b FROM range(256) r(i);
+
+# one tuple, 256^7 copies
+query I
+SELECT count(*) FROM tv t1, tv t2, tv t3, tv t4, tv t5, tv t6, tv t7
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x);
+----
+72057594037927936
+
+# ---- sums: 300 x 256^7 = 21617278211378380800, past 64 bits
+query II
+SELECT sum(t1.s), sum(t1.d) FROM tv t1, tv t2, tv t3, tv t4, tv t5, tv t6, tv t7
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x);
+----
+21617278211378380800	21617278211378380800
+
+# a DECIMAL with a scale, and negative values
+query IIII
+SELECT sum(t1.d1), sum(t1.d2), sum(t1.ns), sum(t1.nd) FROM tv t1, tv t2, tv t3, tv t4, tv t5, tv t6, tv t7
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x);
+----
+7198553644389000806.4	882705526964617216.00	-21617278211378380800	-21617278211378380800
+
+# with a FILTER, and grouped
+query II
+SELECT sum(t1.d) FILTER (WHERE t1.d > 0), sum(t1.s) FILTER (WHERE t1.s > 0) FROM tv t1, tv t2, tv t3, tv t4, tv t5, tv t6, tv t7
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x);
+----
+21617278211378380800	21617278211378380800
+
+query TII
+SELECT t1.x, sum(t1.d), sum(t1.s) FROM tv t1, tv t2, tv t3, tv t4, tv t5, tv t6, tv t7
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x)
+GROUP BY t1.x;
+----
+k	21617278211378380800	21617278211378380800
+
+# ---- averages: the value itself
+query RRRR
+SELECT avg(t1.s), avg(t1.d), avg(t1.d1), avg(t1.nd) FROM tv t1, tv t2, tv t3, tv t4, tv t5, tv t6, tv t7
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x);
+----
+300.0	300.0	99.9	-300.0
+
+# with a FILTER (DuckDB keeps the average itself there)
+query RR
+SELECT avg(t1.s) FILTER (WHERE t1.s > 0), avg(t1.d) FILTER (WHERE t1.d > 0) FROM tv t1, tv t2, tv t3, tv t4, tv t5, tv t6, tv t7
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x);
+----
+300.0	300.0
+
+# grouped (likewise)
+query TRRR
+SELECT t1.x, avg(t1.s), avg(t1.d), avg(t1.ns) FROM tv t1, tv t2, tv t3, tv t4, tv t5, tv t6, tv t7
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x)
+GROUP BY t1.x;
+----
+k	300.0	300.0	-300.0
+
+# a count of the rows a BOOLEAN is true for stays a count
+query II
+SELECT sum(t1.b::INTEGER), count_if(t1.b) FROM tv t1, tv t2, tv t3, tv t4, tv t5, tv t6, tv t7
+WHERE ai_filter('[p=100] e1 ' || t1.x || t2.x) AND ai_filter('[p=100] e2 ' || t2.x || t3.x)
+  AND ai_filter('[p=100] e3 ' || t3.x || t4.x) AND ai_filter('[p=100] e4 ' || t4.x || t5.x)
+  AND ai_filter('[p=100] e5 ' || t5.x || t6.x) AND ai_filter('[p=100] e6 ' || t6.x || t7.x);
+----
+36028797018963968	36028797018963968
+
+# ---- the results keep the types the query has without the graph
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+CREATE TABLE small AS SELECT 'v' || (i % 3) AS x, (i * 37 % 200 - 100)::SMALLINT AS s, (i * 53 % 2000 - 1000)::DECIMAL(4,0) AS d,
+                             ((i * 71 % 1999 - 999) / 10.0)::DECIMAL(3,1) AS d1, CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 11 % 90)::SMALLINT END AS sn
+                      FROM range(24) r(i);
+
+statement ok
+CREATE TABLE ref_all AS SELECT sum(a.s) AS ss, sum(a.d) AS sd, sum(a.d1) AS sd1, sum(a.sn) AS ssn, avg(a.s) AS avs, avg(a.d) AS avd, avg(a.d1) AS avd1, avg(a.sn) AS avsn,
+       avg(a.s) FILTER (WHERE a.s > 0) AS fs, avg(a.d) FILTER (WHERE a.d < 0) AS fd, sum(a.d1) FILTER (WHERE a.d1 > 0) AS fd1
+FROM small a, small c WHERE ai_filter('[p=50] pair? ' || a.x || ' / ' || c.x);
+
+statement ok
+CREATE TABLE ref_grouped AS SELECT a.x, sum(a.s) AS ss, sum(a.d) AS sd, avg(a.s) AS avs, avg(a.d) AS avd, avg(a.d1) AS avd1, avg(a.sn) AS avsn
+FROM small a, small c WHERE ai_filter('[p=50] pair? ' || a.x || ' / ' || c.x) GROUP BY a.x;
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+# the aggregates below read multiplicities
+query II
+EXPLAIN SELECT a.x, sum(a.s) AS ss, sum(a.d) AS sd, avg(a.s) AS avs, avg(a.d) AS avd, avg(a.d1) AS avd1, avg(a.sn) AS avsn
+FROM small a, small c WHERE ai_filter('[p=50] pair? ' || a.x || ' / ' || c.x) GROUP BY a.x;
+----
+physical_plan	<REGEX>:(?s).*ai_weighted_sum.*ai_weighted_avg.*Ai Factor Graph.*
+
+statement ok
+CREATE TABLE got_all AS SELECT sum(a.s) AS ss, sum(a.d) AS sd, sum(a.d1) AS sd1, sum(a.sn) AS ssn, avg(a.s) AS avs, avg(a.d) AS avd, avg(a.d1) AS avd1, avg(a.sn) AS avsn,
+       avg(a.s) FILTER (WHERE a.s > 0) AS fs, avg(a.d) FILTER (WHERE a.d < 0) AS fd, sum(a.d1) FILTER (WHERE a.d1 > 0) AS fd1
+FROM small a, small c WHERE ai_filter('[p=50] pair? ' || a.x || ' / ' || c.x);
+
+statement ok
+CREATE TABLE got_grouped AS SELECT a.x, sum(a.s) AS ss, sum(a.d) AS sd, avg(a.s) AS avs, avg(a.d) AS avd, avg(a.d1) AS avd1, avg(a.sn) AS avsn
+FROM small a, small c WHERE ai_filter('[p=50] pair? ' || a.x || ' / ' || c.x) GROUP BY a.x;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_all EXCEPT SELECT * FROM ref_all) UNION ALL (SELECT * FROM ref_all EXCEPT SELECT * FROM got_all));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_grouped EXCEPT SELECT * FROM ref_grouped) UNION ALL (SELECT * FROM ref_grouped EXCEPT SELECT * FROM got_grouped));
+----
+0
+
+query I
+SELECT (SELECT string_agg(column_type, ',' ORDER BY column_name) FROM (DESCRIBE got_all))
+     = (SELECT string_agg(column_type, ',' ORDER BY column_name) FROM (DESCRIBE ref_all));
+----
+true
+
+query I
+SELECT (SELECT string_agg(column_type, ',' ORDER BY column_name) FROM (DESCRIBE got_grouped))
+     = (SELECT string_agg(column_type, ',' ORDER BY column_name) FROM (DESCRIBE ref_grouped));
+----
+true
+
+statement ok
+CALL ai_mock_stop();

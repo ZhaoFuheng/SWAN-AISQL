@@ -76,7 +76,7 @@ def main():
         # .bail on: a rejected SET ends the shell (no usage marker -> error) instead of running on defaults
         script = (f".bail on\nSET ai_endpoint='{PROXY}';\n{EXTRA_SET}\n.mode csv\n.headers on\n" + sql +
                   f"\n.print {MARK}\n"
-                  "SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT AS chat, sum(cache_hits)::BIGINT AS hits,"
+                  "SELECT sum(llm_calls)::BIGINT AS chat, sum(cache_hits)::BIGINT AS hits,"
                   " sum(total_tokens)::BIGINT AS tok, round(sum(cost_usd),5) AS cost,"
                   " sum(hedged_calls)::BIGINT AS hedged FROM ai_usage();\n")
         # Remove the previous run's rows first: a failed run (rejected SET, crash) writes no CSV, and the

@@ -29,7 +29,7 @@ SELECT count(*) FROM (SELECT b.y FROM a, b WHERE a.k=b.k AND ai_filter('is '||a.
 # strictly below 40 (without stand-down the speculative leaf evaluates all 40 and
 # defeats the LIMIT early-stop)
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT < 40 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 40 FROM ai_usage();
 ----
 true
 

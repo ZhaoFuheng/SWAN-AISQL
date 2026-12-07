@@ -69,7 +69,7 @@ WHERE ai_filter('fresh unary? ' || x)
   AND ai_filter('fresh edge2? ' || y || ' ' || z);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT < 8 + 8*6 + 6*5 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 8 + 8*6 + 6*5 FROM ai_usage();
 ----
 true
 
@@ -116,7 +116,7 @@ SELECT count(*) FROM limited;
 
 # far fewer calls than the full domains (8 unary + 8*6 + 6*5 = 86 upper bound; early-stop cuts deep)
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT < 86 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 86 FROM ai_usage();
 ----
 true
 

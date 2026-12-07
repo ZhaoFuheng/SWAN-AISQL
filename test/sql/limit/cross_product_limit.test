@@ -46,7 +46,7 @@ SELECT title, d, c FROM (SELECT title, ai_complete('[p=50] cat? '||title) AS c F
 CROSS JOIN decades LIMIT 5;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 5
 
@@ -81,7 +81,7 @@ SELECT title, d, c FROM (SELECT title, ai_complete('[p=50] cat? '||title) AS c F
 CROSS JOIN decades LIMIT 5;
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 5
 
@@ -105,7 +105,7 @@ CROSS JOIN decades LIMIT 5;
 
 # more than 5 calls: the predicate cannot know which rows survive without evaluating them
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT > 5 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT > 5 FROM ai_usage();
 ----
 true
 

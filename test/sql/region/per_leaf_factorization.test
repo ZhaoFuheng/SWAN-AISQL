@@ -38,7 +38,7 @@ statement ok
 CREATE TABLE s1_leaf AS SELECT ka, kb FROM a CROSS JOIN b WHERE ai_filter('[p=50] fine? '||ta) AND ai_filter('[p=50] fine? '||tb);
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 350
 
@@ -78,7 +78,7 @@ SELECT count(*) FROM a CROSS JOIN b WHERE ai_filter('[p=50] fine? '||ta) AND ai_
 0
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 50
 
@@ -110,7 +110,7 @@ CREATE TABLE s3_leaf AS SELECT a.ka, b.kb FROM a JOIN link l ON l.ka = a.ka JOIN
                         WHERE ai_filter('[p=50] fine? '||ta) AND ai_filter('[p=50] fine? '||tb);
 
 query I
-SELECT (SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage()) = (SELECT calls FROM s3_expected);
+SELECT (SELECT sum(llm_calls)::BIGINT FROM ai_usage()) = (SELECT calls FROM s3_expected);
 ----
 true
 
@@ -148,7 +148,7 @@ statement ok
 CREATE TABLE s4_leaf AS SELECT ka FROM a WHERE ai_filter('[p=50] fine? '||ta) AND ai_filter('[p=30] great? '||ta);
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT < 600 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 600 FROM ai_usage();
 ----
 true
 
@@ -224,6 +224,6 @@ CREATE TABLE s7 AS SELECT count(*) AS n FROM big CROSS JOIN b WHERE ai_filter('[
 
 # 3,000 distinct a-docs + 50 b-docs, regardless of the 3,000,000 pair rows
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3050

@@ -21,6 +21,7 @@
 #include "duckdb/planner/operator/logical_filter.hpp"
 
 #include <cstdlib>
+#include <functional>
 
 namespace duckdb {
 
@@ -288,11 +289,37 @@ void AIPredicateRewrite::CollectFilters(unique_ptr<LogicalOperator> &op,
                                         vector<std::reference_wrapper<unique_ptr<LogicalOperator>>> &out) {
 	if (op->type == LogicalOperatorType::LOGICAL_FILTER) {
 		// Count AI leaves (ai_filter + ai_classify/ai_score/ai_complete comparisons); >=2 -> a reorder candidate.
+		// The pull-up hands a join's condition back inside the filter as ONE conjunction: the AI predicate between
+		// the two tables and whatever stood beside it in the join, a plain predicate included
+		// (ai_filter(a.x, c.y) AND a.k + c.h > 2). Such a conjunction is no AI tree, so an AI predicate inside it is
+		// HIDDEN: it was not counted, and the rewrite took the whole conjunction for part of the relational
+		// remainder, which it leaves in a filter BELOW the node. Next to one more AI predicate the two were never
+		// folded and each got a region of its own; next to two more, those two became the node and the hidden one
+		// was asked first, for every row the plain predicate kept (a pair predicate, one on each table and a plain
+		// one: 86 calls where the plan as written makes 30, and 6 once all three are one node;
+		// test/sql/factor_join/calls_vs_plan_as_written.test). So the conjuncts of such a conjunction are counted
+		// one by one, and where a hidden one brings the filter to two AI leaves or more, the filter is split into
+		// its conjuncts: the rewrite then folds every AI one into the node and leaves the plain ones below it.
 		idx_t ai_leaf_count = 0;
-		for (auto &expr : op->expressions) {
-			if (AIIsMixedBoolean(*expr)) {
-				ai_leaf_count += AICountMixedLeaves(*expr);
+		idx_t hidden = 0;
+		std::function<void(const Expression &, bool)> count_leaves = [&](const Expression &expr, bool inside) {
+			if (AIIsMixedBoolean(expr)) {
+				if (inside) {
+					hidden += AICountMixedLeaves(expr);
+				} else {
+					ai_leaf_count += AICountMixedLeaves(expr);
+				}
+			} else if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				ExpressionIterator::EnumerateChildren(expr,
+				                                      [&](const Expression &child) { count_leaves(child, true); });
 			}
+		};
+		for (auto &expr : op->expressions) {
+			count_leaves(*expr, false);
+		}
+		if (hidden > 0 && ai_leaf_count + hidden >= 2) {
+			LogicalFilter::SplitPredicates(op->expressions);
+			ai_leaf_count += hidden;
 		}
 		if (ai_leaf_count >= 2) {
 			out.push_back(op);

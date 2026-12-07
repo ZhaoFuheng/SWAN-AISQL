@@ -653,6 +653,8 @@ int AIMockStart() {
 	server->new_task_queue = [] {
 		return new aisql_http::ThreadPool(64);
 	};
+	// An answer leaves in two writes as well, header and body: no wait between them (NewConn in ai_client.cpp).
+	server->set_tcp_nodelay(true);
 	server->Post(R"(.*)", HandlePost);
 	server->Get(R"(.*)", [](const aisql_http::Request &, aisql_http::Response &res) {
 		res.set_content("{\"status\": \"ok\"}", "application/json");

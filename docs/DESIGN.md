@@ -47,8 +47,8 @@ Three consequences follow.
 * **Calls are dispatched per distinct input, not per row or per batch.** The region hands each new
   distinct input to a request pool the moment it is known, and applies each answer the moment it
   lands (asynchronous iteration), so no call waits for a batch to fill or to finish. It never
-  speculates on a call the query would not have made. Under a pushed LIMIT it evaluates inline
-  batches instead, so it can stop as soon as k rows are confirmed.
+  speculates on a call the query would not have made. Under a pushed LIMIT it counts the rows that
+  pass and stops at the k-th (§4).
 * **Dictionaries are kept per leaf.** A node with several leaves keeps one dictionary per leaf on
   that leaf's own columns. Where the leaves read different join sides the dictionary is the *sum*
   of the sides, not their *product*. A later leaf is asked exactly for the inputs that still need
@@ -89,6 +89,41 @@ Three consequences follow.
   spends the same unary calls but can never skip a member on account of the other side's verdicts;
   the lifted node over the join's output spends the same calls but streams every joined pair through
   the region (a 1,000 × 1,000 join on one key: 43 s against 0.2 s for the graph, same answers).
+* **A plain predicate between two tables narrows a pair domain without a key.** In
+  `ai_filter(a.x, c.y) AND a.k + c.h > 2`, in a join `ON p1.id <> p2.id` or `ON a.g = c.h AND a.k > c.h`,
+  a predicate that calls nothing decides which pairs may reach the model at all. Where an aggregate, a
+  DISTINCT or an `EXISTS` reads the join, the graph takes such a predicate as a *pair filter* of the
+  semantic edge between its two sides: it evaluates it once, before any call, into a bit matrix over
+  the pairs of members, and a member's partners on that edge are the ones the predicate holds
+  for (NULL is not true). It evaluates it as a join does: for the rows the keys of the graph's other
+  joins leave (under `l JOIN m ON l.k = m.k` a row of `l` with no row in `m` meets no condition
+  between `l` and `r`), the comparisons of one side with the other first, an equi-join's keys among
+  them, and the rest for the pairs those keep, so a condition that cannot be computed for a row or a
+  pair the keys remove (`l.v + r.v > 0` overflows there) never meets it. Where it cannot be computed
+  for a pair that is left, the graph does not stop there: the pair stays, as one the condition may hold
+  for, and the plain conditions as a whole decide. The query fails, before any call, exactly when
+  they join the pair's two rows: each row has a partner under every join condition and no input of
+  the join is empty, which is where the join of the plan without the graph computes the condition. A
+  pair one of whose rows another join's condition removes, or that meets an empty input, raises
+  nothing. What the model would answer about a row, and what the consumer above the join needs (a
+  DISTINCT or an `EXISTS` stops at a row's first match), do not enter into it.
+  The pairs asked are the pairs the filter keeps and nothing else, as in the
+  plan the query writes; what the graph adds is what it adds to any semantic join: a side that only
+  has to exist stops at its first match, and a count reads multiplicities in place of rows. An
+  equality on the same two sides becomes part of the filter, and a predicate that turns out to read
+  one side only (DuckDB rewrites `a.k + c.h > 2` to `a.k + a.g > 2` once it knows `a.g = c.h`) goes
+  below the graph as that side's own filter. The graph declines, and the region over the join stays,
+  where the predicate can fail on a value or draws, where it joins two tables the model is not asked
+  about as a pair, where the pair domain is past `ai_factor_pair_limit` (the matrix is two bits per
+  pair), and where the rows are the query's own result: there the region asks the same pairs and
+  hands rows on as they are decided, while the graph answers only once every pair is. The limit is
+  judged on estimated sizes. Where far more rows come than were estimated (an UNNEST is estimated at
+  one row), past sixteen times the limit the graph keeps no matrix: it decides a member's partners
+  again whenever it needs them and caches a bounded number of rows, which costs the predicate more
+  than once per pair and changes neither the pairs asked nor the rows returned
+  (`test/sql/factor_join/pair_filter.test`, `pair_filter_unmatched_pairs.test`,
+  `pair_filter_join_removed_rows.test`, `pair_filter_error_when_reached.test`,
+  `pair_filter_past_matrix_size.test`).
 
 ---
 
@@ -112,9 +147,15 @@ semantic decision**, and semantic placement happens before physical factorisatio
   3  fold              group a filter's AI predicates into one node (tree + leaves)
   4  region            place the node, or a lone AI call, in a region: row -> distinct-value currency
   5  join factorize    a node over a chain of cross products and inner equi-joins becomes a factor graph
-                       (pair domains, never the product; a join's equality is an exact edge)
+                       (pair domains, never the product; a join's equality is an exact edge; under an
+                       aggregate, DISTINCT or EXISTS a plain predicate between two tables is a pair filter);
+                       a region that reads one input of a cross product goes below it, behind a gate that
+                       a one-row probe of the other input opens: an input without a row costs no call
+                       (no probe, and no push, where the other input draws its rows or is not known
+                       to return them to a second reader)
   6  limit / exists    push a LIMIT k or an EXISTS into the region or graph: stop once k survivors are known
-                       (through a plain DISTINCT too: then k *distinct* survivors over the DISTINCT's columns)
+                       (through a plain DISTINCT too: then k *distinct* survivors over the DISTINCT's columns;
+                       a DISTINCT, min or max that reads one side of a join is an EXISTS on that side)
 ```
 
 **Why this order.** 1 and 2 decide *how many distinct inputs exist*; 3 decides *which predicates
@@ -137,7 +178,37 @@ applied to the answer.
 relational ones, the node is installed in its own filter *above* the relational remainder. DuckDB
 evaluates a conjunction through an adaptive filter that permutes conjunct order, so leaving the two
 side by side could run the LLM node first over every row; a separate filter makes the cheap-first
-order structural.
+order structural. A lone AI call above a join gets the same at the region stage: in
+`WHERE ai_filter(a.x, c.y) AND abs(a.d - c.d) <= 3` the plain predicate cannot be a join condition, so
+it shares the filter above the cross product, and a region built under that filter would fold every
+pair. The plain conjuncts move into a filter of their own below the region, and the model is asked only
+about the pairs they keep (`test/sql/region/plain_conjunct_below_region.test`). Several AI predicates
+beside a plain one are folded all the same. The pull-up hands a join's condition back as one conjunction
+(`ai_filter(a.x, c.y) AND a.k + c.h > 2`), which is no AI tree as a whole, and the AI predicates on single
+tables arrive as conjuncts of their own beside it. The fold counts the AI predicate inside such a
+conjunction with the ones beside it and takes them all, one conjunct at a time. Counted apart, the pair
+predicate was taken for part of the relational remainder and placed *below* the node, where it was asked
+for every pair the plain predicate kept before any cheaper predicate had removed a row: 86 calls for a
+query whose plan as written makes 30, and 6 once folded. And a filter of plain predicates between an AI
+filter and a join does not hide the join from the region stage: the rows it keeps are still the join's
+duplicates.
+
+**An AI call inside an aggregate is placed like a projection's.** `GROUP BY ai_classify(x)`,
+`sum(CASE WHEN ai_filter(x) THEN 1 ELSE 0 END)` and `count(*) FILTER (WHERE ai_filter(x))` keep the call
+inside the aggregate operator: the projection that computes it, for every input row, only appears in the
+physical plan. The region stage therefore takes the calls out of the aggregate's keys, arguments and
+FILTER clauses itself, under the same rule as for a projection: only a call the aggregate evaluates on
+every row (the first WHEN of a CASE, the first argument of a COALESCE; never a later branch or a
+fallback, which run for some of the rows only: `test/sql/functions/coalesce_fallback_laziness.test`).
+In a filter the later operands of an AND or OR are such positions too (`a.k < c.k OR ai_filter(a.x, c.y)`
+asks the model about the pairs the comparison leaves open): `test/sql/region/lazy_call_positions.test`.
+A conjunct that ties a call to a plain condition is no leaf of the node that orders a filter's
+predicates, and it is tested before that node, for every row: its plain part often decides most rows
+without a call, and a cast in it fails the query whatever the model answers to the other predicates
+(`test/sql/optimizer/mixed_condition_before_node.test`). The 6,000 rows of a table with 10 distinct
+texts are then folded before anything is asked, and over a join the region folds the joined rows, where
+the call used to meet each of them through the local cache. The test is
+`test/sql/region/aggregate_ai_calls.test`.
 
 **Pull-up is the inverse of push-down.** DuckDB pushes a cheap predicate as low as it legally can;
 an AI predicate costs a call per distinct input, so stage 2 lifts it as high as it legally can. The
@@ -166,6 +237,60 @@ predicate, which is complete on its own. The copy makes no model call, no predic
 embedding, so it costs nothing and cannot change the answer. `ai_speculative` switches it off for
 parity runs.
 
+**A consumer that ignores duplicates needs no fan-out.** A plain DISTINCT, or an aggregate whose
+functions are all DISTINCT-qualified, `min`, `max`, `bool_and` or `bool_or`, sees only the *set* of its
+input rows. When everything it reads comes from one side of a join, the other side matters only through
+whether a match exists. An inner equi-join then becomes a semi join, so its fan-out is never produced.
+A factor graph runs that side existentially, as it does under `EXISTS`: each of its rows asks until its
+first surviving tuple (`SELECT DISTINCT a.x FROM a, c WHERE ai_filter(...)` over 10 x 20 distinct
+inputs on the mock: 200 calls -> 41). A consumer that counts rows (`count(*)`, `sum`) or reads both
+sides keeps every pair, and so does `max(x, n)`: the n largest values come back with their copies, so
+it is `max` in name only (`test/sql/optimizer/topn_aggregates_keep_duplicates.test`). The test is
+`test/sql/factor_join/existential_consumer.test`.
+
+**An aggregate over a factor graph weighs tuples, it does not read copies.** The graph holds one
+representative per distinct row of a side and how often it occurs, so a surviving tuple stands for the
+product of its members' counts. For an aggregate (or a plain DISTINCT) above it, through projections,
+filters and regions, the graph emits each distinct tuple *once*, and where an aggregate counts copies,
+with that multiplicity as a column. The aggregate that reads it is the query's own, with one change:
+each row goes into a fresh state, and that state is combined into the group's `weight` times, the step
+DuckDB's eager aggregation uses for a join's multiplicity. State, arithmetic and result type are
+therefore the plain aggregate's: a DECIMAL sum stays exact, an average divides as it always does, and a
+state DuckDB hands to an operator above (the finest grouping of a ROLLUP, an aggregate it placed below
+a relational join) is still that aggregate's state. One input is read wider: DuckDB adds up a value it
+stores in 16 bits (a SMALLINT, a DECIMAL of up to four digits) in 64 bits, enough for any number of
+rows and not for every multiplicity, so a sum or an average over one takes it as a BIGINT or as a
+DECIMAL of eighteen digits, with the same result type. `count`, `sum` and `avg` of every type they accept,
+`count_if` and the variance family are weighted, and so are the aggregates whose states merge without a
+repeat count of their own (covariance, correlation and the regression family, skewness, kurtosis, the
+compensated sums, `product`, `bit_xor`): DuckDB reaches a count of n by merging a state with itself,
+log n times. `min`, `max`, DISTINCT aggregates, `any_value`, `arg_max`, `bit_or` and their kin read the
+tuples as they are, since a copy cannot change them. One aggregate with no such form (`list`,
+`string_agg`, `median`, the top-n `max(x, n)`) keeps the expanded rows for the whole operator, and so
+does every consumer that wants rows (a window, DISTINCT ON). Seven aliases of a table of 256 identical
+rows, chained by six predicates, count 256^7 rows and sum a column over them from six calls and one
+emitted tuple; a count past BIGINT is an error, not a wrapped number. The tests are
+`aggregate_multiplicity.test`, `aggregate_weighted_forms.test`, `aggregate_narrow_accumulators.test` and,
+for the answers of every aggregate kind over every plan shape, `aggregate_parity_grid.test`, all in
+`test/sql/factor_join/`.
+
+**Several aggregates may share one join.** For `count(*), count(DISTINCT a.x)` DuckDB computes the join
+once, into a shared intermediate, and gives each aggregate a reader of its own: a grouping on `x` for the
+DISTINCT one, a plain aggregate for the other. A graph under that intermediate has no single consumer,
+so the two rules above read all the readers together and give the graph what every one of them can live
+with. If each reads the set of its rows and all of them read one side, that side is existential
+(`count(DISTINCT a.x), min(a.k)` over 10 x 20 distinct inputs on the mock, one request at a time:
+200 calls -> 12, what `count(DISTINCT a.x)` alone costs). If each ignores copies, one row per distinct
+tuple goes in. If one counts copies, the multiplicity becomes one more column of the intermediate and
+that reader's aggregates take it. If one wants the rows, nothing changes. The same holds for a CTE the
+query declares MATERIALIZED when AI CTEs are not inlined. The test is
+`test/sql/factor_join/aggregates_sharing_a_join.test`.
+
+**`ai_agg` reads the list it is given.** Its argument is a multiset the query built (`list(x)`), so an
+item that occurs twice is sent twice, also when a join made the copies: whether repeats matter is the
+instruction's business, and `list(DISTINCT x)` asks for each item once. No rewrite removes them
+(`test/sql/functions/ai_agg_takes_duplicates.test`).
+
 ---
 
 ## 4. Run time: the order is decided per row
@@ -191,10 +316,17 @@ the data allows.
   false answer. Selection costs O(members) per batch, so the domain's size never shows in the scheduler.
 * **A LIMIT stops the operator, not the scan.** Once the region or graph has confirmed enough
   passing rows for the pushed `LIMIT k` (counted by fan-out, so k *output* rows), it stops asking.
-  Under a LIMIT the region asks in waves of max(k, `ai_concurrency`) inputs and re-checks after each,
-  so a small k is settled by one wave, not by a hundred. A LIMIT above a plain DISTINCT reaches the
+  The region serves the LIMIT row by row (below) and hands on the first k rows that pass in input order;
+  a filter's only predicate becomes a region of one predicate for it. A LIMIT above a plain DISTINCT reaches the
   region as "k distinct passing tuples" over the DISTINCT's columns (mapped down through the
   projections), so `SELECT DISTINCT name ... WHERE ai_filter(...) LIMIT 5` stops after five names.
+  Above a semantic join it reaches the factor graph the same way: the graph counts the distinct values
+  of the DISTINCT's key columns among its confirmed tuples, so `SELECT DISTINCT a.x FROM a, c WHERE
+  ai_filter(...) LIMIT 3` stops a few waves after its third row (1,200 distinct pairs on the mock: about
+  190 calls -> about 23, both moving with the timing; with one request at a time, 76 -> 5). A GROUP BY
+  that computes no aggregate is the same set and is treated alike. Both count the DISTINCT's rows as
+  DuckDB groups them, by value: `-0.0` and `0.0` are one row, and two different values are two rows
+  whatever their hash (`test/sql/limit/distinct_limit_value_equality.test`).
 * **Rows leave the region as they are decided.** Without a LIMIT the region does not wait for its
   whole input to be decided: once every input is known it puts every remaining call in flight and
   hands rows out in input order as their verdicts land. A consumer that stops early -- a LIMIT the
@@ -209,6 +341,14 @@ the data allows.
 * **A missing answer is `NULL`, never `false`.** A call that fails after its retries yields a NULL verdict
   on every path — scalar, region and factor graph — so a filter drops the row, `NOT` never passes it, and
   a wrapper such as `IS NULL` is evaluated over the missing answer. `ai_usage()` counts it in `failed_calls`.
+* **A missing input is not a missing prompt, on any path.** A prompt joined from several inputs is asked as
+  long as one of them is there. The prompt's columns also ride along as arguments of the call, and for a
+  function with the default NULL handling DuckDB answers NULL for a whole chunk, without calling it, when
+  an argument arrives as one constant NULL: one side of a nested-loop join does, so
+  `a LEFT JOIN c ON ai_filter(a.x || c.y)` would lose every pair with one input missing. A call whose prompt
+  can outlive a missing input therefore declares that it handles NULLs itself, and so does the folded node,
+  which reads a NULL per leaf. A call whose prompt is NULL whenever a column is (a bare column) keeps the
+  default. `test/sql/functions/null_prompt_constant_inputs.test` pins it per join type and function.
 
 **Selectivity is learned, not assumed.** A tree with one leaf has nothing to order, so it embeds
 nothing and records no training example; the model is consulted and trained only where a prediction
@@ -293,6 +433,88 @@ there is no cold gate: a cold slice that waited for the calls out would ask a ro
 read any (an unbounded cold phase: about 400 calls for that LIMIT 5). Like the ordering above, none of these
 settings changes a result.
 
+A LIMIT that IS in the region (EXPLAIN: `Limit: k`, `Limit Served: by row`) is served the same way, and there the
+region counts the passers itself. In waves, one predicate at a time, a row that had passed its first predicate
+waited until max(k, `ai_concurrency`) such rows had piled up, while the first predicate went on with new rows:
+`rare AND common LIMIT 50` (one row in ten, four in five) made 1,200 calls where going through the rows in order
+makes 663, on one slot as on twenty. By row, a free slot goes to the earliest waiting row whichever predicate it
+needs, so on one slot the region makes exactly the calls of a row-by-row evaluation in the order the model finds.
+
+*Which rows.* The region stops when the decided prefix of its input holds k passers, and hands on those: the first
+k rows that pass in input order. These are the rows one slot returns and the rows DuckDB's LIMIT takes from the plan
+as written, whichever answers land first and whatever `ai_concurrency` is. (Stopping at the k-th answer to land
+returned another k rows from run to run: a CTE read twice gave two different samples; the waves returned rows that
+depended on the wave size.) Three rules follow. A row before which k passers are known is no part of the answer and
+is never asked. A row that is needed whatever the open answers before it turn out to be -- fewer than k could pass
+even if every undecided row did -- is asked at once. Any other row is asked only if the gate below lets it. Through
+a DISTINCT the count is of distinct tuples, each at its first passing row, and a row whose tuple has passed on an
+earlier row is not asked. `test/sql/limit/limit_first_rows.test` compares every shape with the first k rows of the
+full answer, with answers that land out of order.
+
+*The gate.* With more slots than the LIMIT needs, a row that may not be needed waits while the calls in flight for
+the rows before it are expected to bring the passers still missing (each waiting row's chance from its answers so
+far and the predicates' estimates), with a margin: expecting exactly what is missing is the fewest calls, and one
+query in five then needs another round trip. The margin is the largest of three. Before the region's first answer
+nothing is known about the pass rates and the estimate of one pass in two is a placeholder: 10, which for one
+predicate opens twenty rows per row wanted and leaves about one chance in twenty of a second round trip if every
+pass rate were equally likely. Once answers are in: 2, falling to 1 over the region's first ten answers. And luck,
+which weighs most when few rows are missing: 1 + 0.5/sqrt(rows missing), so 1.5 for the last row and 1.1 with
+twenty-five missing; this one does not fade, because every query ends with one row missing and the gate acts only
+once the need is small against the pool. What counts is the time of the statement, not the moment the k-th row is
+known: the region waits for every call in flight when it stops, so a call sent just before the last answer costs a
+round trip of its own, and holding it back saves time as well as a call.
+
+The weight of luck was 1 at first (a margin of 2 for the last row). It was halved after a replay of recorded
+answers: 64 predicates of the five benchmarks with their recorded verdicts and response times, each in six random
+row orders under LIMIT 1, 3, 5, 10 and 20, in a model of the dispatch that asks exactly the engine's calls on the
+benchmark's own LIMIT queries. Half the weight asks 1.3 % fewer calls at the same mean statement time, and no luck
+term at all 3.2 % fewer, with twice as many queries ending a tenth later. Where the margin starts after the first
+answer (2, 1.5 or 1) changes nothing at any pool size, because the first round has filled the pool by then. Against
+a pool that is always full the gate saves 6.7 % of the calls and 5 % of the time; main's waves ask 5.6 % fewer
+calls than the gate and take 29 % longer.
+
+*A slow call counts as a passer* (a region of one plain `ai_filter`). A model that reasons before it answers
+reasons longer before it affirms: in the recorded answers the response time follows the completion tokens
+(correlation 0.85 to 0.93), the slowest tenth of the answers is true twice as often as the rest, and where few
+rows pass, the true answers take twice as long. The row that completes a LIMIT is therefore often the slow call in
+flight, and every row sent while it is out is asked for nothing. So a call that has been running for more than 1.5
+and at most 2.5 times the median response time of the latest answers has its rows taken off the count of rows
+missing (several rows where one text serves several, distinct tuples not yet in the answer under a DISTINCT), and
+with nothing missing beyond such calls the rows after them wait. Two bounds keep the rule safe where slow answers
+are common for reasons of their own -- a cache that answers most calls at once (the median is then the cache's),
+long inputs, stalled calls: a call counts for one median at most, and rows are held back on slow calls for 1.5
+medians at a stretch at most, after which the calls behind the hold count no more; when either time runs out the
+region looks at the held rows again whether or not an answer has landed. Without the bounds the rule shrinks the
+pool to the rows missing and costs 30 %, 16 % and 12 % of the statement time in a model of those three; with them
+the worst of eleven modelled conditions is 3 %. The rule keeps to a plain `ai_filter` that is not negated: a
+negated or wrapped call, or a comparison of a classification or a score, passes on another answer than "true". On
+SWAN 2.0's eight DISTINCT + LIMIT questions the rule alone asks 468 calls in 50.3 s where the gate without it asked
+494 in 52.9 s; with the luck term halved as well, 453 in 50.8 s (main's waves: 440 in 57.9 s); the rows are the
+same. `test/sql/limit/limit_slow_call.test` pins both rules with answer times set per row.
+
+*One predicate.* `WHERE ai_filter(x) LIMIT k` used to keep the scalar call in the filter, which stopped at the k-th
+passer with every slot busy until then; through a DISTINCT it was a region in waves of max(k, `ai_concurrency`)
+inputs. It is now a region of one predicate served like the others (a negated call and a comparison of one call
+included). On one slot it asks the rows up to the k-th passer and nothing else. Measured on the mock (twenty slots,
+answers of 30 to 90 ms, pass rates of 5, 20, 50 and 90 %, LIMIT 1, 2, 5 and 20, twenty draws each, runs paired by
+draw): the scalar call in the filter 68.2 calls and 261 ms a query; the region 63.1 and 243 ms, more than half an
+answer slower in 5 % of the runs and faster in 36 %. The cold margin was chosen on the same grid with the luck term
+still at full weight: a cold margin of 2 instead of 10 asked 60.0 calls where 10 asked 63.7, and was slower than
+the filter in 22 % of the runs (39 % at LIMIT 1 and 2) where 10 was in 4 %: four rows opened for one wanted are too
+few when one row in twenty passes. On 64 slots the cold margin of 10 was as fast as filling the pool and asked half
+the calls at LIMIT 1 and 2.
+
+*Several predicates.* Same grid over six pairs of predicates: 87.0 calls and 321 ms a query with every slot kept
+busy, 75.2 and 309 ms with the gate. Against the waves, ten workloads of two and three predicates, five draws,
+mean calls per query at twenty slots: LIMIT 1 101 -> 38, LIMIT 5 107 -> 66, LIMIT 20 226 -> 180, LIMIT 50 565 -> 407
+(one slot: 20 -> 10, 56 -> 44, 226 -> 163, 565 -> 401). With one answer in ten ten times slower a LIMIT 20 takes
+2.3 s instead of 8.3 s; handing on the first k rows to answer instead of the first k rows took 1.7 s there, and the
+0.6 s is the wait for a slow answer that precedes the k-th passer. One shape keeps the waves: above a join
+with a predicate on each of two tables, asking leaf by leaf answers the one-table predicates for several rows of
+both tables before any pair, so each answer serves many pairs (200 x 200, LIMIT 20: 120 calls in waves, 172 by
+row). `ai_leaf_lookahead = 0` keeps the waves everywhere (`test/sql/limit/limit_pushed_by_row.test`,
+`test/sql/limit/limit_one_predicate.test`).
+
 Measured on SWAN 2.0 against 100-row slices with an unbounded cold phase and lookahead 2, the defaults (20-row
 slices, one cold slice, lookahead 1) cut calls by 4.0% and wall time by 6.0% at identical quality; on the hybrid
 benchmark calls are unchanged and wall time is 3% lower; SemBench is identical per query (all replayed from the
@@ -329,6 +551,9 @@ once, and a semantic filter sealed inside one runs on its **full base table** no
 selective the outer query is. The default answer is to inline the CTE (`ai_inline_ai_ctes`); with
 inlining off, the CTE stays materialised and *demand reduction* carries its readers' join keys into
 the body instead, taking a demand only from a join side whose unmatched rows the join drops.
+A body whose rows are numbered or cut off in arrival order (a window function, a LIMIT, a sample) is
+never inlined: each reference would number or cut its own copy, and DuckDB's own decorrelation of a
+subquery joins on such a number (`test/sql/optimizer/order_dependent_cte_not_inlined.test`).
 
 Three distinct mechanisms must cross that boundary, and they are not interchangeable:
 
@@ -388,6 +613,29 @@ failure is overflow), and a regular-expression call whose pattern, replacement a
 accepted after compiling the pattern and checking the replacement, since it can no longer fail on a row
 (DuckDB clears the flag itself for `regexp_extract` but not for `regexp_replace`).
 
+The reducer side is a COPY of the other leaf, run beside it, and so are the key sources of a CTE's
+demand reduction and the row probe of a cross product. A copy returns the leaf's rows only if the leaf
+returns the same rows on every run. A leaf that draws its rows is therefore never copied: one with a
+volatile function, with a sample the query did not ask to repeat (`REPEATABLE`; DuckDB moves a SYSTEM
+sample of a base table into the scan, which is asked too), with a LIMIT (it keeps whichever rows
+arrive first), or with a top-N whose order leaves rows tied (one ordered by every column it returns
+keeps the same rows on every run). `test/sql/optimizer/copy_of_drawn_rows.test`.
+
+Nor is a scan copied unless a second scan of it is known to return what the first returns. A table is,
+and a function that tells DuckDB so (`range`): DuckDB's own rule for a plan that may run twice ends
+there. One more is taken as known, a reader of files (`read_text`, `read_csv`, `read_parquet`, ..) all
+of whose files are plain files. A pipe is not one (`read_text('/dev/stdin')` with text piped in): it
+hands its rows to whoever reads first, so the copy would take them from the query's own scan. Nor are
+the process's own descriptors, whatever is behind them (`/dev/stdin`, `/dev/fd/N`): with a file
+redirected in, two scans share one read position on macOS, and the second finds the end. The files
+asked are the ones the scan resolved when it was bound, not the paths the query writes: DuckDB looks a
+relative path up in `file_search_path`, expands `~`, a glob and a directory, and any of the files may
+be a link, so `read_text('stdin')` is `/dev/stdin` under `file_search_path = '/dev'`. Any other table
+function may be a stream a client hands in (an Arrow record batch reader is consumed by its first
+scan). Nothing is reduced or probed by a copy of a scan that is not known to repeat, and a CTE over
+one is not inlined into its readers.
+`test/sql/optimizer/copy_of_input_read_once.test`.
+
 ---
 
 ## 6. Duplication safety
@@ -403,7 +651,11 @@ deep-copies a neighbour as its build side. `LogicalOperator::Copy` serialises an
   the stripping is allowed only where the copy stays a superset: under an inner or semi join, the
   preserved side of a one-sided join, a projection, filter, sort or plain DISTINCT. Below an anti
   join's excluded side, an outer join's null-extended side, an ASOF join's right side, a LIMIT, an
-  aggregate or a window the copy could shrink, and that reducer is declined.
+  aggregate or a window the copy could shrink, and that reducer is declined. An AI predicate is
+  stripped wherever it sits: in a filter, and in the condition of a join, which is where the pull-up
+  leaves a predicate over two tables. A copy that kept one asked every pair of the join on its own
+  account, calls the real join then never needed when a cheaper predicate emptied it first: 126 calls
+  for a query whose plan as written makes 6.
 * **Positional maps are remapped by binding identity** whenever a rewrite reorders an operator's
   output, and the map may sit several operators above the one that was reshaped.
 * **A mock that is more forgiving than the provider hides bugs.** Mock fidelity is a correctness
@@ -498,10 +750,11 @@ environment variables, is [SETTINGS.md](SETTINGS.md).
 
 ## 9. Measured state
 
-All numbers are replays of the recorded runs in `aisql-bench/` on one machine (a MacBook Air M5, between
-2026-11-11 and 2026-11-27; chat model `gpt-5.6-luna`): one system at a time, the cache proxy answering every call
-from the one recorded store after its recorded response time, with no provider reachable, so each cell reproduces
-from the store without a key (protocol: `aisql-bench/README.md`). The Jev column routes ai_filter, ai_classify
+All numbers are the mean (± standard deviation) of three replays of the recorded runs in `aisql-bench/` on one
+machine (a MacBook Air M5, 2026-11-29, SWAN 2026-12-06; chat model `gpt-5.6-luna`): the cache proxy answering every call from the
+one recorded store after its recorded response time, with no provider reachable, so each cell reproduces from the
+store without a key (protocol: `aisql-bench/README.md`). Across the three, cost varied by less than $0.01 and
+quality not at all except where shown. The Jev column routes ai_filter, ai_classify
 and, on MOVIE, the bounded ai_score of q9/q10 to System One. SWAN's calls were recorded under `ai_api = auto`
 (Chat Completions for a plain request, the Responses API for a prefix-cache write or warm read; SemBench one query
 at a time). A latency is the recorded response times plus the system's own work on that machine, and the response
@@ -510,11 +763,11 @@ latency column also compares the provider's load on those days. Quality, calls a
 
 | benchmark | SWAN | SWAN + Jev (ai_filter/ai_classify on TypeSafe) | LOTUS / BlendSQL / Palimpzest / PLOP / Sema |
 |---|---|---|---|
-| SemBench MOVIE (10q) | **0.818**, 18.8k calls, $2.25, 1,487s | 0.795, 18.8k, **$0.39**, 458s | LOTUS 0.780, 201k, $14.45, 10,579s; BlendSQL 0.718‡, 18.7k, $1.44, 1,163s; Palimpzest 1.5.3 (Abacus optimizer) 0.761‡, 68.5k, $17.88, 4,778s; PLOP-DP 0.729‡, 19.2k, $1.70, 1,649s; Sema 0.751, 77.9k, $4.46, 3,193s |
-| SemBench ECOMM (14q) | **0.832**, 15.7k, $6.74, 1,221s | 0.814, 15.7k, $5.77, 831s | LOTUS 0.639, 17.8k, $6.41, 1,546s; Palimpzest 0.739, 18.2k, $16.74, 1,392s (q14 is our program, SemBench wrote none; q12 assembles its JSON from two generated fields) |
-| SemBench MMQA (11q) | 0.648, 16.5k, $2.41, 1,261s | 0.599, 14.1k, $1.93, 1,004s | LOTUS 0.679, 18.9k, $2.51, 1,356s; Palimpzest 0.687, 46.3k, $13.79, 3,244s |
-| agent_bench Q1–Q30 | **1.000**, 10,995 calls, $0.28, 732s | — | LOTUS 0.632*, 25,741, $2.90, 1,789s; BlendSQL 0.714*, 25,441, $2.91, 1,954s; Palimpzest 1.5.3 (Abacus optimizer) 0.735*, 25,777, $6.82, 2,040s; PLOP-DP (public Morrila fork) 1.000, 13,328, $0.50, 905s; Sema 0.672*, 245,857, $20.40, 13,064s |
-| SWAN 2.0 (120q, 4 BIRD databases) | 0.777, **18,548** calls, **$2.00**, **1,673s** | — | LOTUS 0.752, 69,204, $4.04, 4,026s; BlendSQL 0.761, 59,620, $4.95, 4,958s; Palimpzest (Abacus optimizer) 0.778, 70,925, $9.81, 5,202s; PLOP-DP 0.698, 25,639, $1.11, 10,208s; Sema 0.757, 57,005, $3.05, 3,256s |
+| SemBench MOVIE (10q) | **0.818**, 18,760 ± 0 calls, $2.24, 1,483 ± 1s | 0.795, 18,798 ± 1, **$0.39**, 457 ± 0s | LOTUS 0.780, 201,344 ± 0, $14.45, 10,531 ± 7s; BlendSQL 0.736 ± 0.026‡, 18,704 ± 20, $1.44, 1,157 ± 1s; Palimpzest 1.5.3 (Abacus optimizer) 0.752 ± 0.010‡, 68,456 ± 0, $17.88, 4,760 ± 2s; PLOP-DP 0.690 ± 0.015‡, 19,202 ± 15, $1.70, 1,637 ± 5s; Sema 0.751, 77,888 ± 0, $4.46, 3,181 ± 6s |
+| SemBench ECOMM (14q) | **0.832**, 15,746 ± 0, $6.74, 1,221 ± 0s | 0.814, 15,732 ± 0, $5.77, 830 ± 0s | LOTUS 0.639, 17,805 ± 1, $6.41, 1,554 ± 10s; Palimpzest 0.739, 18,194 ± 0, $16.74, 1,396 ± 0s (q14 is our program, SemBench wrote none; q12 assembles its JSON from two generated fields) |
+| SemBench MMQA (11q) | 0.648, 16,540 ± 0, $2.41, 1,260 ± 0s | 0.599, 14,140 ± 0, $1.93, 1,005 ± 0s | LOTUS 0.679, 18,922 ± 0, $2.51, 1,359 ± 3s; Palimpzest 0.687, 46,343 ± 0, $13.79, 3,231 ± 3s |
+| agent_bench Q1–Q30 | **1.000**, 10,997 ± 1 calls, $0.28, 732 ± 0s | — | LOTUS 0.632*, 25,741 ± 0, $2.90, 1,788 ± 4s; BlendSQL 0.714*, 25,441 ± 0, $2.91, 1,955 ± 5s; Palimpzest 1.5.3 (Abacus optimizer) 0.735*, 25,777 ± 0, $6.82, 2,037 ± 3s; PLOP-DP (public Morrila fork) 1.000, 13,327 ± 0, $0.50, 903 ± 0s; Sema 0.672*, 245,857 ± 0, $20.40, 13,009 ± 36s |
+| SWAN 2.0 (120q, 4 BIRD databases) | 0.777, **18,544 ± 4** calls, **$1.99**, **1,660 ± 4s** | — | LOTUS 0.752, 69,204 ± 0, $4.04, 3,998 ± 2s; BlendSQL 0.761, 59,620 ± 0, $4.95, 4,950 ± 3s; Palimpzest (Abacus optimizer) 0.778, 70,925 ± 0, $9.81, 5,181 ± 9s; PLOP-DP 0.698 ± 0.001, 25,635 ± 3, $1.11, 10,179 ± 2s; Sema 0.757, 57,005 ± 0, $3.05, 3,246 ± 13s |
 
 Quality is each suite's own metric (F1 / ARI / row-multiset F1; agent_bench uses the deterministic
 LIMIT-free PLOP ground truth, generated by the public fork's un-rewritten execution; the LIMITs that select a
@@ -522,8 +775,8 @@ semantic function's input, in Q15–Q19, Q25 and Q27–Q30, are ordered by key i
 BlendSQL and Sema do not support images, so ECOMM and MMQA are not run for them; PLOP's and BlendSQL's SemBench and
 agent_bench costs are computed from their token counts at list price (the SWAN 2.0 rows and Sema's are the harness
 meter's). Palimpzest's latency
-is the time its programs report (interpreter start-up excluded). ‡Mean of eleven replays: on MOVIE's
-unordered LIMIT queries these systems return the first rows to arrive, so a single replay varies
+is the time its programs report (interpreter start-up excluded). ‡On MOVIE's
+unordered LIMIT queries these systems return the first rows to arrive, so their quality varies between replays
 (`aisql-bench/MOVIE/limit_draws.py`). *LOTUS's, BlendSQL's, Palimpzest's and Sema's
 agent_bench quality is not like-for-like: SWAN and PLOP
 consume the same recorded verdict per shared prompt, the others' verdicts are independent samples, and
@@ -532,7 +785,7 @@ comparable. Per-query tables: `aisql-bench/AGENTBENCH/results/agentbench_compari
 `aisql-bench/typesafe_comparison_20261120.md`, and `aisql-bench/compare.py SUITE` for the SemBench suites.
 SWAN 2.0 is the benchmark in github.com/ZhaoFuheng/SWANBench: one AISQL query per question that every system
 plans itself, with scaled and duplicated databases; its results folder holds every system's answers.
-Its row is the replay, from the recorded store, of each system's fresh recording through an empty cache
+Its row is three replays, from the recorded store, of each system's fresh recording through an empty cache
 (LOTUS and PLOP from the session of 2026-10-03; BlendSQL and Palimpzest re-recorded on 2026-10-05, SWAN on 2026-10-23, the prompts its later defaults reach coming from its most recent earlier recording or added up to 2026-11-13; Sema recorded on 2026-11-26), so
 the numbers reproduce; SWAN, BlendSQL, LOTUS, Palimpzest and Sema are at parity on quality (the model's verdicts
 bound it: five fresh SWAN recordings scored 0.775 / 0.757 / 0.763 / 0.755 / 0.777, BlendSQL's two 0.773 / 0.761,
@@ -548,4 +801,9 @@ A stage belongs in this pipeline only if it can state:
 2. **its invariant** — why it cannot change the result;
 3. **its boundary behaviour** — what it does at a CTE, a projection, an aggregate;
 4. **its test** — a parity assertion against the disabled stage, plus a call-count assertion that
-   actually discriminates (a test that passes with the feature reverted guards nothing).
+   actually discriminates (a test that passes with the feature reverted guards nothing);
+5. **its floor** — the plan as written. Parity compares rows, and a plan can return the right rows
+   after asking the model three times as often. With one request in flight the optimized plan of a
+   query asks no more than the plan with every stage off, beyond a first sample of each predicate
+   (`test/sql/factor_join/calls_vs_plan_as_written.test`; both flaws quoted in §3 and §6 passed every
+   parity test and were found by this count).

@@ -135,7 +135,7 @@ def run(query, limit_on, oh, verify=None):
     wall = time.perf_counter() - t0
     res = next(r for r in rows if "n" in r)
     u = next(r for r in rows if "llm" in r)
-    out = {"n": int(res["n"]), "ck": res["ck"], "calls": int(u["llm"]) - int(u["emb"]),
+    out = {"n": int(res["n"]), "ck": res["ck"], "calls": int(u["llm"]),
            "cost": float(u["cost"]), "lat": max(0.0, wall - oh)}
     if verify is not None:
         out["sound"] = int(next(r for r in rows if "sound" in r)["sound"])

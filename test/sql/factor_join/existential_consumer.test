@@ -1,0 +1,250 @@
+# name: test/sql/factor_join/existential_consumer.test
+# description: a DISTINCT, min or max that reads one side of a semantic join asks until each row's first match
+# group: [factor_join]
+
+#              (the consumer sees only WHICH rows of that side have a surviving tuple, so the factor graph runs
+#              that side existentially, as it does under EXISTS; a consumer that counts rows, or reads two sides,
+#              still gets every pair)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# a: 10 rows; c: 40 rows, 20 distinct texts (each twice); d: 6 rows
+statement ok
+CREATE TABLE a AS SELECT i AS k, i % 2 AS g, 'item ' || i AS x FROM range(10) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT i AS cid, i % 5 AS k, 'note ' || (i % 20) AS y FROM range(40) r(i);
+
+statement ok
+CREATE TABLE d AS SELECT 'tag ' || i AS z FROM range(6) r(i);
+
+# ---- references: the whole stack off (the mock answers a prompt the same way every time)
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+CREATE TABLE ref_mid AS SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] mid match? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE TABLE ref_low AS SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=5] low match? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE TABLE ref_agg AS SELECT a.g, min(a.k) AS lo, max(a.k) AS hi, count(DISTINCT a.x) AS n, bool_or(a.k > 6) AS any_high
+FROM a, c WHERE ai_filter('[p=10] agg match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+statement ok
+CREATE TABLE ref_c AS SELECT DISTINCT c.y FROM a, c WHERE ai_filter('[p=10] cside match? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE TABLE ref_three AS SELECT DISTINCT a.x FROM a, c, d
+WHERE ai_filter('[p=30] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=30] cd? ' || c.y || ' / ' || d.z);
+
+statement ok
+CREATE TABLE ref_keyed AS SELECT DISTINCT a.x FROM a JOIN c ON a.k = c.k
+WHERE ai_filter('[p=50] is a fine? ' || a.x) AND ai_filter('[p=30] is c fine? ' || c.y);
+
+statement ok
+CREATE TABLE ref_cls AS SELECT DISTINCT ai_classify(a.x, {'p':'p things','q':'q things'}) AS cls FROM a, c
+WHERE ai_filter('[p=10] cls match? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE TABLE ref_count AS SELECT count(*) AS n FROM a, c WHERE ai_filter('[p=50] count match? ' || a.x || ' / ' || c.y);
+
+statement ok
+CREATE TABLE ref_both AS SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] both match? ' || a.x || ' / ' || c.y);
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+# the references are not trivial: some rows pass and some do not
+query I
+SELECT (SELECT count(*) FROM ref_low) BETWEEN 1 AND 9 AND (SELECT count(*) FROM ref_c) BETWEEN 1 AND 19
+   AND (SELECT count(*) FROM ref_three) BETWEEN 1 AND 10 AND (SELECT count(*) FROM ref_keyed) BETWEEN 1 AND 9;
+----
+true
+
+# ---- (a) DISTINCT over one side: the graph runs that side existentially
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] mid match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Existential Side: S.*
+
+statement ok
+CREATE TABLE got_mid AS SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] mid match? ' || a.x || ' / ' || c.y);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_mid EXCEPT SELECT * FROM ref_mid) UNION ALL (SELECT * FROM ref_mid EXCEPT SELECT * FROM got_mid));
+----
+0
+
+# every row has a match among its first partners, so far fewer than the 200 distinct pairs are asked
+statement ok
+SELECT ai_usage_reset();
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=100] sure match? ' || a.x || ' / ' || c.y));
+----
+10
+
+query I
+SELECT sum(llm_calls) < 100 FROM ai_usage();
+----
+true
+
+# a low pass rate: rows without any match must stay out, rows with one late match must come in
+statement ok
+CREATE TABLE got_low AS SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=5] low match? ' || a.x || ' / ' || c.y);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_low EXCEPT SELECT * FROM ref_low) UNION ALL (SELECT * FROM ref_low EXCEPT SELECT * FROM got_low));
+----
+0
+
+# ---- (b) duplicate-insensitive aggregates over one side, grouped
+query II
+EXPLAIN SELECT a.g, min(a.k), max(a.k), bool_or(a.k > 6)
+FROM a, c WHERE ai_filter('[p=10] agg match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Existential Side: S.*
+
+statement ok
+CREATE TABLE got_minmax AS SELECT a.g, min(a.k) AS lo, max(a.k) AS hi, bool_or(a.k > 6) AS any_high
+FROM a, c WHERE ai_filter('[p=10] agg match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_minmax EXCEPT SELECT g, lo, hi, any_high FROM ref_agg)
+  UNION ALL (SELECT g, lo, hi, any_high FROM ref_agg EXCEPT SELECT * FROM got_minmax));
+----
+0
+
+# a distinct count alone
+query II
+EXPLAIN SELECT count(DISTINCT a.x) FROM a, c WHERE ai_filter('[p=10] agg match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Existential Side: S.*
+
+query I
+SELECT (SELECT count(DISTINCT a.x) FROM a, c WHERE ai_filter('[p=10] agg match? ' || a.x || ' / ' || c.y)) = (SELECT sum(n) FROM ref_agg);
+----
+true
+
+# mixed with min and max the planner shares the join's output between two groupings (a CTE): whatever plan that
+# gets, the answer is the reference's
+statement ok
+CREATE TABLE got_agg AS SELECT a.g, min(a.k) AS lo, max(a.k) AS hi, count(DISTINCT a.x) AS n, bool_or(a.k > 6) AS any_high
+FROM a, c WHERE ai_filter('[p=10] agg match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_agg EXCEPT SELECT * FROM ref_agg) UNION ALL (SELECT * FROM ref_agg EXCEPT SELECT * FROM got_agg));
+----
+0
+
+# ---- (c) the other side, whose rows carry duplicates
+statement ok
+CREATE TABLE got_c AS SELECT DISTINCT c.y FROM a, c WHERE ai_filter('[p=10] cside match? ' || a.x || ' / ' || c.y);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_c EXCEPT SELECT * FROM ref_c) UNION ALL (SELECT * FROM ref_c EXCEPT SELECT * FROM got_c));
+----
+0
+
+# ---- (d) three sides: a row needs a whole tuple through it
+query II
+EXPLAIN SELECT DISTINCT a.x FROM a, c, d
+WHERE ai_filter('[p=30] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=30] cd? ' || c.y || ' / ' || d.z);
+----
+physical_plan	<REGEX>:(?s).*Ai Factor Graph.*Sides: 3.*Existential Side: S.*
+
+statement ok
+CREATE TABLE got_three AS SELECT DISTINCT a.x FROM a, c, d
+WHERE ai_filter('[p=30] ac? ' || a.x || ' / ' || c.y) AND ai_filter('[p=30] cd? ' || c.y || ' / ' || d.z);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_three EXCEPT SELECT * FROM ref_three) UNION ALL (SELECT * FROM ref_three EXCEPT SELECT * FROM got_three));
+----
+0
+
+# ---- (e) an equi-join inside the graph (side predicates on both sides): same rule, the key an exact edge
+statement ok
+CREATE TABLE got_keyed AS SELECT DISTINCT a.x FROM a JOIN c ON a.k = c.k
+WHERE ai_filter('[p=50] is a fine? ' || a.x) AND ai_filter('[p=30] is c fine? ' || c.y);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_keyed EXCEPT SELECT * FROM ref_keyed) UNION ALL (SELECT * FROM ref_keyed EXCEPT SELECT * FROM got_keyed));
+----
+0
+
+# ---- (f) an AI call above the join that reads the same side
+statement ok
+CREATE TABLE got_cls AS SELECT DISTINCT ai_classify(a.x, {'p':'p things','q':'q things'}) AS cls FROM a, c
+WHERE ai_filter('[p=10] cls match? ' || a.x || ' / ' || c.y);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_cls EXCEPT SELECT * FROM ref_cls) UNION ALL (SELECT * FROM ref_cls EXCEPT SELECT * FROM got_cls));
+----
+0
+
+# ---- (g) consumers that need every pair keep the full evaluation
+# count(*): the number of surviving pairs is the answer
+query II
+EXPLAIN SELECT count(*) FROM a, c WHERE ai_filter('[p=50] count match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*Existential Side.*
+
+query I
+SELECT (SELECT count(*) FROM a, c WHERE ai_filter('[p=50] count match? ' || a.x || ' / ' || c.y)) = (SELECT n FROM ref_count);
+----
+true
+
+# DISTINCT over both sides
+query II
+EXPLAIN SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] both match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*Existential Side.*
+
+statement ok
+CREATE TABLE got_both AS SELECT DISTINCT a.x, c.y FROM a, c WHERE ai_filter('[p=50] both match? ' || a.x || ' / ' || c.y);
+
+query I
+SELECT count(*) FROM ((SELECT * FROM got_both EXCEPT SELECT * FROM ref_both) UNION ALL (SELECT * FROM ref_both EXCEPT SELECT * FROM got_both));
+----
+0
+
+# one aggregate that counts duplicates among the insensitive ones
+query II
+EXPLAIN SELECT min(a.k), sum(a.k) FROM a, c WHERE ai_filter('[p=50] count match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*Existential Side.*
+
+# an aggregate over the other side beside the grouping side
+query II
+EXPLAIN SELECT a.x, max(c.cid) FROM a, c WHERE ai_filter('[p=50] both match? ' || a.x || ' / ' || c.y) GROUP BY a.x;
+----
+physical_plan	<!REGEX>:(?s).*Existential Side.*
+
+# a draw per row: each duplicate is its own row
+statement ok
+CREATE SEQUENCE seq_exist;
+
+query II
+EXPLAIN SELECT DISTINCT a.x, nextval('seq_exist') FROM a, c WHERE ai_filter('[p=50] both match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*Existential Side.*
+
+# ---- (h) a LIMIT above the DISTINCT still returns k rows of the right set
+statement ok
+CREATE TABLE got_lim AS SELECT DISTINCT a.x FROM a, c WHERE ai_filter('[p=50] mid match? ' || a.x || ' / ' || c.y) LIMIT 3;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE x IN (SELECT x FROM ref_mid)) FROM got_lim;
+----
+3	3
+
+statement ok
+CALL ai_mock_stop();

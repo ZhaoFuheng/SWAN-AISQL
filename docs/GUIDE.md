@@ -129,7 +129,9 @@ SELECT llm_calls, cache_hits, failed_calls, cost_usd FROM ai_usage();   -- one r
 ```
 
 Drop the `WHERE id = …` to run over all 2,000 reviews: the region operator folds duplicate prompts, orders
-predicates by learned selectivity and keeps 20 requests in flight; `ai_usage()` shows the calls.
+predicates by learned selectivity and keeps 20 requests in flight; `ai_usage()` shows the calls. `llm_calls` and
+the token columns are the chat model's; requests to the embedding endpoint are counted apart, in `embed_calls` and
+`embed_tokens` (through 0.3.2 `llm_calls`, `input_tokens` and `total_tokens` included them).
 
 ### Writing a filter prompt
 

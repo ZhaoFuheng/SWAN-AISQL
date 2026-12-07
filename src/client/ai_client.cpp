@@ -1135,6 +1135,10 @@ static constexpr idx_t CONN_POOL_MAX_IDLE = 64; // per URL; > concurrency + hedg
 static duckdb::unique_ptr<aisql_http::Client> NewConn(const string &url, const AIConfig &config) {
 	auto client = duckdb::make_uniq<aisql_http::Client>(url);
 	client->set_keep_alive(true); // pooled per endpoint: a fresh handshake per call is ~a minute at suite scale
+	// A request leaves in two writes, its header and then its body. With the socket's default (Nagle) the second
+	// write waits until the receiver acknowledges the first one, and Linux holds that acknowledgement back for
+	// about 40 ms: 40 ms on every call. TCP_NODELAY sends each write at once.
+	client->set_tcp_nodelay(true);
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
 	if (url.rfind("https://", 0) == 0) {
 		// httplib verifies against the system store (macOS keychain / OpenSSL's default paths) unless a bundle is
@@ -2301,11 +2305,10 @@ static bool DoEmbedBatchRequest(const AIConfig &config, const vector<string> &in
 	if (ok) {
 		std::lock_guard<std::mutex> lock(UsageMutex());
 		auto &record = UsageRecord(query_index);
-		record.llm_calls += 1;
-		record.embed_calls += 1; // so chat calls == llm_calls - embed_calls (process-isolated count)
-		record.input_tokens += total_tokens;
+		// an embedding request is counted in its own columns only: llm_calls and the token columns are the chat
+		// model's (until 0.3.2 they held both, and every reader subtracted embed_calls to get the model's calls)
+		record.embed_calls += 1;
 		record.embed_tokens += total_tokens;
-		record.total_tokens += total_tokens;
 	}
 	return ok;
 }

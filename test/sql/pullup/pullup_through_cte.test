@@ -52,7 +52,7 @@ WHERE ai_filter('[p=60] pick? ' || p.pname);
 # the prod filter must see only join survivors (40 distinct l_pk), not all 200 products;
 # +3 for the ctx filter
 query I
-SELECT ((sum(llm_calls) - sum(embed_calls)) <= 45)::BOOLEAN FROM ai_usage();
+SELECT (sum(llm_calls) <= 45)::BOOLEAN FROM ai_usage();
 ----
 true
 

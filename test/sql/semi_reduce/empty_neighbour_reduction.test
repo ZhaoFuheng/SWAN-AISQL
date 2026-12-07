@@ -46,7 +46,7 @@ SELECT s.id FROM supplier s JOIN k ON k.id = s.id WHERE ai_filter('[p=60] ok? '|
 
 # COALESCE: with zero calls ai_usage() has no rows at all, so the sums are NULL, not 0
 query I
-SELECT COALESCE(sum(llm_calls)-sum(embed_calls), 0)::BIGINT FROM ai_usage();
+SELECT COALESCE(sum(llm_calls), 0)::BIGINT FROM ai_usage();
 ----
 0
 
@@ -92,6 +92,6 @@ WITH k AS (SELECT id FROM src WHERE id < 3)
 SELECT s.id FROM supplier s JOIN k ON k.id = s.id WHERE ai_filter('[p=60] ok? '||s.nm);
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 3

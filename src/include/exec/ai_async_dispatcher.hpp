@@ -19,6 +19,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace duckdb {
 
@@ -28,6 +29,8 @@ public:
 	struct Landed {
 		idx_t key;
 		Value value;
+		//! How long the unit ran on its worker: its response time, without the wait for a worker before it.
+		double seconds = 0.0;
 	};
 
 	explicit AIAsyncDispatcher(idx_t workers);
@@ -47,6 +50,11 @@ public:
 	void Reap(vector<Landed> &out);
 	//! Block until a result is ready to reap (or nothing is outstanding); returns the seconds waited.
 	double WaitAny();
+	//! The same, for `max_seconds` at most.
+	double WaitAny(double max_seconds);
+	//! The units a worker is running now, as (key, seconds since it picked the unit up). A unit still queued
+	//! is not listed: it has no response time yet.
+	void Running(vector<std::pair<idx_t, double>> &out);
 
 private:
 	void WorkerLoop();
@@ -57,6 +65,7 @@ private:
 	std::condition_variable work_cv;
 	std::condition_variable landed_cv;
 	std::deque<std::pair<idx_t, Work>> queue;
+	std::unordered_map<idx_t, std::chrono::steady_clock::time_point> started; //! running units: picked up when
 	vector<Landed> landed;
 	idx_t running = 0;
 	bool stop = false;

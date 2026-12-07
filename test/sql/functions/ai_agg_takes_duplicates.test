@@ -1,0 +1,112 @@
+# name: test/sql/functions/ai_agg_takes_duplicates.test
+# description: ai_agg aggregates the list it is given: an item that occurs twice is sent twice
+# group: [functions]
+
+#              (the list is a multiset; whether repeats matter is the instruction's business, and
+#              list(DISTINCT x) is how a query asks for each item once. No rewrite removes duplicates.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+# 30 notes of about 1,000 characters: 30,000 characters of items, which one request carries
+statement ok
+CREATE TABLE notes AS SELECT i AS id, i % 2 AS g, 'note ' || i || ': ' || repeat('lorem ipsum ', 82) AS body FROM range(30) r(i);
+
+# two copies of every note
+statement ok
+CREATE TABLE copies AS SELECT n.id, c AS copy FROM notes n, range(2) t(c);
+
+# each note once: one request
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+query I
+SELECT length(ai_agg(list(body), 'summarise the notes')) > 0 FROM notes;
+----
+true
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+1
+
+# each note twice (a join's fan-out): 60 items no longer fit one request, so they are summarised in two parts
+# and the parts combined. The second copy of a note is an item like the first.
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+query I
+SELECT length(ai_agg(list(n.body), 'summarise the notes')) > 0 FROM notes n JOIN copies c ON n.id = c.id;
+----
+true
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+3
+
+# the query that wants each note once says so
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+query I
+SELECT length(ai_agg(list(DISTINCT n.body), 'summarise the notes')) > 0 FROM notes n JOIN copies c ON n.id = c.id;
+----
+true
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+1
+
+# with every optimisation off the fan-out is sent just the same
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+query I
+SELECT length(ai_agg(list(n.body), 'summarise the notes')) > 0 FROM notes n JOIN copies c ON n.id = c.id;
+----
+true
+
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+3
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+# per group: every group's list keeps its own repeats (15 notes, two copies each)
+query II
+SELECT g, list_count(l) FROM (SELECT n.g, list(n.body) AS l FROM notes n JOIN copies c ON n.id = c.id GROUP BY n.g) ORDER BY g;
+----
+0	30
+1	30
+
+statement ok
+SELECT ai_local_cache_clear();
+SELECT ai_usage_reset();
+
+query II
+SELECT n.g, length(ai_agg(list(n.body), 'summarise the notes')) > 0 FROM notes n JOIN copies c ON n.id = c.id GROUP BY n.g ORDER BY n.g;
+----
+0	true
+1	true
+
+# two groups of 30 items (30,000 characters each): one request per group
+query I
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
+----
+2
+
+statement ok
+CALL ai_mock_stop();

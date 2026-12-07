@@ -40,7 +40,7 @@ SELECT count(*) AS n FROM grp WHERE grp.height > (SELECT avg(g2.height) FROM grp
 # one predicate per player, one answer per player the predicate keeps (about 90 of 300): the second branch
 # reads the first one's answers. Lifted, the answer was asked for all 300 (600 calls).
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT <= 450 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 450 FROM ai_usage();
 ----
 true
 
@@ -76,7 +76,7 @@ WHERE q.c = 'yes';
 44
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT <= 400 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 400 FROM ai_usage();
 ----
 true
 
@@ -97,7 +97,7 @@ JOIN team t ON t.id = q.id;
 3	26
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT <= 58 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 58 FROM ai_usage();
 ----
 true
 
@@ -132,7 +132,7 @@ SELECT count(*) FROM (SELECT t.id, ai_agg(t.tags, 'summarize the tags') AS s FRO
 86
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT <= 400 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 400 FROM ai_usage();
 ----
 true
 
@@ -162,6 +162,6 @@ SELECT max(length(q.s)), count(*) FROM (SELECT t.id, ai_agg(t.tags, 'summarize t
 1	26
 
 query I
-SELECT (sum(llm_calls)-sum(embed_calls))::BIGINT <= 58 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT <= 58 FROM ai_usage();
 ----
 true

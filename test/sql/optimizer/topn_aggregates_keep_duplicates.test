@@ -1,0 +1,190 @@
+# name: test/sql/optimizer/topn_aggregates_keep_duplicates.test
+# description: max(x, n), min(x, n) and arg_max(x, y, n) return the n extreme rows, copies included: no rule may drop a copy
+# group: [optimizer]
+
+#              (max(x) is the same over a set of rows and over the rows with their duplicates, and three rules use
+#              that: a join whose other side only multiplies rows becomes a SEMI join, a semantic join stops at a
+#              member's first match, a factor graph emits each tuple once. max(x, n) is another function under the
+#              same name: it returns the n largest values, and when the largest occurs three times, three times.
+#              These rules took it for max(x) and returned [7, 6, 5] where the query asks for [7, 7, 7].)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# a: 10 distinct rows, three copies each; c: 20 distinct rows, two copies each; e: 21 rows, three per key
+statement ok
+CREATE TABLE a AS SELECT (i % 10) AS k, (i % 10) % 2 AS g, 'item ' || (i % 10) AS x, ((i % 10) * 0.25)::DOUBLE AS v,
+       ((i % 10) * 1.5)::DECIMAL(9,2) AS price, ((i % 10) * 1000000007)::HUGEINT AS big,
+       ((i % 10) + 18446744073709551000)::UBIGINT AS ub, ((i % 10) - 4)::SMALLINT AS sm, (i % 10) % 3 = 0 AS b,
+       TIMESTAMP '2024-01-01 00:00:00' + to_hours(i % 10) AS ts, to_days(i % 10) AS iv,
+       ((i % 10) * 1.000001)::DECIMAL(38,6) AS d38 FROM range(30) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT 'note ' || (i % 20) AS y, CASE WHEN (i % 20) % 4 = 0 THEN NULL ELSE (i % 20) END AS w,
+       ((i % 20) * 0.5)::DOUBLE AS d, (i % 20) % 3 AS h FROM range(40) r(i);
+
+statement ok
+CREATE TABLE e AS SELECT (i % 7) AS bid, i AS q FROM range(21) r(i);
+
+# ---- a semantic join, the aggregate reading one side: no existential side, every copy emitted
+query II
+EXPLAIN SELECT max(c.w, 3), min(c.w, 2) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*Existential Side.*
+
+query II
+EXPLAIN SELECT max(c.w, 3), min(c.w, 2) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<!REGEX>:(?s).*one row per distinct tuple.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II nosort sem0
+SELECT max(c.w, 3), min(c.w, 2) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II nosort sem0
+SELECT max(c.w, 3), min(c.w, 2) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+
+# ---- grouped by the other side
+query II
+EXPLAIN SELECT a.g, max(c.w, 3) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<!REGEX>:(?s).*Existential Side.*
+
+query II
+EXPLAIN SELECT a.g, max(c.w, 3) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<!REGEX>:(?s).*one row per distinct tuple.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II rowsort sem1
+SELECT a.g, max(c.w, 3) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II rowsort sem1
+SELECT a.g, max(c.w, 3) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+# ---- arg_max with a count
+query II
+EXPLAIN SELECT c.h, arg_max(a.x, a.k, 2), arg_min(a.x, a.k, 4) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY c.h;
+----
+physical_plan	<!REGEX>:(?s).*Existential Side.*
+
+query II
+EXPLAIN SELECT c.h, arg_max(a.x, a.k, 2), arg_min(a.x, a.k, 4) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY c.h;
+----
+physical_plan	<!REGEX>:(?s).*one row per distinct tuple.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort sem2
+SELECT c.h, arg_max(a.x, a.k, 2), arg_min(a.x, a.k, 4) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY c.h;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort sem2
+SELECT c.h, arg_max(a.x, a.k, 2), arg_min(a.x, a.k, 4) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY c.h;
+----
+
+# ---- beside a count
+query II
+EXPLAIN SELECT a.g, count(*), min(a.k, 2), max(c.d) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<!REGEX>:(?s).*Existential Side.*
+
+query II
+EXPLAIN SELECT a.g, count(*), min(a.k, 2), max(c.d) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+physical_plan	<!REGEX>:(?s).*one row per distinct tuple.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query IIII rowsort sem3
+SELECT a.g, count(*), min(a.k, 2), max(c.d) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query IIII rowsort sem3
+SELECT a.g, count(*), min(a.k, 2), max(c.d) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y) GROUP BY a.g;
+----
+
+# ---- a relational join whose other side only multiplies rows: it stays an INNER join for max(x, n)
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query III rowsort rel0
+SELECT a.g, max(a.k, 4), min(a.k, 3) FROM a JOIN c ON a.g = c.h WHERE ai_filter('[p=70] keep a? ' || a.x) GROUP BY a.g;
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query III rowsort rel0
+SELECT a.g, max(a.k, 4), min(a.k, 3) FROM a JOIN c ON a.g = c.h WHERE ai_filter('[p=70] keep a? ' || a.x) GROUP BY a.g;
+----
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II nosort rel1
+SELECT max(a.k, 5), arg_max(a.x, a.k, 3) FROM a JOIN e ON e.bid = a.k WHERE ai_filter('[p=70] keep a? ' || a.x);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II nosort rel1
+SELECT max(a.k, 5), arg_max(a.x, a.k, 3) FROM a JOIN e ON e.bid = a.k WHERE ai_filter('[p=70] keep a? ' || a.x);
+----
+
+# the values come back with their copies: the largest key of group 0 passes, and it is joined to several rows
+query I
+SELECT list_distinct(m) <> m FROM (SELECT max(a.k, 4) AS m FROM a JOIN c ON a.g = c.h WHERE ai_filter('[p=100] all a? ' || a.x));
+----
+true
+
+# ---- max(x) itself still takes the short way: one argument, one extreme value
+query II
+EXPLAIN SELECT max(c.w) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+physical_plan	<REGEX>:(?s).*Existential Side.*
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+query II nosort plain_max
+SELECT max(c.w), min(c.d) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+query II nosort plain_max
+SELECT max(c.w), min(c.d) FROM a, c WHERE ai_filter('[p=50] w match? ' || a.x || ' / ' || c.y);
+----
+
+statement ok
+CALL ai_mock_stop();

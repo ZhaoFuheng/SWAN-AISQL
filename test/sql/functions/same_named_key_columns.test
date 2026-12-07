@@ -1,0 +1,133 @@
+# name: test/sql/functions/same_named_key_columns.test
+# description: A prompt that reads two columns of one name (a.t and b.t, a self-join's r1.t and r2.t) survives a plan copy
+# group: [functions]
+
+#              (the bind appends one hidden argument per column the prompt reads, each under its column's name.
+#              DuckDB binds a function again when it copies a plan, as it does for a CTE that is read twice (the
+#              body is inlined once per reference), and takes the names of a function's trailing arguments for
+#              argument names when it does. Two key columns of one name were then two arguments named alike, and
+#              the copy failed: a query whose CTE is read twice ended with "Serialization Error: ... Duplicate
+#              named argument" in every mode, the optimizer stack off included. Now a repeated name gets a
+#              number: t, t_2.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS k, (i % 3)::INTEGER AS g, 'a ' || i AS t FROM range(8) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT i::INTEGER AS k, (i % 2)::INTEGER AS g, 'b ' || i AS t FROM range(6) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT i::INTEGER AS k, 'c ' || i AS t FROM range(5) r(i);
+
+# ---- references: each CTE body read once, where nothing has to be copied
+statement ok
+CREATE TABLE once_pair AS SELECT a.k AS k, b.t AS bt FROM a JOIN b ON ai_filter('[p=50] m? ' || a.t || ' / ' || b.t);
+
+statement ok
+CREATE TABLE once_self AS SELECT r1.k AS k1, r2.k AS k2 FROM a r1, a r2 WHERE r1.k < r2.k AND ai_filter('[p=50] alike? ' || r1.t || ' / ' || r2.t);
+
+statement ok
+CREATE TABLE once_three AS SELECT a.k AS k, c.k AS ck FROM a, b, c WHERE ai_filter('[p=30] all? ' || a.t || ' / ' || b.t || ' / ' || c.t);
+
+statement ok
+CREATE TABLE once_classify AS SELECT a.k AS k, ai_classify('[p=100] kind ' || a.t || ' / ' || b.t, ['u', 'v']) AS s FROM a JOIN b ON a.g = b.g;
+
+statement ok
+CREATE TABLE once_complete AS SELECT a.k AS k, ai_complete('[p=100] say ' || a.t || ' / ' || b.t) AS s FROM a JOIN b ON a.g = b.g;
+
+statement ok
+CREATE TABLE once_score AS SELECT a.k AS k, ai_score(a.t || ' / ' || b.t, 'quality') AS s FROM a JOIN b ON a.g = b.g;
+
+query IIIIII
+SELECT (SELECT count(*) FROM once_pair), (SELECT count(*) FROM once_self), (SELECT count(*) FROM once_three),
+       (SELECT count(*) FROM once_classify x JOIN once_classify y ON x.k = y.k AND x.s = y.s),
+       (SELECT count(*) FROM once_complete x JOIN once_complete y ON x.k = y.k AND x.s = y.s),
+       (SELECT count(*) FROM once_score x JOIN once_score y ON x.k = y.k AND x.s = y.s);
+----
+27	15	72	34	54	18
+
+# ---- the CTE read twice: the body is copied per reference
+foreach stack on off
+
+statement ok
+SET ai_pullup = (CASE WHEN '{stack}' = 'on' THEN true ELSE false END);
+
+statement ok
+SET ai_semi_reduce = (CASE WHEN '{stack}' = 'on' THEN true ELSE false END);
+
+statement ok
+SET ai_reorder = (CASE WHEN '{stack}' = 'on' THEN true ELSE false END);
+
+statement ok
+SET ai_factorize = (CASE WHEN '{stack}' = 'on' THEN 'all' ELSE 'off' END);
+
+statement ok
+SET ai_join_factorize = (CASE WHEN '{stack}' = 'on' THEN 'factor' ELSE 'off' END);
+
+# a join condition on a.t and b.t
+query II
+WITH q AS (SELECT a.k AS k, b.t AS bt FROM a JOIN b ON ai_filter('[p=50] m? ' || a.t || ' / ' || b.t))
+SELECT count(*) = (SELECT count(*) FROM once_pair x JOIN once_pair y ON x.k = y.k), count(DISTINCT q1.bt) = (SELECT count(DISTINCT bt) FROM once_pair)
+FROM q q1 JOIN q q2 ON q1.k = q2.k;
+----
+true	true
+
+# a self-join: the same column of the same table twice
+query I
+WITH q AS (SELECT r1.k AS k1, r2.k AS k2 FROM a r1, a r2 WHERE r1.k < r2.k AND ai_filter('[p=50] alike? ' || r1.t || ' / ' || r2.t))
+SELECT count(*) = (SELECT count(*) FROM once_self x JOIN once_self y ON x.k2 = y.k1) FROM q x JOIN q y ON x.k2 = y.k1;
+----
+true
+
+# three columns of one name
+query I
+WITH q AS (SELECT a.k AS k, c.k AS ck FROM a, b, c WHERE ai_filter('[p=30] all? ' || a.t || ' / ' || b.t || ' / ' || c.t))
+SELECT count(*) = (SELECT count(*) FROM once_three x JOIN once_three y ON x.k = y.ck) FROM q x JOIN q y ON x.k = y.ck;
+----
+true
+
+# the other functions: a classification, a completion and a score over two columns of one name
+query I
+WITH q AS (SELECT a.k AS k, ai_classify('[p=100] kind ' || a.t || ' / ' || b.t, ['u', 'v']) AS s FROM a JOIN b ON a.g = b.g)
+SELECT count(*) = (SELECT count(*) FROM once_classify u JOIN once_classify v ON u.k = v.k AND u.s = v.s) FROM q x JOIN q y ON x.k = y.k AND x.s = y.s;
+----
+true
+
+query I
+WITH q AS (SELECT a.k AS k, ai_complete('[p=100] say ' || a.t || ' / ' || b.t) AS s FROM a JOIN b ON a.g = b.g)
+SELECT count(*) = (SELECT count(*) FROM once_complete u JOIN once_complete v ON u.k = v.k AND u.s = v.s) FROM q x JOIN q y ON x.k = y.k AND x.s = y.s;
+----
+true
+
+query I
+WITH q AS (SELECT a.k AS k, ai_score(a.t || ' / ' || b.t, 'quality') AS s FROM a JOIN b ON a.g = b.g)
+SELECT count(*) = (SELECT count(*) FROM once_score u JOIN once_score v ON u.k = v.k AND u.s = v.s) FROM q x JOIN q y ON x.k = y.k AND x.s = y.s;
+----
+true
+
+endloop
+
+statement ok
+RESET ai_pullup; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_factorize; RESET ai_join_factorize;
+
+# ---- the second key column carries a name of its own; columns of different names keep theirs
+query II
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.g = b.g WHERE ai_complete('[p=100] say ' || a.t || ' / ' || b.t) = 'ok';
+----
+physical_plan	<REGEX>:(?s).*ai_complete\(.*, t, t_2\).*
+
+query II
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.g = b.g WHERE ai_complete('[p=100] say ' || a.t || ' / ' || b.k::VARCHAR) = 'ok';
+----
+physical_plan	<REGEX>:(?s).*ai_complete\(.*, t, k\).*
+
+statement ok
+CALL ai_mock_stop();

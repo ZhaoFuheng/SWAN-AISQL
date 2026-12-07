@@ -1,0 +1,85 @@
+# name: test/sql/region/positional_maps_below_two_joins.test
+# description: A region added below two joins leaves the filter above them with the right columns
+# group: [region]
+
+#              (FILTER, ORDER BY and joins select their output columns by position. A region appends its result
+#              to its input's columns, which moves the positions of everything after it, so the region pass saves
+#              every such map with its input's columns and corrects it by column identity afterwards. It did so
+#              parent first. With a region below the lower of two joins, the filter above the upper join was
+#              corrected against that join's output while the join's own map still held the old positions: the
+#              filter took one column twice and lost another, and the query failed with "INTERNAL Error: Failed
+#              to bind column reference". Now a map is corrected after the maps below it.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+# a_big is large beside b and c, so the semi-join reducer reduces it by both (the joins then carry maps)
+statement ok
+CREATE TABLE a_big AS SELECT (i % 50)::INTEGER AS k, (i % 3)::INTEGER AS g, 'a ' || (i % 9) AS t FROM range(2500) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT i::INTEGER AS k, (i % 2)::INTEGER AS g, 'b ' || i AS t FROM range(40) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT i::INTEGER AS k, (i % 4)::INTEGER AS g, 'c ' || i AS t FROM range(48) r(i);
+
+# the region: the first operand of the OR on a_big, below the join with b and the join with c
+statement ok
+CREATE VIEW v_rows AS SELECT a.k, a.t, b.t AS t2, b.g AS g2
+FROM b JOIN a_big a ON ai_filter('[p=100] on? ' || b.t || ' / ' || a.t) JOIN c ON a.g = c.g
+WHERE (ai_filter('[p=100] o a? ' || a.t) OR a.k % 2 = 0) AND a.k = b.k;
+
+# with predicates that reject rows, and the columns of all three tables read above
+statement ok
+CREATE VIEW v_some AS SELECT a.k, a.t, b.t AS t2, b.g AS g2, c.t AS t3
+FROM b JOIN a_big a ON ai_filter('[p=50] on? ' || b.t || ' / ' || a.t) JOIN c ON a.g = c.g
+WHERE (ai_filter('[p=30] o a? ' || a.t) OR a.k % 2 = 0) AND a.k = b.k AND c.k < 5;
+
+statement ok
+CREATE VIEW v_count AS SELECT count(*) AS n, min(b.t) AS lo, max(a.t) AS hi
+FROM b JOIN a_big a ON ai_filter('[p=50] on? ' || b.t || ' / ' || a.t) JOIN c ON a.g = c.g
+WHERE (ai_filter('[p=30] o a? ' || a.t) OR a.k % 2 = 0) AND a.k = b.k;
+
+foreach shape v_rows v_some v_count
+
+statement ok
+SET ai_pullup=false; SET ai_factorize='off'; SET ai_semi_reduce=false; SET ai_reorder=false; SET ai_join_factorize='off';
+
+statement ok
+CREATE TABLE written_{shape} AS SELECT * FROM {shape};
+
+statement ok
+RESET ai_pullup; RESET ai_factorize; RESET ai_semi_reduce; RESET ai_reorder; RESET ai_join_factorize;
+
+foreach mode factor pushdown off
+
+statement ok
+SET ai_join_factorize='{mode}';
+
+statement ok
+CREATE TABLE {mode}_{shape} AS SELECT * FROM {shape};
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mode}_{shape} EXCEPT ALL SELECT * FROM written_{shape}) UNION ALL (SELECT * FROM written_{shape} EXCEPT ALL SELECT * FROM {mode}_{shape}));
+----
+0
+
+endloop
+
+statement ok
+RESET ai_join_factorize;
+
+endloop
+
+query III
+SELECT (SELECT count(*) FROM written_v_rows), (SELECT count(*) FROM written_v_some), (SELECT n FROM written_v_count);
+----
+24000	637	5640
+
+statement ok
+CALL ai_mock_stop();

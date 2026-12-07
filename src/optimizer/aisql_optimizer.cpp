@@ -36,6 +36,10 @@
 #include "duckdb/optimizer/column_lifetime_analyzer.hpp"
 #include "duckdb/optimizer/remove_unused_columns.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <functional>
 
 namespace duckdb {
 
@@ -93,19 +97,48 @@ static bool PlanHasAIFunction(LogicalOperator &op) {
 //! free because identical prompts dedup to local-cache hits (measured: an inlined AI CTE
 //! referenced twice made 0 extra calls, 442 hits), while NOT inlining costs LLM calls. So mark
 //! those CTEs NEVER-materialize and re-run DuckDB's inliner. Relational CTEs are untouched.
-static bool MarkAICTEsInline(LogicalOperator &op) {
+//! Does the plan's result depend on the order its rows happen to arrive in: a window function, a LIMIT (with or
+//! without ORDER BY: ties; this runs before the planner turns the two into a top-N), a sample? Two runs of such a
+//! plan need not agree row for row.
+static bool PlanDependsOnRowOrder(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_SAMPLE:
+		return true;
+	default:
+		break;
+	}
+	for (auto &child : op.children) {
+		if (PlanDependsOnRowOrder(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool MarkAICTEsInline(ClientContext &context, LogicalOperator &op) {
 	bool changed = false;
 	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
 		auto &cte = op.Cast<LogicalMaterializedCTE>();
 		// A body with nextval()/random() must run once: inlining would give each reference its own draw.
+		// So must a body whose rows are numbered or cut off in arrival order: each reference would number or cut
+		// its own copy. DuckDB decorrelates a subquery that reads the outer row through a predicate alone (WHERE
+		// EXISTS (... ai_filter(d.y, o.x))) by numbering the outer rows in a CTE of its own, row_number() over no
+		// order, and joining on that number; inlined, the outer plan ran once per reference, the two copies were
+		// rewritten differently (a reduction here, the other build side there), numbered the rows differently,
+		// and the query returned rows of other outer rows: 48 where the answer is 112.
+		// And a body with a scan that is not known to repeat (a pipe): the first reference's copy would read it to
+		// its end.
 		if (cte.materialize != CTEMaterialize::CTE_MATERIALIZE_NEVER && !op.children.empty() &&
-		    PlanHasAIFunction(*op.children[0]) && !AIPlanHasVolatileNonAI(*op.children[0])) {
+		    PlanHasAIFunction(*op.children[0]) && !AIPlanHasVolatileNonAI(*op.children[0]) &&
+		    !PlanDependsOnRowOrder(*op.children[0]) && AIPlanIsKnownToRepeat(context, *op.children[0])) {
 			cte.materialize = CTEMaterialize::CTE_MATERIALIZE_NEVER;
 			changed = true;
 		}
 	}
 	for (auto &child : op.children) {
-		if (MarkAICTEsInline(*child)) {
+		if (MarkAICTEsInline(context, *child)) {
 			changed = true;
 		}
 	}
@@ -137,10 +170,56 @@ static void AisqlPreOptimizePlan(OptimizerExtensionInput &input, unique_ptr<Logi
 		AIRewriteLateralUnnests(input.optimizer.binder, plan);
 	}
 	if (AIBoolSetting(input.optimizer.context, "ai_inline_ai_ctes", true)) {
-		MarkAICTEsInline(*plan); // DuckDB's cte_inlining (a built-in, runs next) performs the inlining
+		// DuckDB's cte_inlining (a built-in, runs next) performs the inlining
+		MarkAICTEsInline(input.optimizer.context, *plan);
 	} else {
 		AIReduceCTEsByDemand(input.optimizer.binder, plan);
 	}
+}
+
+//! Debugging aid (ai_debug_log containing 'bind'): after each stage, the first operator one of whose column
+//! references no input provides. A rewrite that leaves a stale positional map behind fails much later, in the
+//! physical planner, as "Failed to bind column reference" with no word about which pass did it; this names it.
+static bool DebugBindCheck(LogicalOperator &op, const char *stage) {
+	for (auto &child : op.children) {
+		if (!DebugBindCheck(*child, stage)) {
+			return false;
+		}
+	}
+	vector<ColumnBinding> available;
+	for (auto &child : op.children) {
+		for (auto &b : child->GetColumnBindings()) {
+			available.push_back(b);
+		}
+	}
+	if (op.children.empty()) {
+		return true;
+	}
+	bool ok = true;
+	std::function<void(const Expression &)> walk = [&](const Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &ref = e.Cast<BoundColumnRefExpression>();
+			if (ref.Depth() == 0 && std::find(available.begin(), available.end(), ref.Binding()) == available.end()) {
+				ok = false;
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &c) { walk(c); });
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *e) {
+		if (*e) {
+			walk(**e);
+		}
+	});
+	if (!ok) {
+		string have;
+		for (auto &b : available) {
+			have += b.ToString() + " ";
+		}
+		fprintf(stderr, "[bind] after %s: operator %s reads a column its inputs do not provide; inputs: %s\n%s\n",
+		        stage, op.GetName().c_str(), have.c_str(), op.ToString().c_str());
+	}
+	return ok;
 }
 
 static void AisqlOptimizePlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -148,18 +227,28 @@ static void AisqlOptimizePlan(OptimizerExtensionInput &input, unique_ptr<Logical
 		return;
 	}
 	auto &optimizer = input.optimizer;
+	const bool dbg = AIConfig::Get().debug_log.find("bind") != string::npos;
+	if (dbg) {
+		DebugBindCheck(*plan, "built-ins");
+	}
 
 	// ORDER BY ... LIMIT over a SELECT list with AI calls: keep the k rows first, then call the LLM for them only.
 	// First, so every later pass sees the AI projection above a k-row input.
 	{
 		AITopNPushdown ai_topn_pushdown(optimizer);
 		plan = ai_topn_pushdown.Optimize(std::move(plan));
+		if (dbg) {
+			DebugBindCheck(*plan, "topn");
+		}
 	}
 
 	// Yannakakis semi-join reduction: strip dangling tuples relationally before any AI evaluation.
 	{
 		SemiJoinReducer semi_join_reducer(optimizer);
 		plan = semi_join_reducer.Optimize(std::move(plan));
+		if (dbg) {
+			DebugBindCheck(*plan, "reducer");
+		}
 	}
 
 	// Semantic filter pull-up: lift multi-table AI filters above the (reduced) join cluster,
@@ -167,6 +256,9 @@ static void AisqlOptimizePlan(OptimizerExtensionInput &input, unique_ptr<Logical
 	{
 		SemanticFilterPullup semantic_pullup(optimizer);
 		plan = semantic_pullup.Optimize(std::move(plan));
+		if (dbg) {
+			DebugBindCheck(*plan, "pullup");
+		}
 	}
 
 	// Cleanup re-run of built-in passes: the reducer/pullup ran after DuckDB's column pruning, so
@@ -174,10 +266,19 @@ static void AisqlOptimizePlan(OptimizerExtensionInput &input, unique_ptr<Logical
 	{
 		RemoveUnusedColumns unused(optimizer);
 		unused.VisitOperator(plan);
+		if (dbg) {
+			DebugBindCheck(*plan, "cleanup: remove unused columns");
+		}
 		ColumnLifetimeAnalyzer column_lifetime(optimizer, *plan, true);
 		column_lifetime.VisitOperator(*plan);
+		if (dbg) {
+			DebugBindCheck(*plan, "cleanup: column lifetime");
+		}
 		BuildProbeSideOptimizer build_probe_side(optimizer.context, *plan);
 		build_probe_side.VisitOperator(*plan);
+		if (dbg) {
+			DebugBindCheck(*plan, "cleanup");
+		}
 	}
 
 	// Per-row AI-predicate reordering: fold a boolean tree of >=2 AI calls into one
@@ -185,6 +286,9 @@ static void AisqlOptimizePlan(OptimizerExtensionInput &input, unique_ptr<Logical
 	{
 		AIPredicateRewrite ai_predicate_rewrite(optimizer);
 		plan = ai_predicate_rewrite.Optimize(std::move(plan));
+		if (dbg) {
+			DebugBindCheck(*plan, "fold");
+		}
 	}
 
 	// AI Region placement (ai_factorize: off/filters/all): fold AI calls into factorized
@@ -192,6 +296,9 @@ static void AisqlOptimizePlan(OptimizerExtensionInput &input, unique_ptr<Logical
 	{
 		AIRegionRewrite ai_region_rewrite(optimizer);
 		plan = ai_region_rewrite.Optimize(std::move(plan));
+		if (dbg) {
+			DebugBindCheck(*plan, "region");
+		}
 	}
 
 	// AI join factorization (ai_join_factorize): push the region below the join onto the
@@ -200,6 +307,9 @@ static void AisqlOptimizePlan(OptimizerExtensionInput &input, unique_ptr<Logical
 	{
 		AIJoinRewrite ai_join_rewrite(optimizer);
 		plan = ai_join_rewrite.Optimize(std::move(plan));
+		if (dbg) {
+			DebugBindCheck(*plan, "join");
+		}
 	}
 
 	// LIMIT push-down into AI evaluation: stop calling once k rows pass. Last, after the nodes
@@ -207,6 +317,9 @@ static void AisqlOptimizePlan(OptimizerExtensionInput &input, unique_ptr<Logical
 	{
 		AILimitPushdown ai_limit_pushdown(optimizer);
 		plan = ai_limit_pushdown.Optimize(std::move(plan));
+		if (dbg) {
+			DebugBindCheck(*plan, "limit");
+		}
 	}
 }
 

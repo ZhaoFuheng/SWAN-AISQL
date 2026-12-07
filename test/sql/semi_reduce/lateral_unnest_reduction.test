@@ -37,7 +37,7 @@ SELECT tok.id, tok.cat FROM tok JOIN s ON s.id = tok.id JOIN hot ON hot.id = tok
 # one call per business the neighbour keeps that has a category to emit (the pull-up lifts the predicate
 # above the UNNEST, so a NULL or empty list is never asked)
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 16
 
@@ -56,7 +56,7 @@ SELECT tok.id, tok.cat FROM tok JOIN s ON s.id = tok.id JOIN hot ON hot.id = tok
 
 # without the rewrite the copy on the dedup side asks about all 100
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 100
 
@@ -90,7 +90,7 @@ WITH s AS (SELECT id, cats FROM biz WHERE ai_filter('[p=60] open late? '||id)),
 SELECT tok.id, tok.v FROM tok JOIN s USING (id) JOIN hot USING (id);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT < 100 FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT < 100 FROM ai_usage();
 ----
 true
 
@@ -185,7 +185,7 @@ WITH s AS (SELECT id, cats FROM biz WHERE ai_filter('[p=60] open late? '||id)),
 SELECT tok.id, tok.v FROM tok JOIN s USING (id) JOIN hot USING (id);
 
 query I
-SELECT (sum(llm_calls) - sum(embed_calls))::BIGINT FROM ai_usage();
+SELECT sum(llm_calls)::BIGINT FROM ai_usage();
 ----
 100
 
