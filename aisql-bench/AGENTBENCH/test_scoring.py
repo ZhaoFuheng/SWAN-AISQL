@@ -40,7 +40,7 @@ class Bench:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = os.path.join(self.tmp.name, "aisql-bench", "AGENTBENCH")
         os.makedirs(os.path.join(self.root, "plop_gt_queries"))
-        for f in ("sema_common.py", "swanbench_meter.py"):
+        for f in ("sema_common.py", "swanbench_meter.py", "timing.py"):
             shutil.copy(os.path.join(os.path.dirname(HERE), f), os.path.dirname(self.root))
         for f in ("score_agentbench.py", "eval_agentbench.py", "report_three_way.py"):
             shutil.copy(os.path.join(HERE, f), self.root)

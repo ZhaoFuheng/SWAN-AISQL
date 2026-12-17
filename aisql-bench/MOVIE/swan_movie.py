@@ -7,7 +7,8 @@ engine-vs-engine:  sem_filter -> ai_filter,  sem_join -> join + ai_filter,  sem_
 sem_map 1-5 scoring -> ai_score(input, criteria, 1, 5).
 
 Concurrent by default (all queries at once, duckdb -readonly, cache-replay friendly); --serial for
-one-at-a-time with per-query fresh-call attribution.
+one-at-a-time with per-query fresh-call attribution. A query's latency is the shell's own timer over the
+query statement, from the opened database to the written result (../timing.py).
 
   run (from aisql-bench/MOVIE):  python3 swan_movie.py [--serial] [q1 q2 ...]
   env: AI_PROXY_URL (:4001), AI_MODEL (gpt-5.6-luna), AI_MAX_CONCURRENCY (20); optimizer flags at defaults.
@@ -22,6 +23,8 @@ import urllib.request
 from movie_common import gt, metric_fields, metric_tag, score
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
 # Provider keys come from the repo's .env (git-ignored; see .env.example): loaded here so the engine and
 # the proxy see OPENAI_API_KEY / TYPESAFE_API_KEY without exporting them by hand. Existing env wins.
 _ENV_FILE = os.path.join(HERE, "../../.env")
@@ -131,11 +134,14 @@ def run_sql(name, query):
     # extra SET statements for config A/Bs (e.g. SWAN_EXTRA_SET="SET ai_leaf_prior='mlp';")
     # .bail on: a rejected SET (or any failing statement) ends the shell with a nonzero exit instead of running
     # the query on default settings and reporting it as a success
-    script = ".bail on\n" + os.environ.get("SWAN_EXTRA_SET", "") + "\n" + (".mode json\n.once %s\n%s\n.once %s\n"
+    # the shell's timer is on for the query alone: after the settings, before the usage statement (.timer on comes
+    # before the query's .once, which a dot command after it would undo)
+    script = ".bail on\n" + os.environ.get("SWAN_EXTRA_SET", "") + "\n" + (".mode json\n.timer on\n.once %s\n%s\n.timer off\n.once %s\n"
               "SELECT sum(llm_calls)::BIGINT AS llm_calls, sum(cache_hits)::BIGINT AS cache_hits, "
               "sum(total_tokens)::BIGINT AS total_tokens, sum(reasoning_tokens)::BIGINT AS reasoning_tokens, "
               "sum(cost_usd) AS cost_usd FROM ai_usage();\n" % (outf(name), query, usef(name)))
     p = subprocess.run([BIN, "-readonly", DB], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
+    seconds = timing.shell_seconds(p.stdout)  # None when the shell stopped before the query finished
     if p.returncode != 0:
         for f in (outf(name), usef(name)):
             try:
@@ -143,7 +149,7 @@ def run_sql(name, query):
             except OSError:
                 pass
         last = (p.stderr.strip().splitlines() or ["(no message)"])[-1]
-        return [], {}, p.stderr.rstrip() + f"\nduckdb exited with code {p.returncode}: {last}"
+        return [], {}, p.stderr.rstrip() + f"\nduckdb exited with code {p.returncode}: {last}", seconds
     try:
         rows = json.load(open(outf(name)))
     except Exception:
@@ -157,13 +163,13 @@ def run_sql(name, query):
             os.remove(f)
         except OSError:
             pass
-    return rows, usage, p.stderr
+    return rows, usage, p.stderr, seconds
 
 
 def run_one(name, stamp):
     t0 = time.time()
-    rows, usage, err_txt = run_sql(name, SQL[name])
-    dt = time.time() - t0
+    rows, usage, err_txt, seconds = run_sql(name, SQL[name])
+    dt = seconds if seconds is not None else time.time() - t0  # no timer line: the wall time of the whole shell
     out = [tuple(str(v) for v in r.values()) for r in rows]
     err = None
     if not rows and err_txt.strip():

@@ -2,10 +2,10 @@
  "model": "gpt-5.6-luna",
  "mode": "costmodel",
  "concurrency": "20",
- "updated": "2026-11-20 13:07:42 MST",
+ "updated": "2026-12-12 20:32:33 MST",
  "per_query": {
   "q1": {
-   "latency_s": 12.8,
+   "latency_s": 12.3,
    "llm_calls_fresh": 0,
    "llm_calls": 159,
    "cache_hits": null,
@@ -19,10 +19,10 @@
    "recall": 1.0,
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-11-20 13:07:42 MST"
+   "ran_at": "2026-12-12 20:32:33 MST"
   },
   "q2": {
-   "latency_s": 14.2,
+   "latency_s": 14.1,
    "llm_calls_fresh": 0,
    "llm_calls": 119,
    "cache_hits": null,
@@ -36,50 +36,50 @@
    "recall": 0.8,
    "quality": 0.8,
    "error": null,
-   "ran_at": "2026-11-20 13:07:42 MST"
+   "ran_at": "2026-12-12 20:32:33 MST"
   },
   "q5": {
-   "latency_s": 12.5,
+   "latency_s": 25.5,
    "llm_calls_fresh": 0,
-   "llm_calls": 162,
+   "llm_calls": 161,
    "cache_hits": null,
-   "tokens": 28363,
+   "tokens": 29414,
    "reasoning_tokens": null,
-   "cost_usd": 0.01989,
+   "cost_usd": 0.01787,
    "cost_is_estimate": true,
    "n_out": 10,
    "n_gold": 32288,
+   "precision": 0.6,
+   "recall": 0.6,
+   "quality": 0.6,
+   "error": null,
+   "ran_at": "2026-12-12 20:32:33 MST"
+  },
+  "q6": {
+   "latency_s": 13.8,
+   "llm_calls_fresh": 0,
+   "llm_calls": 151,
+   "cache_hits": null,
+   "tokens": 24468,
+   "reasoning_tokens": null,
+   "cost_usd": 0.01258,
+   "cost_is_estimate": true,
+   "n_out": 10,
+   "n_gold": 32736,
    "precision": 0.7,
    "recall": 0.7,
    "quality": 0.7,
    "error": null,
-   "ran_at": "2026-11-20 13:07:42 MST"
-  },
-  "q6": {
-   "latency_s": 17.0,
-   "llm_calls_fresh": 0,
-   "llm_calls": 155,
-   "cache_hits": null,
-   "tokens": 26402,
-   "reasoning_tokens": null,
-   "cost_usd": 0.01646,
-   "cost_is_estimate": true,
-   "n_out": 10,
-   "n_gold": 32736,
-   "precision": 0.5,
-   "recall": 0.5,
-   "quality": 0.5,
-   "error": null,
-   "ran_at": "2026-11-20 13:07:42 MST"
+   "ran_at": "2026-12-12 20:32:33 MST"
   }
  },
  "total": {
   "n_queries": 4,
-  "latency_s": 56.5,
-  "cost_usd": 0.0436,
+  "latency_s": 65.7,
+  "cost_usd": 0.0377,
   "cost_is_estimate": true,
-  "tokens": 73946,
-  "llm_calls": 595,
-  "macro_quality": 0.75
+  "tokens": 73063,
+  "llm_calls": 590,
+  "macro_quality": 0.775
  }
 }

@@ -36,11 +36,20 @@ rules for recording a new run:
 | MMQA | translated from SemBench's BigQuery dialect (`AI.IF` → `ai_filter`, `AI.GENERATE` → `ai_complete`; `swan_mmqa.py`); q6 adds one sentence pinning the answer to the listed destinations, without which the model answers from what it knows about the airline | **written by us** — SemBench MMQA ships no LOTUS runner; `lotus_mmqa.py` mirrors the same table/prompt mapping as the SWAN queries so the comparison is engine-vs-engine (q2a, q2b, q6 and q7 carried their own wording until 2026-11-23) | SemBench's `ground_truth/` |
 | agent_bench (PLOP) | translated from PLOP's queries (`AGENTBENCH/plop_queries/`, `translate_to_swan.py`), which ship in the authors' public fork [Morrila](https://github.com/DMoRanSky/Morrila); PLOP runs from that fork (`PLOP_FORK.md`) and its side is the committed `results/plop*`. Q29/Q30 have LIMITs inside CTEs with no ORDER BY, so every system's copy orders them by key | **written by us** (`AGENTBENCH/lotus_queries/QN.py`; PLOP is the compared system here, LOTUS is a third reference) | PLOP's un-rewritten execution of the LIMIT-free queries (`plop_gt_queries/`, `results/plop_gt/`) |
 
-PLOP and BlendSQL: on MOVIE, `MOVIE/plop_queries/qN.sql` and `MOVIE/blendsql_queries/qN.sql` carry the same
-prompt text as the SWAN queries in each system's own dialect (PLOP appends its answer-format suffix, BlendSQL
-its `LLMMap` frame); on agent_bench, `AGENTBENCH/blendsql_queries/QN.sql` is the mechanical translation of
-the SWAN queries (`translate_to_blendsql.py`). Neither supports images, so ECOMM and MMQA are not run for
-them. Running the PLOP fork: `PLOP_FORK.md`.
+PLOP: on MOVIE, `MOVIE/plop_queries/qN.sql` carries the same prompt text as the SWAN queries in PLOP's dialect
+(PLOP appends its answer-format suffix). PLOP takes no images, so ECOMM and MMQA are not run for it. Running the
+PLOP fork: `PLOP_FORK.md`.
+
+BlendSQL: on MOVIE, ECOMM and MMQA it runs its authors' own SemBench queries
+(`<SUITE>/blendsql_queries/QN.sql`, from
+[CapitalOne-Research/play-by-the-type-rules](https://github.com/CapitalOne-Research/play-by-the-type-rules);
+each folder's `SOURCE.md` gives the commit; the files are unmodified but ECOMM's Q12 and Q14, where the columns
+passed to the model carry their table's name, which BlendSQL 0.1.30 needs), on this repository's copies of the
+data, with the same model, proxy and number of requests in flight as every other system (`blendsql_common.py`).
+Its prompts are sent as it writes them; its `LLMMap` prompt carries one built-in example. An image reaches
+BlendSQL as the image file's path in a column its `LLMMap` reads. On agent_bench,
+`AGENTBENCH/blendsql_queries/QN.sql` is the mechanical translation of the SWAN queries
+(`translate_to_blendsql.py`).
 
 Sema: its repository ships no SemBench queries, so `MOVIE/sema_queries/qN.sql` carry the SWAN queries' prompt
 text in its `s'...'` dialect; on agent_bench, `AGENTBENCH/sema_queries/QN.sql` is the mechanical translation of
@@ -56,6 +65,7 @@ filter, join on the description, best image per product), run by `palimpzest_<su
 settings and the Abacus optimizer's pareto plan search (SemBench ran 0.8.2 with it off; we run 1.5.3, the
 current release); Palimpzest's sample-based cost estimation runs only with a validator or training set,
 which the suites do not supply, so its default cost model decides and no sampling calls are made.
+Palimpzest's prompts are sent as it writes them; each of its system prompts ends with a built-in worked example.
 Calls and tokens are the proxy's counter deltas while a query runs (one suite at a time, nothing else on the
 proxy); cost is computed from those tokens at list price.
 
@@ -151,8 +161,8 @@ replays LOTUS's recorded latency too; $14.45 recorded; needs `../setup_lotus.sh`
 ../.venv-lotus/bin/python lotus_movie.py q1 q7   # a subset
 ```
 
-PLOP and BlendSQL on the same ten queries (`plop_queries/`, `blendsql_queries/`), scored the same way; neither
-supports images, so ECOMM and MMQA are not run for them:
+PLOP on the same ten queries (`plop_queries/`), and BlendSQL on its authors' ten (`blendsql_queries/`), scored
+the same way:
 
 ```sh
 python3 plop_movie.py                       # PLOP_BIN = the Morrila fork's shell, default ../../../Morrila/build/release/duckdb (PLOP_FORK.md)
@@ -194,14 +204,16 @@ notes.
 **ECOMM and MMQA** (the image suites: ECOMM sf500, 14 queries over fashion product listings with photos; MMQA
 sf200, 11 queries over tables that mix text and images; quality = macro F1 / count accuracy / ARI) run the same
 way (`ECOMM/swan_ecomm.py --serial`, `MMQA/swan_mmqa.py`, `compare.py ECOMM`), but most of their queries need
-the image assets, which are not in git (see above). PLOP and BlendSQL do not support images, so these suites
-compare SWAN with LOTUS on the full suite and with Palimpzest on SemBench's programs for it: Palimpzest runs
+the image assets, which are not in git (see above). BlendSQL runs its authors' queries for both suites
+(`ECOMM/blendsql_ecomm.py`, `MMQA/blendsql_mmqa.py`, with the interpreter that has blendsql). PLOP and Sema
+take no images, so these suites
+compare SWAN with LOTUS and BlendSQL on the full suite and with Palimpzest on SemBench's programs for it: Palimpzest runs
 SemBench's own programs for ECOMM q1–q13 and our program for q14 (SemBench wrote none; it mirrors the SWAN and
-LOTUS copies) and all of MMQA; its cost is computed from its tokens and its latency is the execution time it
-reports, without its interpreter's start-up. One SemBench program is changed: ECOMM q12 asked one generated
-text field for the whole JSON, which Palimpzest returned empty or as a parsed object for every product (0.0
-whatever the answers); ours generates the brand and the category in the same call and assembles the JSON from
-them and the product id, as the SWAN query does.
+LOTUS copies) and all of MMQA; its cost is computed from its tokens and its latency is measured inside its own
+interpreter, like every system's (see Latency in the protocol notes). One SemBench program is changed: ECOMM
+q12 asked one generated text field for the whole JSON, which Palimpzest returned empty or as a parsed object for
+every product (0.0 whatever the answers); ours generates the brand and the category in the same call and
+assembles the JSON from them and the product id, as the SWAN query does.
 
 **Hybrid bench (agent_bench Q1–Q30).** The 30 hybrid queries (relational plans with semantic operators over
 DataAgentBench and TPC-H data) are the benchmark introduced by the PLOP paper; the queries and data ship in the
@@ -216,7 +228,7 @@ cd aisql-bench/AGENTBENCH
 python3 swan_agentbench.py                     # SWAN Q1..Q30 (~12 min; a first run pays $0.30 to the provider)
 python3 swan_agentbench.py Q16 Q17             # a subset
 ../.venv-lotus/bin/python lotus_agentbench.py  # LOTUS Q1..Q30 (our translations, lotus_queries/; ~30 min replayed, $3 recorded)
-<python with blendsql> blendsql_agentbench.py  # BlendSQL Q1..Q30 (translate_to_blendsql.py; ~35 min, $3)
+<python with blendsql> blendsql_agentbench.py  # BlendSQL Q1..Q30 (translate_to_blendsql.py; ~35 min, $4)
 python3 palimpzest_agentbench.py               # Palimpzest Q1..Q30 (the LOTUS programs, operators served by Palimpzest; ../setup_palimpzest.sh first)
 python3 sema_agentbench.py                     # Sema Q1..Q30 (translate_to_sema.py; ../setup_sema.sh first; ~3.6 h replayed, $20 recorded)
 python3 eval_agentbench.py swan lotus plop blendsql palimpzest sema   # quality of each vs the LIMIT-free ground truth
@@ -238,13 +250,22 @@ repository. The 120 queries are also kept here under `SWAN2/`.
 ## Protocol notes behind the tables
 
 - **Every table.** A cell is the mean ± standard deviation of three full passes of one system over the suite
-  on one machine (a MacBook Air M5, 2026-11-29), replayed: the cache proxy answers each request from
+  on one machine (a MacBook Air M5, 2026-12-12; BlendSQL 2026-12-16), replayed: the cache proxy answers each request from
   `serve/.llm_cache.duckdb` after its recorded response time and has no provider behind it
   (`CACHE_UPSTREAM=http://127.0.0.1:9`), so a prompt that was never recorded fails instead of being asked.
   Quality, calls and cost come from the store alone; latency is the recorded response times plus the system's
   own work on that machine. Several systems replayed at once; LOTUS, PLOP and Palimpzest, which count their calls
   from the proxy's totals, each had a proxy of their own over a copy of the store. The three passes, per system
-  and suite, are in `replays_20261129.json`; no pass had a request the store could not answer.
+  and suite, are in `replays_20261212.json`, and the result files next to each runner are the first of them; no pass had a
+  request the store could not answer.
+- **Latency.** A query's latency is the time the system takes to answer it once it has it, measured the same
+  way by every runner (`timing.py`). The clock starts when the system is handed the query, with its data already
+  loaded (tables created, files read into memory, databases opened or attached), its settings applied and its
+  engine or client built; it stops when the complete result has reached the runner. Starting a process or an
+  interpreter, imports, reading the query, loading data, the usage statements, reading the ground truth and
+  scoring are outside it. SWAN-AISQL, PLOP and Sema are timed by their shell's own timer, switched on for the
+  query statement alone; LOTUS, BlendSQL and Palimpzest by a wall clock inside their interpreter that starts
+  once their engine is built and their tables are loaded. A suite's latency is the sum over its queries.
 - **LOTUS** runs with its own response cache on, emptied before each query (`LOTUS_CACHE=0` turns it off); it
   served no request on any of the five benchmarks.
 - **Palimpzest** runs with three pins that keep its prompts identical from run to run, so they match the
@@ -259,9 +280,8 @@ repository. The 120 queries are also kept here under `SWAN2/`.
   `gpt-5.6-luna`. Its recorded TypeSafe answers replay from the store like any other call. Per query:
   `typesafe_comparison_20261120.md`.
 - **MOVIE.** Quality = the suite's macro F1 / count accuracy / Spearman. Palimpzest runs SemBench's own
-  Palimpzest programs under its Abacus optimizer; its latency is the execution time it reports per query,
-  without the start-up of its own interpreter. Four queries (q1, q2, q5, q6) end in a LIMIT with no ORDER BY.
-  BlendSQL, PLOP and Palimpzest return the first rows whose answers arrive, so their score on those queries
+  Palimpzest programs under its Abacus optimizer. Four queries (q1, q2, q5, q6) end in a LIMIT with no ORDER BY.
+  PLOP and Palimpzest return the first rows whose answers arrive, so their score on those queries
   changes from one replay to the next; the table gives its mean and standard deviation over the three replays
   (`python3 MOVIE/limit_draws.py` prints the range over earlier replays of those queries; `run N` records more).
   The other systems return the same rows every time.

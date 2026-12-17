@@ -1,14 +1,14 @@
 
-== 2026-11-22 04:28:38 MST ==
+== 2026-12-12 01:19:17 MST ==
 SWAN MOVIE gpt-5.6-luna via http://localhost:4001  concurrency=20  sf2000  serial  queries=['q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'q8', 'q9', 'q10']
-q1   lat=    3.6s calls=    35 fresh=    0 tok=     5810 $0.0028  n=5/1487  P=1.0 R=1.0 quality=1.0
+q1   lat=    2.0s calls=    20 fresh=    0 tok=     3301 $0.0015  n=5/1487  P=1.0 R=1.0 quality=1.0
 q2   lat=    7.4s calls=    89 fresh=    0 tok=    14357 $0.0069  n=5/14  P=1.0 R=1.0 quality=1.0
-q3   lat=    9.5s calls=   119 fresh=    0 tok=    19561 $0.0098  n=1/1  value=12.0 rel_err=0.1429 quality=0.857
+q3   lat=    9.4s calls=   119 fresh=    0 tok=    19561 $0.0098  n=1/1  value=12.0 rel_err=0.1429 quality=0.857
 q4   lat=    9.3s calls=   119 fresh=    0 tok=    19587 $0.0099  n=1/1  value=0.0833 rel_err=0.2857 quality=0.714
-q5   lat=    3.7s calls=    34 fresh=    0 tok=     7988 $0.0035  n=10/32288  P=0.9 R=0.9 quality=0.9
-q6   lat=    4.9s calls=    40 fresh=    0 tok=    10015 $0.0049  n=10/32736  P=0.8 R=0.8 quality=0.8
-q7   lat= 1333.0s calls= 16256 fresh=    0 tok=  4242957 $2.0159  n=33908/32736  P=0.723 R=0.829 quality=0.772
+q5   lat=    3.0s calls=    23 fresh=    0 tok=     5399 $0.0024  n=10/32288  P=0.9 R=0.9 quality=0.9
+q6   lat=    3.7s calls=    23 fresh=    0 tok=     5876 $0.0029  n=10/32736  P=0.8 R=0.8 quality=0.8
+q7   lat= 1331.6s calls= 16256 fresh=    0 tok=  4242957 $2.0159  n=33908/32736  P=0.723 R=0.829 quality=0.772
 q8   lat=    5.7s calls=   119 fresh=    0 tok=    17804 $0.0052  n=2/2  value=0.0 rel_err=0.0809 quality=0.919
 q9   lat=    8.3s calls=   128 fresh=    0 tok=    39348 $0.0122  n=256/256  P=0.79 R=0.629 quality=0.79
-q10  lat=  101.1s calls=  1864 fresh=    0 tok=   553616 $0.1767  n=105/116  P=0.426 R=0.3 quality=0.426
-TOTAL(10q)  latency=1486.5s  wall=1486.8s  cost=$2.2478  tokens=4931043  fresh=0  macro-quality=0.818
+q10  lat=  100.8s calls=  1864 fresh=    0 tok=   553616 $0.1767  n=105/116  P=0.426 R=0.3 quality=0.426
+TOTAL(10q)  latency=1481.2s  wall=1481.7s  cost=$2.2434  tokens=4921806  fresh=0  macro-quality=0.818

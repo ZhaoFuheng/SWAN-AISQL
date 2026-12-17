@@ -1,26 +1,13 @@
-PLOP MOVIE gpt-5.6-luna via http://localhost:4001  mode=costmodel  workers=20  sf2000  serial  queries=['q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'q8', 'q9', 'q10']
-q1   lat=   12.7s calls=   159 fresh=   29 tok=    11136 ~$0.0042  n=5/1487  P=1.0 R=1.0 quality=1.0
-q2   lat=   14.2s calls=   119 fresh=    0 tok=     8045 ~$0.0031  n=5/14  P=0.8 R=0.8 quality=0.8
-q3   lat=   15.3s calls=   119 fresh=    0 tok=     7689 ~$0.0030  n=1/1  value=8.0 rel_err=0.4286 quality=0.571
-q4   lat=   14.2s calls=   119 fresh=    0 tok=     7695 ~$0.0030  n=1/1  value=0.0667 rel_err=0.4286 quality=0.571
-q5   lat=   13.7s calls=   145 fresh=  132 tok=    24925 ~$0.0141  n=10/32288  P=0.75 R=0.6 quality=0.667
-q6   lat=   14.7s calls=   153 fresh=    0 tok=    24161 ~$0.0138  n=10/32736  P=0.9 R=0.9 quality=0.9
-q7   lat= 1403.4s calls= 16268 fresh=    0 tok=  2684701 ~$1.5486  n=49516/32736  P=0.569 R=0.971 quality=0.717
-q8   lat=   15.4s calls=   119 fresh=    0 tok=     9593 ~$0.0037  n=2/2  value=0.0 rel_err=0.0 quality=1.0
-q9   lat=   12.9s calls=   128 fresh=    0 tok=    23147 ~$0.0072  n=256/256  P=0.774 R=0.613 quality=0.774
+PLOP MOVIE gpt-5.6-luna via http://localhost:4015  mode=costmodel  workers=20  sf2000  serial  queries=['q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'q8', 'q9', 'q10']
+q1   lat=   13.0s calls=   159 fresh=    0 tok=    11136 ~$0.0042  n=5/1487  P=1.0 R=1.0 quality=1.0
+q2   lat=   14.1s calls=   119 fresh=    0 tok=     8045 ~$0.0031  n=5/14  P=0.8 R=0.8 quality=0.8
+q3   lat=   15.2s calls=   119 fresh=    0 tok=     7689 ~$0.0030  n=1/1  value=8.0 rel_err=0.4286 quality=0.571
+q4   lat=   14.1s calls=   119 fresh=    0 tok=     7695 ~$0.0030  n=1/1  value=0.0667 rel_err=0.4286 quality=0.571
+q5   lat=   19.1s calls=   168 fresh=    0 tok=    28711 ~$0.0155  n=10/32288  P=0.6 R=0.6 quality=0.6
+q6   lat=   13.9s calls=   153 fresh=    0 tok=    25025 ~$0.0126  n=10/32736  P=0.6 R=0.6 quality=0.6
+q7   lat= 1403.3s calls= 16264 fresh=    0 tok=  2684011 ~$1.5482  n=49516/32736  P=0.569 R=0.971 quality=0.717
+q8   lat=   15.3s calls=   119 fresh=    0 tok=     9593 ~$0.0037  n=2/2  value=0.0 rel_err=0.0 quality=1.0
+q9   lat=   13.0s calls=   128 fresh=    0 tok=    23147 ~$0.0072  n=256/256  P=0.774 R=0.613 quality=0.774
 q10  lat=  121.6s calls=  1864 fresh=    0 tok=   313717 ~$0.0969  n=105/116  P=0.432 R=0.3 quality=0.432
-TOTAL(10q)  latency=1638.1s  calls=19193  ~cost=$1.6973  tokens=3114809  macro-quality=0.743
-
-PLOP MOVIE gpt-5.6-luna via http://localhost:4001  mode=costmodel  workers=20  sf2000  serial  queries=['q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'q8', 'q9', 'q10']
-q1   lat=   13.8s calls=   159 fresh=    0 tok=    11136 ~$0.0042  n=5/1487  P=1.0 R=1.0 quality=1.0
-q2   lat=   14.2s calls=   119 fresh=    0 tok=     8045 ~$0.0031  n=5/14  P=0.8 R=0.8 quality=0.8
-q3   lat=   15.3s calls=   119 fresh=    0 tok=     7689 ~$0.0030  n=1/1  value=8.0 rel_err=0.4286 quality=0.571
-q4   lat=   14.3s calls=   119 fresh=    0 tok=     7695 ~$0.0030  n=1/1  value=0.0667 rel_err=0.4286 quality=0.571
-q5   lat=   22.7s calls=   152 fresh=    0 tok=    24015 ~$0.0132  n=10/32288  P=0.5 R=0.5 quality=0.5
-q6   lat=   15.5s calls=   155 fresh=    0 tok=    25027 ~$0.0150  n=10/32736  P=0.7 R=0.7 quality=0.7
-q7   lat= 1403.1s calls= 16272 fresh=    0 tok=  2685400 ~$1.5490  n=49516/32736  P=0.569 R=0.971 quality=0.717
-q8   lat=   15.4s calls=   119 fresh=    0 tok=     9593 ~$0.0037  n=2/2  value=0.0 rel_err=0.0 quality=1.0
-q9   lat=   13.2s calls=   128 fresh=    0 tok=    23147 ~$0.0072  n=256/256  P=0.774 R=0.613 quality=0.774
-q10  lat=  121.9s calls=  1864 fresh=    0 tok=   313717 ~$0.0969  n=105/116  P=0.432 R=0.3 quality=0.432
-TOTAL(10q)  latency=1649.4s  calls=19206  ~cost=$1.698  tokens=3115464  macro-quality=0.706
+TOTAL(10q)  latency=1642.6s  calls=19212  ~cost=$1.6971  tokens=3118769  macro-quality=0.706
 

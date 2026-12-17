@@ -751,31 +751,34 @@ environment variables, is [SETTINGS.md](SETTINGS.md).
 ## 9. Measured state
 
 All numbers are the mean (± standard deviation) of three replays of the recorded runs in `aisql-bench/` on one
-machine (a MacBook Air M5, 2026-11-29, SWAN 2026-12-06; chat model `gpt-5.6-luna`): the cache proxy answering every call from the
+machine (a MacBook Air M5, 2026-12-12, BlendSQL 2026-12-16; chat model `gpt-5.6-luna`): the cache proxy answering every call from the
 one recorded store after its recorded response time, with no provider reachable, so each cell reproduces from the
 store without a key (protocol: `aisql-bench/README.md`). Across the three, cost varied by less than $0.01 and
 quality not at all except where shown. The Jev column routes ai_filter, ai_classify
 and, on MOVIE, the bounded ai_score of q9/q10 to System One. SWAN's calls were recorded under `ai_api = auto`
 (Chat Completions for a plain request, the Responses API for a prefix-cache write or warm read; SemBench one query
-at a time). A latency is the recorded response times plus the system's own work on that machine, and the response
-times in the store were recorded on different days for different systems, between 2026-09-23 and 2026-11-26, so a
+at a time). A latency is the recorded response times plus the system's own work on that machine, clocked the same
+way for every system: from the moment it is handed the query, with its data loaded and its client built, to its
+last row (`aisql-bench/timing.py`). The response
+times in the store were recorded on different days for different systems, between 2026-09-23 and 2026-12-16, so a
 latency column also compares the provider's load on those days. Quality, calls and cost are comparable throughout.
 
 | benchmark | SWAN | SWAN + Jev (ai_filter/ai_classify on TypeSafe) | LOTUS / BlendSQL / Palimpzest / PLOP / Sema |
 |---|---|---|---|
-| SemBench MOVIE (10q) | **0.818**, 18,760 ± 0 calls, $2.24, 1,483 ± 1s | 0.795, 18,798 ± 1, **$0.39**, 457 ± 0s | LOTUS 0.780, 201,344 ± 0, $14.45, 10,531 ± 7s; BlendSQL 0.736 ± 0.026‡, 18,704 ± 20, $1.44, 1,157 ± 1s; Palimpzest 1.5.3 (Abacus optimizer) 0.752 ± 0.010‡, 68,456 ± 0, $17.88, 4,760 ± 2s; PLOP-DP 0.690 ± 0.015‡, 19,202 ± 15, $1.70, 1,637 ± 5s; Sema 0.751, 77,888 ± 0, $4.46, 3,181 ± 6s |
-| SemBench ECOMM (14q) | **0.832**, 15,746 ± 0, $6.74, 1,221 ± 0s | 0.814, 15,732 ± 0, $5.77, 830 ± 0s | LOTUS 0.639, 17,805 ± 1, $6.41, 1,554 ± 10s; Palimpzest 0.739, 18,194 ± 0, $16.74, 1,396 ± 0s (q14 is our program, SemBench wrote none; q12 assembles its JSON from two generated fields) |
-| SemBench MMQA (11q) | 0.648, 16,540 ± 0, $2.41, 1,260 ± 0s | 0.599, 14,140 ± 0, $1.93, 1,005 ± 0s | LOTUS 0.679, 18,922 ± 0, $2.51, 1,359 ± 3s; Palimpzest 0.687, 46,343 ± 0, $13.79, 3,231 ± 3s |
-| agent_bench Q1–Q30 | **1.000**, 10,997 ± 1 calls, $0.28, 732 ± 0s | — | LOTUS 0.632*, 25,741 ± 0, $2.90, 1,788 ± 4s; BlendSQL 0.714*, 25,441 ± 0, $2.91, 1,955 ± 5s; Palimpzest 1.5.3 (Abacus optimizer) 0.735*, 25,777 ± 0, $6.82, 2,037 ± 3s; PLOP-DP (public Morrila fork) 1.000, 13,327 ± 0, $0.50, 903 ± 0s; Sema 0.672*, 245,857 ± 0, $20.40, 13,009 ± 36s |
-| SWAN 2.0 (120q, 4 BIRD databases) | 0.777, **18,544 ± 4** calls, **$1.99**, **1,660 ± 4s** | — | LOTUS 0.752, 69,204 ± 0, $4.04, 3,998 ± 2s; BlendSQL 0.761, 59,620 ± 0, $4.95, 4,950 ± 3s; Palimpzest (Abacus optimizer) 0.778, 70,925 ± 0, $9.81, 5,181 ± 9s; PLOP-DP 0.698 ± 0.001, 25,635 ± 3, $1.11, 10,179 ± 2s; Sema 0.757, 57,005 ± 0, $3.05, 3,246 ± 13s |
+| SemBench MOVIE (10q) | **0.818**, 18,760 ± 0 calls, $2.24, 1,481 ± 0s | 0.795, 18,798 ± 1, **$0.39**, 456 ± 1s | LOTUS 0.780, 201,344 ± 1, $14.45, 10,544 ± 17s; BlendSQL 0.719 ± 0.000‡, 18,802 ± 3, $1.49, 949 ± 0s; Palimpzest 1.5.3 (Abacus optimizer) 0.756 ± 0.018‡, 68,456 ± 0, $17.88, 4,760 ± 2s; PLOP-DP 0.721 ± 0.015‡, 19,209 ± 3, $1.70, 1,634 ± 9s; Sema 0.751, 77,888 ± 0, $4.46, 3,179 ± 0s |
+| SemBench ECOMM (14q) | **0.832**, 15,746 ± 0, $6.74, 1,218 ± 1s | 0.814, 15,732 ± 0, $5.77, 828 ± 0s | LOTUS 0.639, 17,804 ± 1, $6.41, 1,562 ± 8s; BlendSQL 0.773, 14,116 ± 0, $4.92, 980 ± 1s (Q12 and Q14 with qualified column names); Palimpzest 0.739, 18,194 ± 0, $16.74, 1,381 ± 7s (q14 is our program, SemBench wrote none; q12 assembles its JSON from two generated fields) |
+| SemBench MMQA (11q) | 0.648, 16,540 ± 0, $2.41, 1,259 ± 1s | 0.599, 14,140 ± 0, $1.93, 1,003 ± 1s | LOTUS 0.679, 18,922 ± 0, $2.51, 1,368 ± 4s; BlendSQL 0.688, 30,554 ± 0, $3.91, 1,775 ± 0s; Palimpzest 0.687, 46,343 ± 0, $13.79, 3,231 ± 1s |
+| agent_bench Q1–Q30 | **1.000**, 10,996 ± 1 calls, $0.28, 729 ± 1s | — | LOTUS 0.632*, 25,741 ± 0, $2.90, 1,786 ± 1s; BlendSQL 0.691*, 25,454 ± 0, $3.84, 2,076 ± 14s; Palimpzest 1.5.3 (Abacus optimizer) 0.735*, 25,777 ± 0, $6.82, 2,032 ± 1s; PLOP-DP (public Morrila fork) 1.000, 13,327 ± 1, $0.50, 887 ± 1s; Sema 0.672*, 245,857 ± 0, $20.40, 12,999 ± 33s |
+| SWAN 2.0 (120q, 4 BIRD databases) | 0.777, **18,551 ± 12** calls, **$1.99**, **1,654 ± 2s** | — | LOTUS 0.752, 69,204 ± 0, $4.04, 3,997 ± 6s; BlendSQL 0.773, 30,723 ± 0, $2.59, 2,077 ± 2s; Palimpzest (Abacus optimizer) 0.778, 70,925 ± 0, $9.81, 5,166 ± 4s; PLOP-DP 0.697 ± 0.000, 25,636 ± 7, $1.11, 10,179 ± 4s; Sema 0.757, 57,005 ± 0, $3.05, 3,243 ± 9s |
 
 Quality is each suite's own metric (F1 / ARI / row-multiset F1; agent_bench uses the deterministic
 LIMIT-free PLOP ground truth, generated by the public fork's un-rewritten execution; the LIMITs that select a
-semantic function's input, in Q15–Q19, Q25 and Q27–Q30, are ordered by key in every system's copy). PLOP,
-BlendSQL and Sema do not support images, so ECOMM and MMQA are not run for them; PLOP's and BlendSQL's SemBench and
-agent_bench costs are computed from their token counts at list price (the SWAN 2.0 rows and Sema's are the harness
-meter's). Palimpzest's latency
-is the time its programs report (interpreter start-up excluded). ‡On MOVIE's
+semantic function's input, in Q15–Q19, Q25 and Q27–Q30, are ordered by key in every system's copy). PLOP
+and Sema do not support images, so ECOMM and MMQA are not run for them; on SemBench BlendSQL runs the queries its
+authors published (`aisql-bench/MOVIE/blendsql_queries/SOURCE.md`); BlendSQL's and Palimpzest's prompts are sent
+as each writes them, with its built-in worked example. PLOP's and
+BlendSQL's SemBench and agent_bench costs are computed from their token counts at list price (the SWAN 2.0 rows and
+Sema's are the harness meter's). ‡On MOVIE's
 unordered LIMIT queries these systems return the first rows to arrive, so their quality varies between replays
 (`aisql-bench/MOVIE/limit_draws.py`). *LOTUS's, BlendSQL's, Palimpzest's and Sema's
 agent_bench quality is not like-for-like: SWAN and PLOP
@@ -786,10 +789,10 @@ comparable. Per-query tables: `aisql-bench/AGENTBENCH/results/agentbench_compari
 SWAN 2.0 is the benchmark in github.com/ZhaoFuheng/SWANBench: one AISQL query per question that every system
 plans itself, with scaled and duplicated databases; its results folder holds every system's answers.
 Its row is three replays, from the recorded store, of each system's fresh recording through an empty cache
-(LOTUS and PLOP from the session of 2026-10-03; BlendSQL and Palimpzest re-recorded on 2026-10-05, SWAN on 2026-10-23, the prompts its later defaults reach coming from its most recent earlier recording or added up to 2026-11-13; Sema recorded on 2026-11-26), so
+(LOTUS and PLOP from the session of 2026-10-03; Palimpzest re-recorded on 2026-10-05, SWAN on 2026-10-23, the prompts its later defaults reach coming from its most recent earlier recording or added up to 2026-11-13; Sema recorded on 2026-11-26; BlendSQL 0.1.30 on 2026-12-16), so
 the numbers reproduce; SWAN, BlendSQL, LOTUS, Palimpzest and Sema are at parity on quality (the model's verdicts
-bound it: five fresh SWAN recordings scored 0.775 / 0.757 / 0.763 / 0.755 / 0.777, BlendSQL's two 0.773 / 0.761,
-Palimpzest's two 0.769 / 0.766) and calls, cost and latency separate them.
+bound it: five fresh SWAN recordings scored 0.775 / 0.757 / 0.763 / 0.755 / 0.777, three earlier BlendSQL recordings
+0.773 / 0.761 / 0.760, Palimpzest's two 0.769 / 0.766) and calls, cost and latency separate them.
 
 ---
 

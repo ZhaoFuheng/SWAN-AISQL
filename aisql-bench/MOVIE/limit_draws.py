@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """MOVIE quality of the systems that answer an unordered LIMIT with the first rows to arrive.
 
-Four MOVIE queries end in a LIMIT with no ORDER BY (q1, q2: 5 rows; q5, q6: 10 review pairs). BlendSQL, PLOP and
+Four MOVIE queries end in a LIMIT with no ORDER BY (q1, q2: 5 rows; q5, q6: 10 review pairs). PLOP and
 Palimpzest return the first rows whose answers arrive, so which rows they return, and their score on those
 queries, changes from one replay to the next even though every answer comes from the same recorded store. One
-replay is therefore one draw. This table is the mean over replays: the full pass (<system>_movie_results.json)
+replay is therefore one draw. BlendSQL is replayed with them; on its authors' queries every replay returned the
+same rows. This table is the mean over replays: the full pass (<system>_movie_results.json)
 plus the replays of their order-dependent queries recorded next to it (<system>_movie_results_draw<k>.json).
 Calls, cost and latency are the full pass's. (The MOVIE table in docs/RESULTS.md is the mean of three full replays.)
 

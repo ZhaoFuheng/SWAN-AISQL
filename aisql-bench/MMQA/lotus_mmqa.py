@@ -3,7 +3,9 @@
 
 Mirrors the SWAN Q*.sql mapping (same tables / prompts) so LOTUS-vs-SWAN is apples-to-apples on identical
 data. Records per-subquery latency, LLM cost + tokens (via lm.stats.physical_usage), and accuracy
-(precision/recall/F1 vs the SemBench ground_truth, the same metric the paper uses).
+(precision/recall/F1 vs the SemBench ground_truth, the same metric the paper uses). A query's latency is the
+wall time of its function, from the suite's tables already read into memory and the model object built to the
+rows that are scored (../timing.py); the ground truth is read after the clock stops.
 
   env: AI_PROXY_URL (default http://localhost:4001), AI_MODEL (default gpt-5.6-luna), AI_MAX_CONCURRENCY (20).
   run (from aisql-bench/MMQA):  <swan-env>/bin/python lotus_mmqa.py [q1 q3a q3f q4 q5 q6a q6b q6c]
@@ -16,7 +18,7 @@ import os, sys
 if os.environ.get("PYTHONHASHSEED") != "0":
     os.environ["PYTHONHASHSEED"] = "0"
     os.execv(sys.executable, [sys.executable] + sys.argv)
-import time, json, urllib.request
+import functools, time, json, urllib.request
 import lotus, pandas as pd
 
 # BENCHMARK RULE: local caches must be query-scoped (Q1's cache must not serve Q2). LOTUS's
@@ -55,8 +57,15 @@ def cache_misses():
     except Exception:
         return -1
 
-def load(name):
+TABLES = ("ben_piazza", "ben_piazza_text_data", "lizzy_caplan_text_data", "tampa_international_airport",
+          "thalamusdb_images", "ap_warrior")   # what the queries load: main() reads them before the first clock starts
+
+@functools.lru_cache(maxsize=None)
+def _table(name):
     return pd.read_csv(os.path.join(DATA, name + ".csv"))
+
+def load(name):  # read from the file once; every call gets its own copy
+    return _table(name).copy()
 
 def gt(name):
     return json.load(open(os.path.join(GT, name + ".json")))["ground_truth"]
@@ -85,7 +94,7 @@ MOVIES16 = ['Love Is the Drug','Crashing','Cloverfield',"My Best Friend's Girl",
     'The Last Rites of Ransom Pride','Save the Date','Bachelorette','3, 2, 1... Frankie Go Boom',
     'Queens of Country','Item 47','The Night Before','Now You See Me 2','Allied','Extinction','Cobweb']
 
-# ---- queries: each returns (output_iterable, gold_iterable) ----
+# ---- queries: each returns its output rows; GOLD[name]() reads the matching ground truth, after the clock ----
 # Every prompt is the SWAN query's text. q2a/q2b/q6/q7 were brought in line on 2026-11-23: before, they
 # carried their own wording, and q6 lacked the SWAN prompt's sentence pinning the answer to the listed
 # destinations (LOTUS then answered from what it knows about the airline: 27-61 rows for 1-5 gold).
@@ -97,12 +106,12 @@ def q1():  # director (table+text). bigquery uses AI.GENERATE("Extract the direc
     ext = txt.sem_map("Extract the director name from the following movie description: {text}",
                       suffix="director")
     j = pd.merge(bp, ext, left_on="Title", right_on="title", how="left")
-    return list(j[j.Role == "Bob Whitewood"]["director"]), gt("q1")
+    return list(j[j.Role == "Bob Whitewood"]["director"])
 
-def q3(phrase, key):  # genre semantic filter over 200 movie descriptions (bigquery AI.IF wording)
+def q3(phrase):  # genre semantic filter over 200 movie descriptions (bigquery AI.IF wording)
     liz = load("lizzy_caplan_text_data")
     r = liz.sem_filter("{title} is a " + phrase + " given their description: {text}")
-    return list(r["title"]), gt(key)
+    return list(r["title"])
 
 def q4():  # categorize the 24 base movies by genre (multi-label) -> (genre, movie) pairs
     liz = load("lizzy_caplan_text_data")
@@ -115,8 +124,7 @@ def q4():  # categorize the 24 base movies by genre (multi-label) -> (genre, mov
             g = g.strip().lower()
             if g:
                 out.append((g, norm(row["title"])))
-    gold = [(norm(g), norm(m)) for g, ms in gt("q4").items() for m in ms]
-    return out, gold
+    return out
 
 def q5():  # actor in ALL 16 movies (text agg)
     liz = load("lizzy_caplan_text_data")
@@ -124,14 +132,14 @@ def q5():  # actor in ALL 16 movies (text agg)
     r = sub.sem_agg("Each document is the description of a movie. Identify the single actor or actress who "
                     "has played a role in ALL of these movies. Respond with ONLY that person's name. {text}")
     col = newcol(sub, r)
-    return [str(r.iloc[0][col])], gt("q5")
+    return [str(r.iloc[0][col])]
 
-def q6(place, key):  # airlines with destinations in <place>; the SWAN Q6 text, grounding sentence included
+def q6(place):  # airlines with destinations in <place>; the SWAN Q6 text, grounding sentence included
     tampa = load("tampa_international_airport")
     r = tampa.sem_filter("Given destinations '{Destinations}' of {Airlines}, the airline has flights to "
                          + place + ". Base your answer ONLY on the listed destinations, not on outside "
                          "knowledge about the airline.")
-    return list(r["Airlines"]), gt(key)
+    return list(r["Airlines"])
 
 IMGDIR = os.path.join(DATA, "images")
 
@@ -149,16 +157,14 @@ def _q2_matches():  # (ID, Track, image_filename) rows where the image is the tr
 
 def q2a():  # racetrack logos (table+image): (ID, image) pairs
     r = _q2_matches()
-    out = [(int(t.ID), t.image_filename) for t in r.itertuples()]
-    return out, [(int(a), b) for a, b in gt("q2a")]
+    return [(int(t.ID), t.image_filename) for t in r.itertuples()]
 
 def q2b():  # q2a + the logo's dominant color: (ID, image, color) triples
     r = _q2_matches()
     if len(r):
         r = r.sem_map("What's the color of the logo in the image if available: {image} Only respond with the "
                       "color name.", suffix="color")
-    out = [(int(t.ID), t.image_filename, norm(getattr(t, "color", ""))) for t in r.itertuples()]
-    return out, [(int(a), b, norm(c)) for a, b, c in gt("q2b")]
+    return [(int(t.ID), t.image_filename, norm(getattr(t, "color", ""))) for t in r.itertuples()]
 
 def q7():  # for each Europe airline, its logo (table+image). Chains from the Europe filter (q6c logic).
     tampa = load("tampa_international_airport")
@@ -168,21 +174,34 @@ def q7():  # for each Europe airline, its logo (table+image). Chains from the Eu
     cross["image"] = ImageArray(list(cross["image"]))
     r = cross.sem_filter("You will be provided with an airline name and an image. Determine if the image shows "
                          "the logo of the airline. Airline: {Airlines}, Image: {image}")
-    out = [(t.Airlines, t.image_filename) for t in r.itertuples()]
-    return out, [(a, b) for a, b in gt("q7")]
+    return [(t.Airlines, t.image_filename) for t in r.itertuples()]
 
 QUERIES = {
     "q1": q1,
     "q2a": q2a,
     "q2b": q2b,
-    "q3a": lambda: q3("comedy movie", "q3a"),
-    "q3f": lambda: q3("romantic comedy", "q3f"),
+    "q3a": lambda: q3("comedy movie"),
+    "q3f": lambda: q3("romantic comedy"),
     "q4": q4,
     "q5": q5,
-    "q6a": lambda: q6("Frankfurt", "q6a"),
-    "q6b": lambda: q6("Germany", "q6b"),
-    "q6c": lambda: q6("Europe", "q6c"),
+    "q6a": lambda: q6("Frankfurt"),
+    "q6b": lambda: q6("Germany"),
+    "q6c": lambda: q6("Europe"),
     "q7": q7,
+}
+# the ground truth of each query, in the shape of its output rows
+GOLD = {
+    "q1": lambda: gt("q1"),
+    "q2a": lambda: [(int(a), b) for a, b in gt("q2a")],
+    "q2b": lambda: [(int(a), b, norm(c)) for a, b, c in gt("q2b")],
+    "q3a": lambda: gt("q3a"),
+    "q3f": lambda: gt("q3f"),
+    "q4": lambda: [(norm(g), norm(m)) for g, ms in gt("q4").items() for m in ms],
+    "q5": lambda: gt("q5"),
+    "q6a": lambda: gt("q6a"),
+    "q6b": lambda: gt("q6b"),
+    "q6c": lambda: gt("q6c"),
+    "q7": lambda: [(a, b) for a, b in gt("q7")],
 }
 
 def main():
@@ -210,13 +229,23 @@ def main():
         lm.reset_cache(LOTUS_CACHE_SIZE)   # query-scoped: an earlier query's answers never serve this one
         m0 = cache_misses()
         r0 = cache_requests()
-        t0 = time.time()
+        for table in TABLES:
+            try:
+                _table(table)  # the data is in memory before the clock starts
+            except Exception:  # a file that cannot be read fails the query itself, where the failure is recorded
+                pass
+        t0 = time.perf_counter()
         try:
-            out, gold = QUERIES[name]()
-            err = None
+            out, err = QUERIES[name](), None
         except Exception as e:
-            out, gold, err = [], [], repr(e)[:300]
-        dt = time.time() - t0
+            out, err = [], repr(e)[:300]
+        dt = time.perf_counter() - t0  # the clock stops on the rows that are scored: the ground truth is read after
+        gold = []
+        if err is None:
+            try:
+                gold = GOLD[name]()
+            except Exception as e:
+                out, err = [], repr(e)[:300]
         P, R, F = prf(out, gold) if err is None else (0.0, 0.0, 0.0)
         u = lm.stats.physical_usage
         rec = {"latency_s": round(dt, 1), "llm_calls_fresh": cache_misses() - m0,

@@ -4,11 +4,14 @@ queries by translate_to_blendsql.py), on BlendSQL's in-memory DuckDB backend hol
 through the same proxy, model and concurrency as the other systems. Result frames go to results/blendsql/QN.csv
 and are scored by eval_agentbench.py like every other system's.
 
-BlendSQL's LLMMap prompt carries a built-in one-shot example; it is stripped so every system is zero-shot.
-Calls and tokens are BlendSQL's own accounting of the query (true requests, streamed usage); cost is priced
-from those tokens at the SWAN 2.0 meter's gpt-5.6-luna prices (an estimate, like PLOP's). Fresh calls
+BlendSQL's prompts are sent as it writes them: its LLMMap prompt carries one built-in example.
+Calls are the requests BlendSQL sends, counted where it builds each one (its own counter leaves out a request
+abandoned in flight); tokens are BlendSQL's own accounting of the query (streamed usage); cost is priced from
+those tokens at the SWAN 2.0 meter's gpt-5.6-luna prices (an estimate, like PLOP's). Fresh calls
 (llm_calls_fresh, as every other runner records them) = the requests the proxy had to send on to the provider
-while the query ran, its miss-counter delta: 0 in a replay. Run it with nothing else on the proxy.
+while the query ran, its miss-counter delta: 0 in a replay. Run it with nothing else on the proxy. A query's
+latency is the wall time of BlendSQL's execute, from the engine already built (import, the file's setup
+statements, the client) to the result frame (../timing.py).
 
   run:  <python with blendsql> blendsql_agentbench.py [Q1 Q2 ...]      (SWAN_bench/.venv has it)
   env:  AI_PROXY_URL (:4001), AI_MODEL (gpt-5.6-luna), AI_MAX_CONCURRENCY (20),
@@ -16,7 +19,6 @@ while the query ran, its miss-counter delta: 0 in a replay. Run it with nothing 
 """
 import json
 import os
-import re
 import sys
 import time
 import urllib.request
@@ -29,13 +31,6 @@ CONC = os.environ.get("AI_MAX_CONCURRENCY", "20")
 TAG = os.environ.get("BLENDSQL_TAG", "blendsql")      # results/<tag>/ and results/<tag>_agentbench_results.json
 P_IN, P_OUT = 0.20, 1.20  # $ per 1M tokens, gpt-5.6-luna (SWAN_bench/src/swan_bench/meter.py)
 os.environ["BLENDSQL_ASYNC_LIMIT"] = CONC
-
-_ONE_SHOT = re.compile(r" An example is shown below\.\n\n.*?\n---\n\n", re.DOTALL)
-
-
-def _zero_shot(prompt):
-    return _ONE_SHOT.sub("\n\n", prompt, count=1)
-
 
 def cache_misses():
     """The requests the cache proxy has sent on to the provider so far (its /cache/stats), or None when that
@@ -53,16 +48,18 @@ def make_engine(setup):
     from blendsql.ingredients import LLMMap, LLMQA
     from blendsql.models import OpenAI
 
-    class ZeroShotOpenAI(OpenAI):
+    class CountingOpenAI(OpenAI):
+        sent = 0  # requests built to be sent (one engine and client per query)
+
         async def _format_inputs(self, extra_body, item):
-            item.prompt = _zero_shot(item.prompt)
+            self.sent += 1
             return await super()._format_inputs(extra_body, item)
 
     db = DuckDB.from_pandas({"__init": pd.DataFrame({"x": [0]})})
     for stmt in setup:  # the query's own CREATE TABLE / VIEW statements over ./dataset
         db.con.sql(stmt)
-    llm = ZeroShotOpenAI(MODEL, api_key="sk-test", base_url=PROXY + "/v1")
-    return BlendSQL(db, model=llm, ingredients={LLMMap, LLMQA})
+    llm = CountingOpenAI(MODEL, api_key="sk-test", base_url=PROXY + "/v1")
+    return BlendSQL(db, model=llm, ingredients={LLMMap, LLMQA}), llm
 
 
 def split_file(text):
@@ -82,19 +79,20 @@ def main():
     for name in which:
         setup, query = split_file(open(os.path.join(HERE, "blendsql_queries", name + ".sql")).read())
         m0 = cache_misses()
-        t0 = time.time()
-        err, out, meta = None, pd.DataFrame(), None
+        t0 = time.perf_counter()  # moved forward once the engine is built; if that fails, the time of the attempt
+        err, out, meta, llm = None, pd.DataFrame(), None, None
         try:
-            engine = make_engine(setup)
+            engine, llm = make_engine(setup)
+            t0 = time.perf_counter()
             smoothie = engine.execute(query)
             out = smoothie.df() if callable(smoothie.df) else smoothie.df
             meta = smoothie.meta
         except Exception as e:  # noqa: BLE001 - a failed query is reported and scores 0
             err = repr(e)[:300]
-        dt = time.time() - t0
+        dt = time.perf_counter() - t0
         m1 = cache_misses()
         fresh = m1 - m0 if m0 is not None and m1 is not None else None
-        calls = getattr(meta, "num_generation_calls", 0) or 0
+        calls = max(getattr(meta, "num_generation_calls", 0) or 0, getattr(llm, "sent", 0))
         p_tok, c_tok = getattr(meta, "prompt_tokens", 0) or 0, getattr(meta, "completion_tokens", 0) or 0
         cost = round(p_tok / 1e6 * P_IN + c_tok / 1e6 * P_OUT, 5)
         rec = {"latency_s": round(dt, 1), "llm_calls": calls, "llm_calls_fresh": fresh, "tokens": p_tok + c_tok,

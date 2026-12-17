@@ -14,6 +14,7 @@ estimated from those tokens at the gpt-5.6 list price, as for PLOP and BlendSQL.
 import json
 import os
 import subprocess
+import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -51,24 +52,29 @@ def proxy_counters():
 
 
 def run_query(module_path: str, function: str, data_dir: str, timeout: int = 7200, execution: str | None = None) -> dict:
-    """One Palimpzest execution; returns the exec script's JSON (its `seconds` is the query's own time inside
-    the interpreter, after the ~10 s import of palimpzest/torch) plus `error`, `llm_calls`, `llm_calls_fresh`,
-    `tokens` and `cost_usd` (proxy deltas; estimate). `execution` names a Palimpzest execution strategy other than
-    the parallel one every query runs under by default."""
+    """One Palimpzest execution; returns the exec script's JSON (its `seconds` is the query's latency: the wall
+    time of the program inside the interpreter, with palimpzest imported, the program loaded and its tables in
+    memory, to its rows; see timing.py) plus `error`, `llm_calls`, `llm_calls_fresh`, `tokens` and `cost_usd`
+    (proxy deltas; estimate). `execution` names a Palimpzest execution strategy other than the parallel one every
+    query runs under by default."""
     r0, m0, p0, c0 = proxy_counters()
     cmd = [python(), EXEC, module_path, function, data_dir, MODEL, PROXY, str(DOP), "--policy", POLICY, "--optimizer", OPTIMIZER]
     if execution:
         cmd += ["--execution", execution]
+    t0 = time.perf_counter()
     try:
         p = subprocess.run(cmd, input="", text=True, capture_output=True, timeout=timeout, cwd=HERE, env=child_env())
     except subprocess.TimeoutExpired:  # Palimpzest has no cap of its own; record the overrun, keep the suite going
         p = None
+    elapsed = time.perf_counter() - t0
     r1, m1, p1, c1 = proxy_counters()
+    # A query that timed out or whose interpreter failed reports no time of its own: its `seconds` are the wall time
+    # of the subprocess measured here, start-up included, which is what the hybrid-bench runner records for it too.
     if p is None:
-        out = {"error": f"timeout after {timeout} s", "rows": [], "columns": [], "stats": {}, "seconds": float(timeout)}
+        out = {"error": f"timeout after {timeout} s", "rows": [], "columns": [], "stats": {}, "seconds": elapsed}
     elif p.returncode != 0 or not p.stdout.strip():
         tail = [ln for ln in p.stderr.strip().splitlines() if ln.strip()]
-        out = {"error": (tail[-1] if tail else f"exit {p.returncode}")[:300], "rows": [], "columns": [], "stats": {}, "seconds": 0.0}
+        out = {"error": (tail[-1] if tail else f"exit {p.returncode}")[:300], "rows": [], "columns": [], "stats": {}, "seconds": elapsed}
     else:
         out = json.loads(p.stdout)
         out["error"] = None

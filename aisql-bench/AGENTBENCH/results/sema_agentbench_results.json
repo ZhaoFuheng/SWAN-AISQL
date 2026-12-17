@@ -12,10 +12,10 @@
   "semantic_voting_rounds": "1",
   "threads": "1"
  },
- "updated": "2026-11-26 21:54:18 MST",
+ "updated": "2026-12-12 01:19:18 MST",
  "per_query": {
   "Q1": {
-   "latency_s": 11.1,
+   "latency_s": 11.0,
    "llm_calls": 260,
    "errors": 0,
    "unanswered": 0,
@@ -27,10 +27,10 @@
    "rows": 5,
    "query_sha256": "0ce6e09f53101e45fa4a709149a921e2cd6451563f5e63d45c8a9e30e31141f1",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q2": {
-   "latency_s": 12.5,
+   "latency_s": 12.0,
    "llm_calls": 298,
    "errors": 0,
    "unanswered": 0,
@@ -42,7 +42,7 @@
    "rows": 3,
    "query_sha256": "3da874d0d085ffec86ca878efeeaa654af83cc5f3a6a44c6ce4fad33bd6aec4d",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q3": {
    "latency_s": 7.5,
@@ -57,10 +57,10 @@
    "rows": 4,
    "query_sha256": "73ca83b4e8517fe99fcd45b38578a2af250f7b07307cf050737b18f753f048df",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q4": {
-   "latency_s": 5.6,
+   "latency_s": 5.7,
    "llm_calls": 141,
    "errors": 0,
    "unanswered": 0,
@@ -72,7 +72,7 @@
    "rows": 66,
    "query_sha256": "fd25f4c8c17baf42e7e37ee3e60b469b12f83308e172d3ee264281c268e3b482",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q5": {
    "latency_s": 1.3,
@@ -87,10 +87,10 @@
    "rows": 4,
    "query_sha256": "1e0d461ecbd7c0ae7f360e639ef21e12d35519b37a96e21235f5839d387c32a2",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q6": {
-   "latency_s": 7.6,
+   "latency_s": 7.4,
    "llm_calls": 200,
    "errors": 0,
    "unanswered": 0,
@@ -102,7 +102,7 @@
    "rows": 1,
    "query_sha256": "f4f4b47352059b86b7e508dde059f0d58bc82267de84d025aae4ea67752e9ea6",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q7": {
    "latency_s": 9.3,
@@ -117,10 +117,10 @@
    "rows": 0,
    "query_sha256": "ad70f960f6cb87ea48328b402d5b697f15889d85a940b7b865037f8ae3036270",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q8": {
-   "latency_s": 8.0,
+   "latency_s": 7.7,
    "llm_calls": 200,
    "errors": 0,
    "unanswered": 0,
@@ -132,10 +132,10 @@
    "rows": 1,
    "query_sha256": "f058364dc72c2a761e76194f1ed18629bd83d503078501295fbd00400a838db2",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q9": {
-   "latency_s": 8.0,
+   "latency_s": 7.9,
    "llm_calls": 200,
    "errors": 0,
    "unanswered": 0,
@@ -147,7 +147,7 @@
    "rows": 0,
    "query_sha256": "cceff8fc21d5c11880ef15f18efdde11a03ac2ec195cf338387090aacb7d9e20",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q10": {
    "latency_s": 1.5,
@@ -162,10 +162,10 @@
    "rows": 5,
    "query_sha256": "22dca304ad6042969138b1d88fe535bfbe28e183926586498c03fde3b65b39f8",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q11": {
-   "latency_s": 3.9,
+   "latency_s": 4.6,
    "llm_calls": 79,
    "errors": 0,
    "unanswered": 0,
@@ -177,7 +177,7 @@
    "rows": 5,
    "query_sha256": "c76f91c74cf622ec79079700158e46e6730a47bd87a8b8fad3cc4bdd04a493bc",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q12": {
    "latency_s": 1.7,
@@ -192,10 +192,10 @@
    "rows": 2,
    "query_sha256": "2a9fca0aa2b51366d3da904a76834b2890e677a3b442b144597985fc3206a9b2",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q13": {
-   "latency_s": 3.8,
+   "latency_s": 3.3,
    "llm_calls": 73,
    "errors": 0,
    "unanswered": 0,
@@ -207,7 +207,7 @@
    "rows": 8,
    "query_sha256": "735cf52073065215580d161780a012a4a26aac91bbb09a0e173ab6e2cc0bab9f",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q14": {
    "latency_s": 2.8,
@@ -222,10 +222,10 @@
    "rows": 1,
    "query_sha256": "874a73adb98cef5cfb91533decd3d57ea6b3110713c0522e407b191fedfb1916",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q15": {
-   "latency_s": 75.0,
+   "latency_s": 74.5,
    "llm_calls": 1100,
    "errors": 0,
    "unanswered": 0,
@@ -237,7 +237,7 @@
    "rows": 132,
    "query_sha256": "c3dc3968c7a1649b7038483d00545df308b0d919775eedd49bdd45c44da5c84c",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q16": {
    "latency_s": 70.8,
@@ -252,10 +252,10 @@
    "rows": 0,
    "query_sha256": "82a4a4f5482f044cc766d4042e879e2706c8b651a3dbedfeccedd3348838b9de",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q17": {
-   "latency_s": 11580.1,
+   "latency_s": 11494.4,
    "llm_calls": 221151,
    "errors": 0,
    "unanswered": 0,
@@ -267,10 +267,10 @@
    "rows": 3018,
    "query_sha256": "5a93de239d1976fddaecc2f168000484cde60dfefbbeae2f4669d7095830d967",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q18": {
-   "latency_s": 7.2,
+   "latency_s": 7.1,
    "llm_calls": 78,
    "errors": 0,
    "unanswered": 0,
@@ -282,10 +282,10 @@
    "rows": 2550,
    "query_sha256": "86bb0ed3aacab24dbccac72e98baf119657612f3c84b02a8cd588e2146bb5165",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q19": {
-   "latency_s": 775.2,
+   "latency_s": 771.7,
    "llm_calls": 13340,
    "errors": 0,
    "unanswered": 0,
@@ -297,10 +297,10 @@
    "rows": 191960,
    "query_sha256": "22bcb97fc4e1fb5fbf5e9b8e53c7a4f9eb1f9a9c681ce08af211146ef6bb9d35",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q20": {
-   "latency_s": 3.9,
+   "latency_s": 3.8,
    "llm_calls": 100,
    "errors": 0,
    "unanswered": 0,
@@ -312,10 +312,10 @@
    "rows": 55,
    "query_sha256": "2521238ce5bc68295f101a545cef607fbfdb9b23b289e679e0409b1023742fdb",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q21": {
-   "latency_s": 7.9,
+   "latency_s": 7.8,
    "llm_calls": 200,
    "errors": 0,
    "unanswered": 0,
@@ -327,10 +327,10 @@
    "rows": 2712,
    "query_sha256": "27752670da13fba9faf103ac41c5e506477ebced1db4e20fff0ec7a995d5953f",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q22": {
-   "latency_s": 8.4,
+   "latency_s": 8.1,
    "llm_calls": 200,
    "errors": 0,
    "unanswered": 0,
@@ -342,10 +342,10 @@
    "rows": 270,
    "query_sha256": "c3b14ee2f6b9bd58f9282a4b6cc9501b08593a290746b458c28af52d0b7a0090",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q23": {
-   "latency_s": 9.8,
+   "latency_s": 10.1,
    "llm_calls": 200,
    "errors": 0,
    "unanswered": 0,
@@ -357,10 +357,10 @@
    "rows": 649,
    "query_sha256": "e2905651a062def2ff5e18677fc4f9a741ee5dcbec63dcda34d09dc615892611",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q24": {
-   "latency_s": 3.0,
+   "latency_s": 3.1,
    "llm_calls": 62,
    "errors": 0,
    "unanswered": 0,
@@ -372,10 +372,10 @@
    "rows": 870,
    "query_sha256": "891afd722aec92bfac44a5ae15d909ddee5ef5ed57a2b21cc43228d8ebe7fa2e",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q25": {
-   "latency_s": 83.1,
+   "latency_s": 83.2,
    "llm_calls": 1232,
    "errors": 0,
    "unanswered": 0,
@@ -387,10 +387,10 @@
    "rows": 130,
    "query_sha256": "e3c2eae555a2c3d4056555f7d285e22a95f0860e59c70b26da9726f31fb46831",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q26": {
-   "latency_s": 166.6,
+   "latency_s": 165.2,
    "llm_calls": 2474,
    "errors": 0,
    "unanswered": 0,
@@ -402,10 +402,10 @@
    "rows": 1860,
    "query_sha256": "3de1b057ba3e82190076140b5d4867a2402eec6f7c72ce744dc7d7c915c50e11",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q27": {
-   "latency_s": 145.7,
+   "latency_s": 145.3,
    "llm_calls": 2162,
    "errors": 0,
    "unanswered": 0,
@@ -417,10 +417,10 @@
    "rows": 131,
    "query_sha256": "d591301396997c498ff22643352a276e4add2b0d7e24282bb0d3fd7fcf070964",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q28": {
-   "latency_s": 33.5,
+   "latency_s": 34.2,
    "llm_calls": 514,
    "errors": 0,
    "unanswered": 0,
@@ -432,10 +432,10 @@
    "rows": 12,
    "query_sha256": "678fd3fa20f53d0c90c3f14ed470ce2d3830d8800259f6ea6b55a08b26da31d1",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q29": {
-   "latency_s": 2.1,
+   "latency_s": 2.0,
    "llm_calls": 28,
    "errors": 0,
    "unanswered": 0,
@@ -447,10 +447,10 @@
    "rows": 28,
    "query_sha256": "b42961a4720f82d8252c96763f45707c27c74ae8eb986cf3eb73ad993ddb1242",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q30": {
-   "latency_s": 6.6,
+   "latency_s": 6.5,
    "llm_calls": 12,
    "errors": 0,
    "unanswered": 0,
@@ -462,12 +462,12 @@
    "rows": 1,
    "query_sha256": "77a12a3ac092f6e885d3adb4f51fa01a4547cf7319650f517e88c291f818b9d4",
    "error": null,
-   "ran_at": "2026-11-26 21:54:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   }
  },
  "total": {
   "n_queries": 30,
-  "latency_s": 13063.5,
+  "latency_s": 12971.5,
   "llm_calls": 245857,
   "cost_usd": 20.3956,
   "tokens": 52597119,

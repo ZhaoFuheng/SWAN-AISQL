@@ -48,7 +48,9 @@ def main():
             p = subprocess.run(cmd, text=True, capture_output=True, timeout=7200, cwd=HERE, env=P.child_env())
         except subprocess.TimeoutExpired:  # Palimpzest has no cap of its own; record the overrun, keep going
             p = None
-        dt = time.time() - t0  # wall time, interpreter start-up included; latency_s is the program's own time
+        # wall time, interpreter start-up included; latency_s is the program's own time, from its loaded tables to
+        # its result frame (../timing.py), and this wall time for a query that failed or timed out
+        dt = time.time() - t0
         r1, m1, p1, c1 = P.proxy_counters()
         err, rows, secs, operators = None, 0, dt, []
         if p is None:

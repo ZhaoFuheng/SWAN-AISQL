@@ -2,10 +2,10 @@
  "model": "gpt-5.6-luna",
  "mode": "costmodel",
  "concurrency": "20",
- "updated": "2026-11-20 13:02:58 MST",
+ "updated": "2026-12-12 20:28:03 MST",
  "per_query": {
   "q1": {
-   "latency_s": 13.1,
+   "latency_s": 13.3,
    "llm_calls_fresh": 0,
    "llm_calls": 159,
    "cache_hits": null,
@@ -19,10 +19,10 @@
    "recall": 1.0,
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-11-20 13:02:58 MST"
+   "ran_at": "2026-12-12 20:28:03 MST"
   },
   "q2": {
-   "latency_s": 14.2,
+   "latency_s": 14.1,
    "llm_calls_fresh": 0,
    "llm_calls": 119,
    "cache_hits": null,
@@ -36,33 +36,33 @@
    "recall": 0.8,
    "quality": 0.8,
    "error": null,
-   "ran_at": "2026-11-20 13:02:58 MST"
+   "ran_at": "2026-12-12 20:28:03 MST"
   },
   "q5": {
-   "latency_s": 18.8,
+   "latency_s": 14.3,
    "llm_calls_fresh": 0,
-   "llm_calls": 152,
+   "llm_calls": 155,
    "cache_hits": null,
-   "tokens": 26799,
+   "tokens": 27400,
    "reasoning_tokens": null,
-   "cost_usd": 0.01585,
+   "cost_usd": 0.01703,
    "cost_is_estimate": true,
    "n_out": 10,
    "n_gold": 32288,
-   "precision": 0.889,
-   "recall": 0.8,
-   "quality": 0.842,
+   "precision": 0.6,
+   "recall": 0.6,
+   "quality": 0.6,
    "error": null,
-   "ran_at": "2026-11-20 13:02:58 MST"
+   "ran_at": "2026-12-12 20:28:03 MST"
   },
   "q6": {
-   "latency_s": 14.4,
+   "latency_s": 21.8,
    "llm_calls_fresh": 0,
-   "llm_calls": 152,
+   "llm_calls": 153,
    "cache_hits": null,
-   "tokens": 23590,
+   "tokens": 25491,
    "reasoning_tokens": null,
-   "cost_usd": 0.01249,
+   "cost_usd": 0.0166,
    "cost_is_estimate": true,
    "n_out": 10,
    "n_gold": 32736,
@@ -70,16 +70,16 @@
    "recall": 0.7,
    "quality": 0.7,
    "error": null,
-   "ran_at": "2026-11-20 13:02:58 MST"
+   "ran_at": "2026-12-12 20:28:03 MST"
   }
  },
  "total": {
   "n_queries": 4,
-  "latency_s": 60.5,
-  "cost_usd": 0.0356,
+  "latency_s": 63.5,
+  "cost_usd": 0.0409,
   "cost_is_estimate": true,
-  "tokens": 69570,
-  "llm_calls": 582,
-  "macro_quality": 0.836
+  "tokens": 72072,
+  "llm_calls": 586,
+  "macro_quality": 0.775
  }
 }

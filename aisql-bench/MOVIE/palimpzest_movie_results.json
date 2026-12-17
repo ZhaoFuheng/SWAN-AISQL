@@ -3,11 +3,12 @@
  "optimizer": "pareto",
  "policy": "MaxQuality",
  "concurrency": 20,
- "updated": "2026-11-19 23:13:52 MST",
+ "updated": "2026-12-12 01:19:17 MST",
  "per_query": {
   "q1": {
    "latency_s": 6.5,
-   "wall_s": 12.3,
+   "pz_execution_s": 6.5,
+   "wall_s": 15.0,
    "llm_calls_fresh": 0,
    "llm_calls": 25,
    "cache_hits": null,
@@ -20,18 +21,18 @@
    "pz_stats": {
     "optimization_time": 0.0,
     "optimization_cost": 0.0,
-    "plan_execution_time": 6.546154022216797,
+    "plan_execution_time": 6.529441595077515,
     "plan_execution_cost": 0.0,
-    "total_execution_time": 6.546154022216797,
+    "total_execution_time": 6.529441595077515,
     "total_execution_cost": 0.0,
     "input_text_tokens": 0.0,
     "input_audio_tokens": 0.0,
     "input_image_tokens": 0.0,
     "cache_read_tokens": 0.0,
     "cache_creation_tokens": 0.0,
-    "output_text_tokens": 155.0,
+    "output_text_tokens": 129.0,
     "embedding_input_tokens": 0.0,
-    "start_time": 1795155238.072476
+    "start_time": 1797063565.6508522
    },
    "n_out": 5,
    "n_gold": 1487,
@@ -39,11 +40,12 @@
    "recall": 1.0,
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-11-19 23:13:52 MST"
+   "ran_at": "2026-12-12 01:19:17 MST"
   },
   "q2": {
-   "latency_s": 52.3,
-   "wall_s": 56.7,
+   "latency_s": 51.6,
+   "pz_execution_s": 51.6,
+   "wall_s": 56.9,
    "llm_calls_fresh": 0,
    "llm_calls": 79,
    "cache_hits": null,
@@ -56,9 +58,9 @@
    "pz_stats": {
     "optimization_time": 0.0,
     "optimization_cost": 0.0,
-    "plan_execution_time": 52.273868799209595,
+    "plan_execution_time": 51.58158898353577,
     "plan_execution_cost": 0.0,
-    "total_execution_time": 52.273868799209595,
+    "total_execution_time": 51.58158898353577,
     "total_execution_cost": 0.0,
     "input_text_tokens": 0.0,
     "input_audio_tokens": 0.0,
@@ -67,7 +69,7 @@
     "cache_creation_tokens": 0.0,
     "output_text_tokens": 1344.0,
     "embedding_input_tokens": 0.0,
-    "start_time": 1795155249.143695
+    "start_time": 1797063577.493289
    },
    "n_out": 5,
    "n_gold": 14,
@@ -75,11 +77,12 @@
    "recall": 1.0,
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-11-19 23:13:52 MST"
+   "ran_at": "2026-12-12 01:19:17 MST"
   },
   "q3": {
-   "latency_s": 10.9,
-   "wall_s": 15.2,
+   "latency_s": 10.7,
+   "pz_execution_s": 10.6,
+   "wall_s": 15.5,
    "llm_calls_fresh": 0,
    "llm_calls": 120,
    "cache_hits": null,
@@ -92,9 +95,9 @@
    "pz_stats": {
     "optimization_time": 0.0,
     "optimization_cost": 0.0,
-    "plan_execution_time": 10.861838817596436,
+    "plan_execution_time": 10.648173093795776,
     "plan_execution_cost": 0.0,
-    "total_execution_time": 10.861838817596436,
+    "total_execution_time": 10.648173093795776,
     "total_execution_cost": 0.0,
     "input_text_tokens": 0.0,
     "input_audio_tokens": 0.0,
@@ -103,7 +106,7 @@
     "cache_creation_tokens": 0.0,
     "output_text_tokens": 2151.0,
     "embedding_input_tokens": 0.0,
-    "start_time": 1795155305.736535
+    "start_time": 1797063634.031788
    },
    "n_out": 1,
    "n_gold": 1,
@@ -111,11 +114,12 @@
    "rel_err": 0.4286,
    "quality": 0.571,
    "error": null,
-   "ran_at": "2026-11-19 23:13:52 MST"
+   "ran_at": "2026-12-12 01:19:17 MST"
   },
   "q4": {
-   "latency_s": 9.1,
-   "wall_s": 13.3,
+   "latency_s": 9.5,
+   "pz_execution_s": 9.5,
+   "wall_s": 14.8,
    "llm_calls_fresh": 0,
    "llm_calls": 120,
    "cache_hits": null,
@@ -128,9 +132,9 @@
    "pz_stats": {
     "optimization_time": 0.0,
     "optimization_cost": 0.0,
-    "plan_execution_time": 9.125914096832275,
+    "plan_execution_time": 9.463677883148193,
     "plan_execution_cost": 0.0,
-    "total_execution_time": 9.125914096832275,
+    "total_execution_time": 9.463677883148193,
     "total_execution_cost": 0.0,
     "input_text_tokens": 0.0,
     "input_audio_tokens": 0.0,
@@ -139,7 +143,7 @@
     "cache_creation_tokens": 0.0,
     "output_text_tokens": 4377.0,
     "embedding_input_tokens": 0.0,
-    "start_time": 1795155320.777287
+    "start_time": 1797063649.97198
    },
    "n_out": 1,
    "n_gold": 1,
@@ -147,11 +151,12 @@
    "rel_err": 0.1429,
    "quality": 0.857,
    "error": null,
-   "ran_at": "2026-11-19 23:13:52 MST"
+   "ran_at": "2026-12-12 01:19:17 MST"
   },
   "q5": {
-   "latency_s": 8.5,
-   "wall_s": 12.6,
+   "latency_s": 8.6,
+   "pz_execution_s": 8.6,
+   "wall_s": 13.3,
    "llm_calls_fresh": 0,
    "llm_calls": 100,
    "cache_hits": null,
@@ -164,9 +169,9 @@
    "pz_stats": {
     "optimization_time": 0.0,
     "optimization_cost": 0.0,
-    "plan_execution_time": 8.510637044906616,
+    "plan_execution_time": 8.580195903778076,
     "plan_execution_cost": 0.0,
-    "total_execution_time": 8.510637044906616,
+    "total_execution_time": 8.580195903778076,
     "total_execution_cost": 0.0,
     "input_text_tokens": 0.0,
     "input_audio_tokens": 0.0,
@@ -175,18 +180,19 @@
     "cache_creation_tokens": 0.0,
     "output_text_tokens": 6029.0,
     "embedding_input_tokens": 0.0,
-    "start_time": 1795155334.002242
+    "start_time": 1797063664.244965
    },
    "n_out": 10,
    "n_gold": 32288,
-   "precision": 0.333,
-   "recall": 0.3,
-   "quality": 0.316,
+   "precision": 0.6,
+   "recall": 0.6,
+   "quality": 0.6,
    "error": null,
-   "ran_at": "2026-11-19 23:13:52 MST"
+   "ran_at": "2026-12-12 01:19:17 MST"
   },
   "q6": {
-   "latency_s": 8.1,
+   "latency_s": 7.8,
+   "pz_execution_s": 7.8,
    "wall_s": 12.3,
    "llm_calls_fresh": 0,
    "llm_calls": 100,
@@ -200,9 +206,9 @@
    "pz_stats": {
     "optimization_time": 0.0,
     "optimization_cost": 0.0,
-    "plan_execution_time": 8.110466003417969,
+    "plan_execution_time": 7.793313980102539,
     "plan_execution_cost": 0.0,
-    "total_execution_time": 8.110466003417969,
+    "total_execution_time": 7.793313980102539,
     "total_execution_cost": 0.0,
     "input_text_tokens": 0.0,
     "input_audio_tokens": 0.0,
@@ -211,19 +217,20 @@
     "cache_creation_tokens": 0.0,
     "output_text_tokens": 5688.0,
     "embedding_input_tokens": 0.0,
-    "start_time": 1795155346.716449
+    "start_time": 1797063677.290807
    },
    "n_out": 10,
    "n_gold": 32736,
-   "precision": 0.6,
-   "recall": 0.6,
-   "quality": 0.6,
+   "precision": 0.778,
+   "recall": 0.7,
+   "quality": 0.737,
    "error": null,
-   "ran_at": "2026-11-19 23:13:52 MST"
+   "ran_at": "2026-12-12 01:19:17 MST"
   },
   "q7": {
-   "latency_s": 4504.3,
-   "wall_s": 4508.8,
+   "latency_s": 4487.4,
+   "pz_execution_s": 4487.4,
+   "wall_s": 4492.2,
    "llm_calls_fresh": 0,
    "llm_calls": 65536,
    "cache_hits": null,
@@ -236,9 +243,9 @@
    "pz_stats": {
     "optimization_time": 0.0,
     "optimization_cost": 0.0,
-    "plan_execution_time": 4504.324954986572,
+    "plan_execution_time": 4487.35968708992,
     "plan_execution_cost": 0.0,
-    "total_execution_time": 4504.324954986572,
+    "total_execution_time": 4487.35968708992,
     "total_execution_cost": 0.0,
     "input_text_tokens": 0.0,
     "input_audio_tokens": 0.0,
@@ -247,7 +254,7 @@
     "cache_creation_tokens": 0.0,
     "output_text_tokens": 3564756.0,
     "embedding_input_tokens": 0.0,
-    "start_time": 1795155359.060977
+    "start_time": 1797063689.764251
    },
    "n_out": 34260,
    "n_gold": 32736,
@@ -255,11 +262,12 @@
    "recall": 0.831,
    "quality": 0.777,
    "error": null,
-   "ran_at": "2026-11-19 23:13:52 MST"
+   "ran_at": "2026-12-12 01:19:17 MST"
   },
   "q8": {
-   "latency_s": 9.6,
-   "wall_s": 14.8,
+   "latency_s": 9.8,
+   "pz_execution_s": 9.8,
+   "wall_s": 15.4,
    "llm_calls_fresh": 0,
    "llm_calls": 120,
    "cache_hits": null,
@@ -272,9 +280,9 @@
    "pz_stats": {
     "optimization_time": 0.0,
     "optimization_cost": 0.0,
-    "plan_execution_time": 9.550166845321655,
+    "plan_execution_time": 9.809716939926147,
     "plan_execution_cost": 0.0,
-    "total_execution_time": 9.550166845321655,
+    "total_execution_time": 9.809716939926147,
     "total_execution_cost": 0.0,
     "input_text_tokens": 0.0,
     "input_audio_tokens": 0.0,
@@ -283,7 +291,7 @@
     "cache_creation_tokens": 0.0,
     "output_text_tokens": 3703.0,
     "embedding_input_tokens": 0.0,
-    "start_time": 1795159868.9076512
+    "start_time": 1797068183.0467682
    },
    "n_out": 2,
    "n_gold": 2,
@@ -291,11 +299,12 @@
    "rel_err": 0.0,
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-11-19 23:13:52 MST"
+   "ran_at": "2026-12-12 01:19:17 MST"
   },
   "q9": {
-   "latency_s": 20.5,
-   "wall_s": 24.7,
+   "latency_s": 20.4,
+   "pz_execution_s": 20.4,
+   "wall_s": 24.9,
    "llm_calls_fresh": 0,
    "llm_calls": 256,
    "cache_hits": null,
@@ -308,9 +317,9 @@
    "pz_stats": {
     "optimization_time": 0.0,
     "optimization_cost": 0.0,
-    "plan_execution_time": 20.474255084991455,
+    "plan_execution_time": 20.375765800476074,
     "plan_execution_cost": 0.0,
-    "total_execution_time": 20.474255084991455,
+    "total_execution_time": 20.375765800476074,
     "total_execution_cost": 0.0,
     "input_text_tokens": 0.0,
     "input_audio_tokens": 0.0,
@@ -319,7 +328,7 @@
     "cache_creation_tokens": 0.0,
     "output_text_tokens": 14610.0,
     "embedding_input_tokens": 0.0,
-    "start_time": 1795159882.703582
+    "start_time": 1797068197.347093
    },
    "n_out": 256,
    "n_gold": 256,
@@ -327,11 +336,12 @@
    "recall": 0.608,
    "quality": 0.782,
    "error": null,
-   "ran_at": "2026-11-19 23:13:52 MST"
+   "ran_at": "2026-12-12 01:19:17 MST"
   },
   "q10": {
-   "latency_s": 148.2,
-   "wall_s": 152.2,
+   "latency_s": 147.7,
+   "pz_execution_s": 147.7,
+   "wall_s": 152.9,
    "llm_calls_fresh": 0,
    "llm_calls": 2000,
    "cache_hits": null,
@@ -344,9 +354,9 @@
    "pz_stats": {
     "optimization_time": 0.0,
     "optimization_cost": 0.0,
-    "plan_execution_time": 148.1847050189972,
+    "plan_execution_time": 147.6605167388916,
     "plan_execution_cost": 0.0,
-    "total_execution_time": 148.1847050189972,
+    "total_execution_time": 147.6605167388916,
     "total_execution_cost": 0.0,
     "input_text_tokens": 0.0,
     "input_audio_tokens": 0.0,
@@ -355,7 +365,7 @@
     "cache_creation_tokens": 0.0,
     "output_text_tokens": 106783.0,
     "embedding_input_tokens": 0.0,
-    "start_time": 1795159907.280156
+    "start_time": 1797068223.0804842
    },
    "n_out": 105,
    "n_gold": 116,
@@ -363,16 +373,16 @@
    "recall": 0.314,
    "quality": 0.444,
    "error": null,
-   "ran_at": "2026-11-19 23:13:52 MST"
+   "ran_at": "2026-12-12 01:19:17 MST"
   }
  },
  "total": {
   "n_queries": 10,
-  "latency_s": 4778.0,
+  "latency_s": 4760.0,
   "cost_usd": 17.8823,
   "cost_is_estimate": true,
   "tokens": 45558087,
   "llm_calls": 68456,
-  "macro_quality": 0.735
+  "macro_quality": 0.777
  }
 }

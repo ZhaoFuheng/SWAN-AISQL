@@ -36,7 +36,6 @@ review_time,rating,purchase_id,book_id,title
 2022-10-03 08:44:00,5,purchaseid_149,bookid_149,Trouble in the CTC!: The Terra Prime Adventures Book 2
 2022-09-17 13:59:00,5,purchaseid_122,bookid_122,Childe Harold of Dysna
 2022-09-15 12:44:00,5,purchaseid_83,bookid_83,Bisous and Brioche: Classic French Recipes and Family Favorites from a Life in France
-2022-08-28 07:04:00,4,purchaseid_50,bookid_50,The Mercenary Code (The Shattering of Kingdoms)
 2022-07-30 17:16:00,5,purchaseid_144,bookid_144,Forged in Blood (Freehold)
 2022-06-12 17:53:48,4,purchaseid_107,bookid_107,The Grim Hunt: Crown of Madness
 2022-06-02 09:48:00,5,purchaseid_108,bookid_108,The Library Book
@@ -60,6 +59,7 @@ review_time,rating,purchase_id,book_id,title
 2021-07-13 18:05:00,5,purchaseid_184,bookid_184,The Marquess' Rose: A Regency Romance (Ladies of the North)
 2021-07-13 12:41:00,5,purchaseid_184,bookid_184,The Marquess' Rose: A Regency Romance (Ladies of the North)
 2021-07-10 20:50:00,5,purchaseid_83,bookid_83,Bisous and Brioche: Classic French Recipes and Family Favorites from a Life in France
+2021-07-09 22:55:00,4,purchaseid_45,bookid_45,Grade Five Music Theory: for ABRSM Candidates (MyMusicTheory Complete Courses)
 2021-07-03 20:10:00,5,purchaseid_115,bookid_115,The Mid-Atlantic Championship
 2021-06-28 18:11:00,5,purchaseid_170,bookid_170,"Pokémon: Sun & Moon, Vol. 8 (8)"
 2021-06-22 12:04:00,5,purchaseid_83,bookid_83,Bisous and Brioche: Classic French Recipes and Family Favorites from a Life in France
@@ -69,7 +69,6 @@ review_time,rating,purchase_id,book_id,title
 2021-05-15 14:41:00,5,purchaseid_83,bookid_83,Bisous and Brioche: Classic French Recipes and Family Favorites from a Life in France
 2021-04-25 05:12:00,5,purchaseid_140,bookid_140,The Seep
 2021-04-20 10:19:00,5,purchaseid_83,bookid_83,Bisous and Brioche: Classic French Recipes and Family Favorites from a Life in France
-2021-04-02 06:20:00,5,purchaseid_50,bookid_50,The Mercenary Code (The Shattering of Kingdoms)
 2021-03-30 06:13:00,5,purchaseid_83,bookid_83,Bisous and Brioche: Classic French Recipes and Family Favorites from a Life in France
 2021-03-10 19:22:00,5,purchaseid_158,bookid_158,Cleo Porter and the Body Electric
 2021-03-06 23:26:00,5,purchaseid_140,bookid_140,The Seep
@@ -122,6 +121,7 @@ review_time,rating,purchase_id,book_id,title
 2020-06-10 08:52:00,5,purchaseid_167,bookid_167,Dead Silence
 2020-06-07 14:06:00,4,purchaseid_167,bookid_167,Dead Silence
 2020-06-07 06:30:00,5,purchaseid_167,bookid_167,Dead Silence
+2020-06-04 05:21:00,5,purchaseid_182,bookid_182,Liza of Lambeth
 2020-05-20 21:41:00,5,purchaseid_99,bookid_99,Buddy the Soldier Bear
 2020-04-28 15:55:00,5,purchaseid_62,bookid_62,David Busch's Canon EOS Rebel T6/1300D Guide to Digital SLR Photography (The David Busch Camera Guide Series)
 2020-04-16 04:41:00,5,purchaseid_62,bookid_62,David Busch's Canon EOS Rebel T6/1300D Guide to Digital SLR Photography (The David Busch Camera Guide Series)
@@ -137,6 +137,7 @@ review_time,rating,purchase_id,book_id,title
 2019-12-07 11:54:25,5,purchaseid_9,bookid_9,Reunion: The Children of Lauderdale Park
 2019-12-05 19:03:00,5,purchaseid_9,bookid_9,Reunion: The Children of Lauderdale Park
 2019-12-05 07:05:00,5,purchaseid_99,bookid_99,Buddy the Soldier Bear
+2019-12-04 14:59:00,5,purchaseid_197,bookid_197,THE ESSENTIAL GUIDE TO WRITING WELL AND GETTING PUBLISHED: Bonus Feature ~ Making Decent Dollars Writing Plus Little-Known Reward-Reaping Benefits
 2019-11-30 16:48:00,5,purchaseid_41,bookid_41,"Shane, Sheba and Sky: From Abandoned to Loved, How Three Rescue Dogs Transformed One Man's Life"
 2019-10-13 13:53:00,5,purchaseid_9,bookid_9,Reunion: The Children of Lauderdale Park
 2019-10-06 13:32:00,5,purchaseid_152,bookid_152,Around the World Mazes
@@ -162,15 +163,18 @@ review_time,rating,purchase_id,book_id,title
 2019-07-13 18:41:00,5,purchaseid_161,bookid_161,Time's Demon: BOOK II OF THE ISLEVALE CYCLE
 2019-07-07 20:21:00,5,purchaseid_161,bookid_161,Time's Demon: BOOK II OF THE ISLEVALE CYCLE
 2019-07-03 10:59:00,5,purchaseid_62,bookid_62,David Busch's Canon EOS Rebel T6/1300D Guide to Digital SLR Photography (The David Busch Camera Guide Series)
+2019-06-06 11:29:00,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
 2019-05-31 13:15:04,5,purchaseid_58,bookid_58,50 Ways to Wear Denim
 2019-05-26 17:54:55,5,purchaseid_62,bookid_62,David Busch's Canon EOS Rebel T6/1300D Guide to Digital SLR Photography (The David Busch Camera Guide Series)
 2019-05-06 19:22:00,5,purchaseid_132,bookid_132,Mae and Jane in the Rain
 2019-05-02 13:15:00,5,purchaseid_62,bookid_62,David Busch's Canon EOS Rebel T6/1300D Guide to Digital SLR Photography (The David Busch Camera Guide Series)
 2019-05-01 16:46:48,5,purchaseid_96,bookid_96,"Cheer Up, Ben Franklin! (Young Historians)"
 2019-04-09 14:36:00,5,purchaseid_152,bookid_152,Around the World Mazes
+2019-04-05 09:31:00,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
 2019-04-05 05:25:00,4,purchaseid_185,bookid_185,Wasted Calories and Ruined Nights: A Journey Deeper into Dining Hell
 2019-03-30 10:29:00,4,purchaseid_96,bookid_96,"Cheer Up, Ben Franklin! (Young Historians)"
 2019-03-29 01:00:00,5,purchaseid_144,bookid_144,Forged in Blood (Freehold)
+2019-03-09 12:18:00,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
 2019-03-07 05:36:00,5,purchaseid_36,bookid_36,Therapy Mammals
 2019-02-26 09:07:24,5,purchaseid_58,bookid_58,50 Ways to Wear Denim
 2019-02-22 17:56:00,5,purchaseid_72,bookid_72,Sunrise Highway (Lourdes Robles Novels Book 2)
@@ -180,9 +184,12 @@ review_time,rating,purchase_id,book_id,title
 2018-12-28 14:24:00,5,purchaseid_36,bookid_36,Therapy Mammals
 2018-12-22 04:31:00,5,purchaseid_96,bookid_96,"Cheer Up, Ben Franklin! (Young Historians)"
 2018-12-15 10:51:00,4,purchaseid_36,bookid_36,Therapy Mammals
+2018-11-16 19:29:00,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
 2018-11-01 21:35:19,5,purchaseid_72,bookid_72,Sunrise Highway (Lourdes Robles Novels Book 2)
 2018-10-27 17:31:00,5,purchaseid_62,bookid_62,David Busch's Canon EOS Rebel T6/1300D Guide to Digital SLR Photography (The David Busch Camera Guide Series)
+2018-10-24 00:06:00,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
 2018-10-17 15:27:34,5,purchaseid_72,bookid_72,Sunrise Highway (Lourdes Robles Novels Book 2)
+2018-10-08 08:58:00,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
 2018-10-07 17:32:00,5,purchaseid_171,bookid_171,"Exits, Desires, & Slow Fires"
 2018-10-07 16:56:00,5,purchaseid_72,bookid_72,Sunrise Highway (Lourdes Robles Novels Book 2)
 2018-10-06 08:52:00,4,purchaseid_72,bookid_72,Sunrise Highway (Lourdes Robles Novels Book 2)
@@ -204,17 +211,23 @@ review_time,rating,purchase_id,book_id,title
 2018-07-02 18:17:00,5,purchaseid_36,bookid_36,Therapy Mammals
 2018-06-29 15:24:00,5,purchaseid_101,bookid_101,Knowing When To Die: Uncollected Stories
 2018-06-23 15:54:29,4,purchaseid_58,bookid_58,50 Ways to Wear Denim
+2018-06-05 13:22:00,5,purchaseid_163,bookid_163,Monster Kisses
 2018-05-28 22:29:00,5,purchaseid_62,bookid_62,David Busch's Canon EOS Rebel T6/1300D Guide to Digital SLR Photography (The David Busch Camera Guide Series)
 2018-04-30 10:08:00,5,purchaseid_159,bookid_159,"Capitalism, Hegemony and Violence in the Age of Drones"
+2018-04-24 20:46:00,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
 2018-04-22 14:13:00,5,purchaseid_194,bookid_194,"The ISIS Apocalypse: The History, Strategy, and Doomsday Vision of the Islamic State"
 2018-04-21 01:04:00,4,purchaseid_58,bookid_58,50 Ways to Wear Denim
 2018-03-24 01:17:00,5,purchaseid_62,bookid_62,David Busch's Canon EOS Rebel T6/1300D Guide to Digital SLR Photography (The David Busch Camera Guide Series)
 2018-03-22 08:21:00,4,purchaseid_96,bookid_96,"Cheer Up, Ben Franklin! (Young Historians)"
+2018-03-20 12:08:00,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
 2018-03-20 08:15:00,5,purchaseid_99,bookid_99,Buddy the Soldier Bear
+2018-03-19 12:34:38,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
+2018-03-19 12:34:00,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
 2018-03-05 16:37:00,5,purchaseid_62,bookid_62,David Busch's Canon EOS Rebel T6/1300D Guide to Digital SLR Photography (The David Busch Camera Guide Series)
 2018-02-20 10:45:00,5,purchaseid_79,bookid_79,You Will Never Be Him
 2018-02-10 20:48:00,5,purchaseid_96,bookid_96,"Cheer Up, Ben Franklin! (Young Historians)"
 2018-01-29 20:42:00,5,purchaseid_96,bookid_96,"Cheer Up, Ben Franklin! (Young Historians)"
+2017-12-14 09:20:00,5,purchaseid_150,bookid_150,Answers for Modern Communicators: A Guide to Effective Business Communication
 2017-12-06 11:17:00,5,purchaseid_96,bookid_96,"Cheer Up, Ben Franklin! (Young Historians)"
 2017-11-29 20:55:00,5,purchaseid_62,bookid_62,David Busch's Canon EOS Rebel T6/1300D Guide to Digital SLR Photography (The David Busch Camera Guide Series)
 2017-11-27 19:33:00,5,purchaseid_99,bookid_99,Buddy the Soldier Bear
@@ -227,6 +240,7 @@ review_time,rating,purchase_id,book_id,title
 2017-09-28 23:26:00,5,purchaseid_171,bookid_171,"Exits, Desires, & Slow Fires"
 2017-09-26 16:53:55,5,purchaseid_96,bookid_96,"Cheer Up, Ben Franklin! (Young Historians)"
 2017-08-29 19:43:00,5,purchaseid_99,bookid_99,Buddy the Soldier Bear
+2017-08-29 13:51:00,5,purchaseid_197,bookid_197,THE ESSENTIAL GUIDE TO WRITING WELL AND GETTING PUBLISHED: Bonus Feature ~ Making Decent Dollars Writing Plus Little-Known Reward-Reaping Benefits
 2017-08-24 14:29:00,4,purchaseid_194,bookid_194,"The ISIS Apocalypse: The History, Strategy, and Doomsday Vision of the Islamic State"
 2017-08-15 09:03:00,5,purchaseid_96,bookid_96,"Cheer Up, Ben Franklin! (Young Historians)"
 2017-08-03 20:12:34,5,purchaseid_99,bookid_99,Buddy the Soldier Bear
@@ -260,6 +274,7 @@ review_time,rating,purchase_id,book_id,title
 2016-10-04 05:45:00,5,purchaseid_30,bookid_30,Sugary Sweets (A Taste of Love Series)
 2016-09-09 14:31:00,5,purchaseid_58,bookid_58,50 Ways to Wear Denim
 2016-09-06 04:59:20,5,purchaseid_194,bookid_194,"The ISIS Apocalypse: The History, Strategy, and Doomsday Vision of the Islamic State"
+2016-08-24 09:48:00,5,purchaseid_180,bookid_180,The Sludge
 2016-08-24 07:13:50,5,purchaseid_30,bookid_30,Sugary Sweets (A Taste of Love Series)
 2016-08-23 23:54:18,5,purchaseid_30,bookid_30,Sugary Sweets (A Taste of Love Series)
 2016-08-23 20:23:00,5,purchaseid_30,bookid_30,Sugary Sweets (A Taste of Love Series)

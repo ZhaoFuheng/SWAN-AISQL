@@ -9,6 +9,8 @@ cost from the replayed cost header). Sema's answers are its own samples (its own
 and Palimpzest's. Concurrency is the other runners' 20 (SEMA_LLM_MAX_CONNECTIONS from sema_fork.patch, SET
 threads=1), with SEMA_LLM_TIMEOUT_S so a queued request does not time out (sema_movie.py explains both). Result
 rows go to results/<tag>/QN.csv for eval_agentbench.py (an output over 20 MB as QN.csv.gz, which the scorer reads).
+A query's latency is the shell's own timer over the query statement (the first one that holds a semantic
+string, to the end of the file), after the statements above it have attached or loaded the data (../timing.py).
 
 The TPC-H tables come from the benchmark's parquet files (dataset/tpch/, which swan_queries/ reads): Sema's build
 has neither the tpch nor the parquet extension, so SWAN-AISQL's shell reads the parquet once and Sema's own shell
@@ -126,7 +128,7 @@ def main():
             query = os.path.join(HERE, "sema_queries", name + ".sql")
             meter.reset()
             m0 = meter.upstream_misses()
-            p, dt = S.run_query(S.session(meter.url) + f".read sema_queries/{name}.sql\n", "-csv", cwd=HERE)
+            p, dt = S.run_query(S.query_script(meter.url, query), "-csv", cwd=HERE)
             use = meter.snapshot()
             m1 = meter.upstream_misses()
             err = S.query_error(p, use)

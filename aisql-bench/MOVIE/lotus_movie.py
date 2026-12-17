@@ -5,6 +5,8 @@ Query implementations are VERBATIM from SemBench's official movie lotus_runner.p
 queries/lotus_runner_reference.py): same sem_filter/sem_join/sem_map prompt templates, same head()
 limits, q9/q10 use the sem_map scoring variant (the runner's ranking='map' path, matching the
 published LOTUS metrics' token counts). Scored with movie_common (faithful MovieEvaluator port).
+A query's latency is the wall time of its function, from the suite's table already read into memory and
+the model object built to the rows that are scored (../timing.py).
 
   run (from aisql-bench/MOVIE):  <swan-env>/bin/python lotus_movie.py [q1 q2 ...]
 """
@@ -13,6 +15,7 @@ import os, sys
 if os.environ.get("PYTHONHASHSEED") != "0":
     os.environ["PYTHONHASHSEED"] = "0"
     os.execv(sys.executable, [sys.executable] + sys.argv)
+import functools
 import json
 import time
 import urllib.request
@@ -56,8 +59,15 @@ Review: {reviewText}
 Only provide the score number (1-5) with no other comments."""
 
 
-def reviews_df():
+@functools.lru_cache(maxsize=None)
+def _table():
     return pd.read_csv(os.path.join(DATA, "Reviews.csv"))
+
+
+def reviews_df():
+    """The suite's table, read from its file once (main() reads it before the first query's clock starts);
+    every call gets its own copy."""
+    return _table().copy()
 
 
 def q1():
@@ -200,12 +210,16 @@ def main():
         lm.reset_cache(LOTUS_CACHE_SIZE)   # query-scoped: an earlier query's answers never serve this one
         m0 = cache_misses()
         r0 = cache_requests()
-        t0 = time.time()
+        try:
+            _table()  # the data is in memory before the clock starts
+        except Exception:  # a file that cannot be read fails the query itself, where the failure is recorded
+            pass
+        t0 = time.perf_counter()
         try:
             out, err = QUERIES[name](), None
         except Exception as e:
             out, err = [], repr(e)[:300]
-        dt = time.time() - t0
+        dt = time.perf_counter() - t0
         gold = gt(name)
         P, R, M = score(name, out, gold) if err is None else (0.0, 0.0, 0.0)
         u = lm.stats.physical_usage

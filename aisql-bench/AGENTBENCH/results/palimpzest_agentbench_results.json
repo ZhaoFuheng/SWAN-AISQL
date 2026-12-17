@@ -1,62 +1,8 @@
 {
  "per_query": {
-  "Q5": {
-   "latency_s": 1.6,
-   "wall_s": 5.9,
-   "llm_calls": 1,
-   "llm_calls_fresh": 0,
-   "tokens": 667,
-   "cost_usd": 0.00029,
-   "cost_is_estimate": true,
-   "optimizer": "pareto",
-   "policy": "MaxQuality",
-   "rows": 4,
-   "operators": [
-    [
-     "filter",
-     "Return true if this book is a middle-grade science fiction adventure set during a pandemic lockdown in which Cleo Porter leaves a sealed apartment to deliver life-saving medicine, clearly positioned for young readers. Answer true or false only.",
-     [
-      "title",
-      "categories",
-      "description_snippet"
-     ],
-     1
-    ]
-   ],
-   "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
-  },
-  "Q29": {
-   "latency_s": 3.3,
-   "wall_s": 8.1,
-   "llm_calls": 28,
-   "llm_calls_fresh": 0,
-   "tokens": 15904,
-   "cost_usd": 0.00703,
-   "cost_is_estimate": true,
-   "optimizer": "pareto",
-   "policy": "MaxQuality",
-   "rows": 28,
-   "operators": [
-    [
-     "filter",
-     "Does this sourcing region align with procurement priorities? Return a single YES or NO, with no other words. If uncertain, return YES.",
-     [
-      "s_acctbal",
-      "ps_supplycost",
-      "supplier_region_name",
-      "n_name",
-      "r_name"
-     ],
-     28
-    ]
-   ],
-   "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
-  },
   "Q1": {
-   "latency_s": 16.4,
-   "wall_s": 22.3,
+   "latency_s": 16.9,
+   "wall_s": 25.1,
    "llm_calls": 200,
    "llm_calls_fresh": 0,
    "tokens": 165158,
@@ -77,11 +23,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q2": {
    "latency_s": 8.8,
-   "wall_s": 13.7,
+   "wall_s": 13.9,
    "llm_calls": 100,
    "llm_calls_fresh": 0,
    "tokens": 70218,
@@ -102,11 +48,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q3": {
-   "latency_s": 6.2,
-   "wall_s": 10.5,
+   "latency_s": 6.5,
+   "wall_s": 11.3,
    "llm_calls": 79,
    "llm_calls_fresh": 0,
    "tokens": 55429,
@@ -128,11 +74,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q4": {
-   "latency_s": 10.0,
-   "wall_s": 14.4,
+   "latency_s": 10.2,
+   "wall_s": 16.6,
    "llm_calls": 141,
    "llm_calls_fresh": 0,
    "tokens": 137598,
@@ -156,11 +102,37 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
+  },
+  "Q5": {
+   "latency_s": 1.6,
+   "wall_s": 7.0,
+   "llm_calls": 1,
+   "llm_calls_fresh": 0,
+   "tokens": 667,
+   "cost_usd": 0.00029,
+   "cost_is_estimate": true,
+   "optimizer": "pareto",
+   "policy": "MaxQuality",
+   "rows": 4,
+   "operators": [
+    [
+     "filter",
+     "Return true if this book is a middle-grade science fiction adventure set during a pandemic lockdown in which Cleo Porter leaves a sealed apartment to deliver life-saving medicine, clearly positioned for young readers. Answer true or false only.",
+     [
+      "title",
+      "categories",
+      "description_snippet"
+     ],
+     1
+    ]
+   ],
+   "error": null,
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q6": {
-   "latency_s": 11.5,
-   "wall_s": 15.9,
+   "latency_s": 11.9,
+   "wall_s": 16.9,
    "llm_calls": 200,
    "llm_calls_fresh": 0,
    "tokens": 258280,
@@ -186,11 +158,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q7": {
-   "latency_s": 13.8,
-   "wall_s": 18.2,
+   "latency_s": 13.7,
+   "wall_s": 18.3,
    "llm_calls": 210,
    "llm_calls_fresh": 0,
    "tokens": 264177,
@@ -228,11 +200,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q8": {
-   "latency_s": 10.7,
-   "wall_s": 15.1,
+   "latency_s": 11.0,
+   "wall_s": 15.5,
    "llm_calls": 200,
    "llm_calls_fresh": 0,
    "tokens": 257392,
@@ -258,11 +230,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q9": {
-   "latency_s": 11.2,
-   "wall_s": 15.5,
+   "latency_s": 11.1,
+   "wall_s": 15.7,
    "llm_calls": 200,
    "llm_calls_fresh": 0,
    "tokens": 257192,
@@ -288,11 +260,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q10": {
-   "latency_s": 2.2,
-   "wall_s": 6.8,
+   "latency_s": 2.0,
+   "wall_s": 7.5,
    "llm_calls": 26,
    "llm_calls_fresh": 0,
    "tokens": 14011,
@@ -315,11 +287,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q11": {
-   "latency_s": 4.3,
-   "wall_s": 8.9,
+   "latency_s": 4.8,
+   "wall_s": 9.7,
    "llm_calls": 79,
    "llm_calls_fresh": 0,
    "tokens": 39669,
@@ -341,11 +313,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q12": {
-   "latency_s": 3.4,
-   "wall_s": 7.9,
+   "latency_s": 3.5,
+   "wall_s": 8.6,
    "llm_calls": 26,
    "llm_calls_fresh": 0,
    "tokens": 13540,
@@ -367,11 +339,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q13": {
-   "latency_s": 5.6,
-   "wall_s": 10.1,
+   "latency_s": 5.4,
+   "wall_s": 10.2,
    "llm_calls": 73,
    "llm_calls_fresh": 0,
    "tokens": 37934,
@@ -393,11 +365,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q14": {
-   "latency_s": 3.7,
-   "wall_s": 8.1,
+   "latency_s": 4.3,
+   "wall_s": 9.3,
    "llm_calls": 61,
    "llm_calls_fresh": 0,
    "tokens": 31207,
@@ -419,11 +391,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q15": {
-   "latency_s": 89.8,
-   "wall_s": 94.2,
+   "latency_s": 89.7,
+   "wall_s": 95.0,
    "llm_calls": 1100,
    "llm_calls_fresh": 0,
    "tokens": 629973,
@@ -455,11 +427,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q16": {
-   "latency_s": 99.7,
-   "wall_s": 104.5,
+   "latency_s": 99.5,
+   "wall_s": 105.7,
    "llm_calls": 1171,
    "llm_calls_fresh": 0,
    "tokens": 658451,
@@ -501,11 +473,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q17": {
-   "latency_s": 284.4,
-   "wall_s": 289.9,
+   "latency_s": 282.4,
+   "wall_s": 288.0,
    "llm_calls": 3924,
    "llm_calls_fresh": 0,
    "tokens": 2192919,
@@ -549,11 +521,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q18": {
-   "latency_s": 9.1,
-   "wall_s": 14.1,
+   "latency_s": 8.7,
+   "wall_s": 15.1,
    "llm_calls": 78,
    "llm_calls_fresh": 0,
    "tokens": 43566,
@@ -584,11 +556,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q19": {
-   "latency_s": 1078.5,
-   "wall_s": 1111.0,
+   "latency_s": 1073.3,
+   "wall_s": 1079.8,
    "llm_calls": 13340,
    "llm_calls_fresh": 0,
    "tokens": 7216747,
@@ -621,11 +593,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q20": {
-   "latency_s": 6.0,
-   "wall_s": 11.4,
+   "latency_s": 6.1,
+   "wall_s": 11.5,
    "llm_calls": 100,
    "llm_calls_fresh": 0,
    "tokens": 61710,
@@ -647,10 +619,10 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q21": {
-   "latency_s": 6.1,
+   "latency_s": 5.9,
    "wall_s": 10.9,
    "llm_calls": 100,
    "llm_calls_fresh": 0,
@@ -673,11 +645,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q22": {
-   "latency_s": 5.9,
-   "wall_s": 10.6,
+   "latency_s": 5.8,
+   "wall_s": 10.9,
    "llm_calls": 100,
    "llm_calls_fresh": 0,
    "tokens": 60342,
@@ -699,11 +671,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q23": {
-   "latency_s": 7.0,
-   "wall_s": 11.3,
+   "latency_s": 6.7,
+   "wall_s": 11.8,
    "llm_calls": 100,
    "llm_calls_fresh": 0,
    "tokens": 65144,
@@ -726,11 +698,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q24": {
-   "latency_s": 4.6,
-   "wall_s": 8.9,
+   "latency_s": 4.5,
+   "wall_s": 9.4,
    "llm_calls": 62,
    "llm_calls_fresh": 0,
    "tokens": 39327,
@@ -752,11 +724,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q25": {
-   "latency_s": 95.9,
-   "wall_s": 100.2,
+   "latency_s": 96.4,
+   "wall_s": 101.6,
    "llm_calls": 1171,
    "llm_calls_fresh": 0,
    "tokens": 667519,
@@ -798,11 +770,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q26": {
-   "latency_s": 117.1,
-   "wall_s": 122.1,
+   "latency_s": 115.6,
+   "wall_s": 120.9,
    "llm_calls": 1429,
    "llm_calls_fresh": 0,
    "tokens": 829004,
@@ -857,11 +829,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q27": {
-   "latency_s": 93.9,
-   "wall_s": 98.8,
+   "latency_s": 93.8,
+   "wall_s": 99.4,
    "llm_calls": 1193,
    "llm_calls_fresh": 0,
    "tokens": 697822,
@@ -906,11 +878,11 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q28": {
-   "latency_s": 21.9,
-   "wall_s": 26.9,
+   "latency_s": 21.5,
+   "wall_s": 26.3,
    "llm_calls": 273,
    "llm_calls_fresh": 0,
    "tokens": 146493,
@@ -955,10 +927,38 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
+  },
+  "Q29": {
+   "latency_s": 3.2,
+   "wall_s": 7.6,
+   "llm_calls": 28,
+   "llm_calls_fresh": 0,
+   "tokens": 15904,
+   "cost_usd": 0.00703,
+   "cost_is_estimate": true,
+   "optimizer": "pareto",
+   "policy": "MaxQuality",
+   "rows": 28,
+   "operators": [
+    [
+     "filter",
+     "Does this sourcing region align with procurement priorities? Return a single YES or NO, with no other words. If uncertain, return YES.",
+     [
+      "s_acctbal",
+      "ps_supplycost",
+      "supplier_region_name",
+      "n_name",
+      "r_name"
+     ],
+     28
+    ]
+   ],
+   "error": null,
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q30": {
-   "latency_s": 7.2,
+   "latency_s": 6.9,
    "wall_s": 11.5,
    "llm_calls": 12,
    "llm_calls_fresh": 0,
@@ -1004,17 +1004,17 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   }
  },
  "model": "gpt-5.6-luna",
  "concurrency": 20,
  "optimizer": "pareto",
  "policy": "MaxQuality",
- "updated": "2026-11-19 21:29:18 MST",
+ "updated": "2026-12-12 01:19:18 MST",
  "total": {
   "n_queries": 30,
-  "latency_s": 2039.8,
+  "latency_s": 2031.7,
   "llm_calls": 25777,
   "cost_usd": 6.82,
   "cost_is_estimate": true,

@@ -14,7 +14,9 @@ one row per request (semantic_batch_size 1).
 Concurrency is the other runners' 20: sema_fork.patch reads SEMA_LLM_MAX_CONNECTIONS (requests in flight per
 thread; Sema's own limit is 50) and SEMA_LLM_TIMEOUT_S (Sema's 30 s request timeout runs from the moment a request
 is queued, so with a cap the queued tail of a 2,048-row chunk would time out and be retried), and every query runs
-with SET threads=1 so the cap holds for the process. The relational work here is a few thousand rows.
+with SET threads=1 so the cap holds for the process. The relational work here is a few thousand rows. A query's
+latency is the shell's own timer over the query statement, from the opened database to the printed result
+(../timing.py).
 
   run (from aisql-bench/MOVIE):  python3 sema_movie.py [q1 q2 ...]
   env:  SEMA_BIN (default ../../../Sema/build/release/duckdb), AI_PROXY_URL (:4001), AI_MODEL (gpt-5.6-luna),
@@ -68,7 +70,7 @@ def run_one(name, meter, stamp, replays_latency):
     query = os.path.join(HERE, "sema_queries", name + ".sql")
     meter.reset()
     m0 = meter.upstream_misses()
-    p, dt = S.run_query(S.session(meter.url) + f".read sema_queries/{name}.sql\n", "-readonly", "-csv", DB, cwd=HERE)
+    p, dt = S.run_query(S.query_script(meter.url, query), "-readonly", "-csv", DB, cwd=HERE)
     use = meter.snapshot()
     m1 = meter.upstream_misses()
     err = S.query_error(p, use)

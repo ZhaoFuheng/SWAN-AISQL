@@ -1,0 +1,14 @@
+BlendSQL MMQA gpt-5.6-luna via http://localhost:4021  concurrency=20  sf200  serial  queries=['q1', 'q2a', 'q2b', 'q3a', 'q3f', 'q4', 'q5', 'q6a', 'q6b', 'q6c', 'q7']
+q1    lat=    0.8s calls=     1 fresh=    0 tok=      193 ~$0.0000  n=1/1  P=1.0 R=1.0 F1=1.0
+q2a   lat=   69.6s calls=  1200 fresh=    0 tok=   587018 ~$0.1568  n=99/5  P=0.051 R=1.0 F1=0.096
+q2b   lat=   84.8s calls=  1400 fresh=    0 tok=   686710 ~$0.1883  n=99/5  P=0.051 R=1.0 F1=0.096
+q3a   lat=   10.1s calls=   200 fresh=    0 tok=    43805 ~$0.0120  n=20/13  P=0.65 R=1.0 F1=0.788
+q3f   lat=    8.5s calls=   200 fresh=    0 tok=    43314 ~$0.0112  n=4/3  P=0.75 R=1.0 F1=0.857
+q4    lat=    2.6s calls=    24 fresh=    0 tok=     8154 ~$0.0029  n=57/39  P=0.596 R=0.872 F1=0.708
+q5    lat=    0.9s calls=     1 fresh=    0 tok=     2919 ~$0.0006  n=1/1  P=1.0 R=1.0 F1=1.0
+q6a   lat=    6.8s calls=   176 fresh=    0 tok=    23628 ~$0.0058  n=1/1  P=1.0 R=1.0 F1=1.0
+q6b   lat=    7.3s calls=   176 fresh=    0 tok=    23786 ~$0.0060  n=1/1  P=1.0 R=1.0 F1=1.0
+q6c   lat=    7.7s calls=   176 fresh=    0 tok=    24998 ~$0.0074  n=5/5  P=1.0 R=1.0 F1=1.0
+q7    lat= 1576.1s calls= 27000 fresh=    0 tok= 13137391 ~$3.5193  n=539/5  P=0.012 R=1.0 F1=0.024
+TOTAL(11q)  latency=1775.2s  calls=30554  ~cost=$3.9105  tokens=14581916  macro-f1=0.688
+

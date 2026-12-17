@@ -6,7 +6,9 @@ data, model, proxy and metrics (movie_common) as swan_movie.py and lotus_movie.p
 PLOP is text-only, so this is the one SemBench suite it runs in full. Its prompts carry its own answer-format
 suffix, so its verdicts are independent samples (like LOTUS's), not the shared samples of the hybrid bench.
 Calls = proxy hits+misses delta per query; tokens from PLOP's own log (its /v1/responses path carries no cost
-header through the proxy), cost ESTIMATED at the luna list price used by the hybrid-bench runner.
+header through the proxy), cost ESTIMATED at the luna list price used by the hybrid-bench runner. A query's latency
+is the shell's own timer over the query statement, after the file's CREATE TABLE has loaded the data
+(../timing.py).
 
   run:  python3 plop_movie.py [q1 q2 ...]
   env:  PLOP_BIN (the fork's duckdb shell: ../../../Morrila, built with aisql-bench/plop_fork.patch), AI_PROXY_URL (:4001),
@@ -26,6 +28,8 @@ from datetime import datetime, timezone
 from movie_common import gt, metric_fields, metric_tag, score
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
 BIN = os.environ.get("PLOP_BIN", os.path.join(HERE, "..", "..", "..", "Morrila", "build", "release", "duckdb"))
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
 MODEL = os.environ.get("AI_MODEL", "gpt-5.6-luna")
@@ -49,10 +53,18 @@ def stats():
 def run_one(name, stamp):
     log0 = os.path.getsize(LOG_PATH) if os.path.exists(LOG_PATH) else 0
     r0, m0 = stats()
+    # the file's text goes to the shell as it is (no newline translation), with the shell's timer on from the
+    # query statement: the statement above it loads the data
+    with open(os.path.join(HERE, "plop_queries", name + ".sql"), encoding="utf-8", newline="") as fh:
+        script = timing.timed(*timing.split_setup(fh.read(), timing.PLOP_CALL))
     t0 = time.time()
-    p = subprocess.run([BIN, "-csv", "-c", f".read plop_queries/{name}.sql"], env=ENV, text=True,
+    p = subprocess.run([BIN, "-csv"], input=script, env=ENV, encoding="utf-8",
                        capture_output=True, cwd=HERE, timeout=7200)
     dt = time.time() - t0
+    seconds = timing.shell_seconds(p.stdout)
+    if seconds is not None:  # no timer line (the shell stopped before the query finished): the shell's wall time
+        dt = seconds
+    stdout = timing.without_timer(p.stdout)  # the timer's line is not a row of the result
     r1, m1 = stats()
     p_tok = c_tok = 0
     n_prompts = None
@@ -69,7 +81,7 @@ def run_one(name, stamp):
     err = None
     if p.returncode != 0 or "Error" in p.stderr:
         err = "sql: " + (p.stderr.strip().splitlines()[-1] if p.stderr.strip() else "nonzero exit")[:200]
-    rows = list(csv.reader(io.StringIO(p.stdout))) if p.stdout.strip() else []
+    rows = list(csv.reader(io.StringIO(stdout))) if stdout.strip() else []
     out = [tuple(r) for r in rows[1:]]  # the shell's CSV mode prints a header row
     gold = gt(name)
     P, R, M = score(name, out, gold) if err is None else (0.0, 0.0, 0.0)

@@ -2,10 +2,10 @@
  "model": "gpt-5.6-luna",
  "mode": "costmodel",
  "concurrency": "20",
- "updated": "2026-11-20 13:10:47 MST",
+ "updated": "2026-12-12 20:35:38 MST",
  "per_query": {
   "q1": {
-   "latency_s": 12.9,
+   "latency_s": 13.0,
    "llm_calls_fresh": 0,
    "llm_calls": 159,
    "cache_hits": null,
@@ -19,10 +19,10 @@
    "recall": 1.0,
    "quality": 1.0,
    "error": null,
-   "ran_at": "2026-11-20 13:10:47 MST"
+   "ran_at": "2026-12-12 20:35:38 MST"
   },
   "q2": {
-   "latency_s": 14.2,
+   "latency_s": 14.1,
    "llm_calls_fresh": 0,
    "llm_calls": 119,
    "cache_hits": null,
@@ -36,50 +36,50 @@
    "recall": 0.8,
    "quality": 0.8,
    "error": null,
-   "ran_at": "2026-11-20 13:10:47 MST"
+   "ran_at": "2026-12-12 20:35:38 MST"
   },
   "q5": {
-   "latency_s": 20.5,
+   "latency_s": 14.6,
    "llm_calls_fresh": 0,
-   "llm_calls": 151,
+   "llm_calls": 149,
    "cache_hits": null,
-   "tokens": 26072,
+   "tokens": 26634,
    "reasoning_tokens": null,
-   "cost_usd": 0.01569,
+   "cost_usd": 0.01515,
    "cost_is_estimate": true,
    "n_out": 10,
    "n_gold": 32288,
-   "precision": 0.875,
+   "precision": 0.778,
    "recall": 0.7,
-   "quality": 0.778,
+   "quality": 0.737,
    "error": null,
-   "ran_at": "2026-11-20 13:10:47 MST"
+   "ran_at": "2026-12-12 20:35:38 MST"
   },
   "q6": {
-   "latency_s": 13.2,
+   "latency_s": 14.2,
    "llm_calls_fresh": 0,
-   "llm_calls": 153,
+   "llm_calls": 155,
    "cache_hits": null,
-   "tokens": 25099,
+   "tokens": 25668,
    "reasoning_tokens": null,
-   "cost_usd": 0.01331,
+   "cost_usd": 0.0128,
    "cost_is_estimate": true,
    "n_out": 10,
    "n_gold": 32736,
-   "precision": 0.8,
-   "recall": 0.8,
-   "quality": 0.8,
+   "precision": 0.4,
+   "recall": 0.4,
+   "quality": 0.4,
    "error": null,
-   "ran_at": "2026-11-20 13:10:47 MST"
+   "ran_at": "2026-12-12 20:35:38 MST"
   }
  },
  "total": {
   "n_queries": 4,
-  "latency_s": 60.8,
-  "cost_usd": 0.0362,
+  "latency_s": 55.9,
+  "cost_usd": 0.0352,
   "cost_is_estimate": true,
-  "tokens": 70352,
+  "tokens": 71483,
   "llm_calls": 582,
-  "macro_quality": 0.845
+  "macro_quality": 0.734
  }
 }

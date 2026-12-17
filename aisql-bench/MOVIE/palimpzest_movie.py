@@ -29,15 +29,19 @@ DATA = os.path.join(HERE, "data", "sf_2000")
 
 
 def run_one(name, stamp):
-    t0 = time.time()  # wall time of the whole subprocess, interpreter start-up included; latency_s is the query's own time
+    t0 = time.time()  # wall_s: the whole subprocess, interpreter start-up included
     res = P.run_query(MODULE, name, DATA)
     dt = time.time() - t0
     out = [tuple(P.cell(v, integral_as_int=name not in AGG_QUERIES) for v in row) for row in res["rows"]]
     gold = gt(name)
     err = res["error"]
     Pq, R, M = score(name, out, gold) if err is None else (0.0, 0.0, 0.0)
-    # latency_s = Palimpzest's own execution time of the plan (its execution_stats), wall_s = the subprocess
-    rec = {"latency_s": round(res.get("stats", {}).get("total_execution_time", res["seconds"]), 1), "wall_s": round(dt, 1), "llm_calls_fresh": res["llm_calls_fresh"], "llm_calls": res["llm_calls"], "cache_hits": None,
+    # latency_s = the wall time of the program inside Palimpzest's interpreter, from its loaded tables to its rows
+    # (../timing.py; for a query that failed or timed out, the wall time of the subprocess, see palimpzest_common);
+    # pz_execution_s = Palimpzest's own count of its optimizer and execution time (its execution_stats)
+    pz_time = res.get("stats", {}).get("total_execution_time")
+    rec = {"latency_s": round(res["seconds"], 1), "pz_execution_s": None if pz_time is None else round(pz_time, 1),
+           "wall_s": round(dt, 1), "llm_calls_fresh": res["llm_calls_fresh"], "llm_calls": res["llm_calls"], "cache_hits": None,
            "tokens": res["tokens"], "reasoning_tokens": None, "cost_usd": res["cost_usd"], "cost_is_estimate": True,
            "optimizer": P.OPTIMIZER, "policy": P.POLICY, "pz_stats": res.get("stats", {}),
            "n_out": len(out), "n_gold": len(gold), **metric_fields(name, Pq, R),

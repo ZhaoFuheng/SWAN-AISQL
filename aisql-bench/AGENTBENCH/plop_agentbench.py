@@ -7,7 +7,9 @@ SEMANTIC_OPTIMIZER=true, DUCKDB_SEMANTIC_MODE=costmodel, workers pinned to our c
 model gpt-5.6-luna, routed via the :4001 recording proxy (LLM_API_URL patch). True call
 counting = proxy hits+misses delta; tokens from the proxy's prompt/completion counters; cost
 ESTIMATED from tokens at luna list price (their /v1/responses path bypasses litellm's cost
-header on replay). Result rows go to results/plop/QN.csv for cross-system agreement.
+header on replay). Result rows go to results/plop/QN.csv for cross-system agreement. A query's latency is the
+shell's own timer over the query statement (the first one that calls a semantic function, to the end of the
+file), after the statements above it have loaded the data (../timing.py).
 
   run:  python3 plop_agentbench.py [Q1 Q2 ...]
   env:  PLOP_ROOT (the public Morrila clone, default ../../../Morrila), PLOP_BIN (its shell, default
@@ -23,6 +25,8 @@ import urllib.request
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
 ROOT = os.environ.get("PLOP_ROOT", os.path.normpath(os.path.join(HERE, "..", "..", "..", "Morrila")))
 BIN = os.environ.get("PLOP_BIN", os.path.join(ROOT, "build", "release", "duckdb"))
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
@@ -60,10 +64,18 @@ def main():
     for name in which:
         log0 = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         r0, m0, pt0, ct0 = stats()
+        # the file's text goes to the shell as it is (no newline translation; a relative PLOP_QUERY_DIR is read
+        # from the PLOP tree, the shell's directory), with the shell's timer on from the query statement: the
+        # statements above it load the data
+        with open(os.path.join(ROOT, QUERY_DIR, name + ".sql"), encoding="utf-8", newline="") as fh:
+            script = timing.timed(*timing.split_setup(fh.read(), timing.PLOP_CALL))
         t0 = time.time()
-        p = subprocess.run([BIN, "-csv", "-c", f".read {QUERY_DIR}/{name}.sql"],
-                           env=ENV, text=True, capture_output=True, cwd=ROOT, timeout=3000)
+        p = subprocess.run([BIN, "-csv"], input=script,
+                           env=ENV, encoding="utf-8", capture_output=True, cwd=ROOT, timeout=3000)
         dt = time.time() - t0
+        seconds = timing.shell_seconds(p.stdout)
+        if seconds is not None:  # no timer line (the shell stopped before the query finished): the shell's wall time
+            dt = seconds
         r1, m1, pt1, ct1 = stats()
         # tokens from PLOP's own per-process log (responses-API usage; proxy counters do not parse it)
         p_tok = c_tok = 0
@@ -80,7 +92,7 @@ def main():
         err = None
         if p.returncode != 0 or "Error" in p.stderr:
             err = (p.stderr.strip().split("\n")[-1] or "nonzero exit")[:300]
-        out = p.stdout.strip()
+        out = timing.without_timer(p.stdout).strip()  # the timer's line is not a row of the result
         rows = max(0, len(out.split("\n")) - 1) if out else 0
         cost = round(p_tok / 1e6 * P_IN + c_tok / 1e6 * P_OUT, 5)
         rec = {"latency_s": round(dt, 1), "llm_calls": r1 - r0, "llm_calls_fresh": m1 - m0,

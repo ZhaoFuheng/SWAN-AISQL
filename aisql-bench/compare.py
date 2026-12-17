@@ -97,7 +97,7 @@ def main():
     flight = shared(summaries, "number of requests in flight", in_flight)
     runs = [(name, s["per_query"]) for name, s in summaries]
     # every query any system ran, in the first system's order; a system that did not run one shows n/a
-    # (PLOP and BlendSQL do not support images: ECOMM / MMQA are not run for them)
+    # (PLOP and Sema take no images: ECOMM / MMQA are not run for them)
     queries = list(runs[0][1])
     for _, r in runs[1:]:
         queries += [q for q in r if q not in queries]

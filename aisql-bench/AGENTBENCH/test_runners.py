@@ -23,6 +23,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE_ENGINE = ("#!/bin/sh\ncat > /dev/null\n"
                "printf 'id\\n7\\n===USAGE===\\nchat,hits,tok,cost,hedged\\n3,1,40,0.00125,0\\n'\n")
 
+# the same shell with its timer on: its line follows the query's rows, and says the query took 12.345 s
+TIMED_ENGINE = ("#!/bin/sh\ncat > \"$FAKE_SCRIPT\"\n"
+                "printf 'id\\n7\\nRun Time (s): real 12.345 user 0.5 sys 0.1\\n===USAGE===\\nchat,hits,tok,cost,hedged\\n3,1,40,0.00125,0\\n'\n")
+
 # stands in for the blendsql package: one answer row, and the counters the runner reads from the result
 FAKE_BLENDSQL = {
     "__init__.py": ("import pandas as pd\n"
@@ -31,9 +35,12 @@ FAKE_BLENDSQL = {
                     "class BlendSQL:\n"
                     "    def __init__(self, db, model=None, ingredients=None):\n        pass\n"
                     "    def execute(self, query):\n        return _Smoothie()\n"),
-    "db.py": ("class _Con:\n    def sql(self, stmt):\n        pass\n"
+    "db.py": ("import os, time\n"
+              "class _Con:\n    def sql(self, stmt):\n        pass\n"
               "class DuckDB:\n    con = _Con()\n"
-              "    @classmethod\n    def from_pandas(cls, frames):\n        return cls()\n"),
+              "    @classmethod\n    def from_pandas(cls, frames):\n"
+              "        time.sleep(float(os.environ.get('FAKE_BUILD_SECONDS', '0')))  # how long building the engine takes\n"
+              "        return cls()\n"),
     "ingredients.py": "class LLMMap:\n    pass\nclass LLMQA:\n    pass\n",
     "models.py": "class OpenAI:\n    def __init__(self, model, api_key=None, base_url=None):\n        pass\n",
 }
@@ -83,6 +90,7 @@ def sandbox(tmp, runner, query_dir, text):
     root = os.path.join(tmp, "aisql-bench", "AGENTBENCH")
     os.makedirs(os.path.join(root, query_dir))
     shutil.copy(os.path.join(HERE, runner), root)
+    shutil.copy(os.path.join(os.path.dirname(HERE), "timing.py"), os.path.dirname(root))  # the runners' shared clock
     for q in ("Q1", "Q2"):
         with open(os.path.join(root, query_dir, q + ".sql"), "w") as f:
             f.write(text)
@@ -99,16 +107,16 @@ def records(root, runner, **env):
         return json.load(f)["per_query"], p.stdout
 
 
-def swan_run(tmp, proxy_url):
-    root = sandbox(tmp, "swan_agentbench.py", "swan_queries", "SELECT 7 AS id;\n")
+def swan_run(tmp, proxy_url, text="SELECT 7 AS id;\n", engine_text=FAKE_ENGINE, **env):
+    root = sandbox(tmp, "swan_agentbench.py", "swan_queries", text)
     engine = os.path.join(tmp, "duckdb")
     with open(engine, "w") as f:
-        f.write(FAKE_ENGINE)
+        f.write(engine_text)
     os.chmod(engine, 0o755)
-    return records(root, "swan_agentbench.py", DUCKDB_BIN=engine, AI_PROXY_URL=proxy_url, SWAN_TAG="t")
+    return records(root, "swan_agentbench.py", DUCKDB_BIN=engine, AI_PROXY_URL=proxy_url, SWAN_TAG="t", **env)
 
 
-def blendsql_run(tmp, proxy_url):
+def blendsql_run(tmp, proxy_url, **env):
     root = sandbox(tmp, "blendsql_agentbench.py", "blendsql_queries", BLENDSQL_QUERY)
     package = os.path.join(tmp, "fake", "blendsql")
     os.makedirs(package)
@@ -116,7 +124,7 @@ def blendsql_run(tmp, proxy_url):
         with open(os.path.join(package, name), "w") as f:
             f.write(text)
     return records(root, "blendsql_agentbench.py", PYTHONPATH=os.path.dirname(package), AI_PROXY_URL=proxy_url,
-                   BLENDSQL_TAG="t")
+                   BLENDSQL_TAG="t", **env)
 
 
 def test_the_swan_runner_records_the_calls_new_to_the_cache():
@@ -133,6 +141,43 @@ def test_the_swan_runner_records_no_count_without_the_proxys_counter():
         recs, out = swan_run(tmp, closed_port())
         assert recs["Q1"]["llm_calls_fresh"] is None and recs["Q2"]["llm_calls_fresh"] is None, recs
         assert recs["Q1"]["llm_calls"] == 3 and recs["Q1"]["error"] is None and "fresh=  None" in out, (recs, out)
+
+
+def test_the_swan_runner_times_the_query_with_the_shells_timer():
+    # a query file as the bench's are: statements that load data, then the one that asks the model
+    text = ("-- Q: a question; with a semicolon\nCREATE TABLE t AS SELECT * FROM read_csv_auto('./dataset/t.csv');\n"
+            "CREATE TEMP TABLE s AS SELECT * FROM t ORDER BY id LIMIT 100;\n\n"
+            "-- the query\nSELECT id FROM s WHERE ai_filter('Is it; so? ' || id || e'\\n Answer yes or no.');\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        script = os.path.join(tmp, "script")
+        recs, out = swan_run(tmp, closed_port(), text, TIMED_ENGINE, FAKE_SCRIPT=script)
+        # the latency is the timer's, not the wall time of the stand-in shell (a few milliseconds)
+        assert recs["Q1"]["latency_s"] == 12.3 and recs["Q1"]["error"] is None and "lat=   12.3s" in out, (recs, out)
+        # the timer's line is not a row: one row counted, and the saved rows are the query's alone
+        assert recs["Q1"]["rows"] == 1 and recs["Q1"]["llm_calls"] == 3, recs
+        with open(os.path.join(tmp, "aisql-bench", "AGENTBENCH", "results", "t", "Q1.csv")) as f:
+            assert f.read() == "id\n7\n"
+        with open(script) as f:
+            sent = f.read()
+        # the file's text is all there, in order; the timer is on for the query statement alone
+        assert sent.replace(".timer on\n", "").replace(".timer off\n", "").count(text) == 1, sent
+        before, rest = sent.split(".timer on\n")
+        timed, after = rest.split(".timer off\n")
+        assert before.endswith("LIMIT 100;\n") and ".mode csv\n.headers on\n" in before and "ai_filter(" not in before.split(".headers on\n")[1].split("--")[0]
+        assert timed == "\n-- the query\nSELECT id FROM s WHERE ai_filter('Is it; so? ' || id || e'\\n Answer yes or no.');\n", timed
+        assert after.lstrip("\n").startswith(".print ===USAGE===\nSELECT ") and "ai_usage()" in after, after
+
+
+def test_the_swan_runner_falls_back_to_the_shells_wall_time():
+    with tempfile.TemporaryDirectory() as tmp:  # the stand-in shell of the tests above prints no timer line
+        recs, _ = swan_run(tmp, closed_port())
+        assert 0 <= recs["Q1"]["latency_s"] < 12.3 and recs["Q1"]["rows"] == 1 and recs["Q1"]["error"] is None, recs
+
+
+def test_the_blendsql_runner_starts_its_clock_on_a_built_engine():
+    with tempfile.TemporaryDirectory() as tmp:  # building the engine takes 1.5 s here, and is no part of the latency
+        recs, _ = blendsql_run(tmp, closed_port(), FAKE_BUILD_SECONDS="1.5")
+        assert recs["Q1"]["latency_s"] <= 1.0 and recs["Q2"]["latency_s"] <= 1.0 and recs["Q1"]["error"] is None, recs
 
 
 def test_the_blendsql_runner_records_the_calls_new_to_the_cache():
