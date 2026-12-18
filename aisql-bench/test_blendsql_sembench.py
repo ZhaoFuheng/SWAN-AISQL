@@ -133,7 +133,7 @@ class Stub:
             def do_GET(self):
                 if self.path.startswith("/cache/stats"):
                     with stub.lock:
-                        stats = {"hits": stub.calls, "misses": 0, "in_flight": stub.busy, **stub.served}
+                        stats = {"hits": stub.calls, "misses": 0, "in_flight": stub.busy, "no_usage": 0, **stub.served}
                     self._send(json.dumps(stats).encode(), "application/json")
                 else:
                     self.send_error(404)

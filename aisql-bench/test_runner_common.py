@@ -53,6 +53,11 @@ def tokens(prompt, cached, written, completion):
     return dict(zip(runner_common.PRICED, (prompt, cached, written, completion)))
 
 
+def counted(prompt, cached, written, completion, no_usage=0):
+    """What a reading of the proxy holds about tokens: the four counts and the answers that had no usage."""
+    return {**tokens(prompt, cached, written, completion), runner_common.UNCOUNTED: no_usage}
+
+
 def test_a_cost_prices_each_of_the_four_kinds_of_token():
     """Cached and cache-write tokens are part of the prompt tokens, and each kind has its own price: the cost is
     the one the meter gives the same usage, which is the cost header's."""
@@ -100,7 +105,7 @@ class Proxy:
 
 
 def test_a_query_is_priced_from_the_tokens_the_proxy_returned_while_it_ran():
-    counts = {"hits": 7, "misses": 2, "errors": 0, "in_flight": 0, **tokens(5000, 100, 2000, 300)}
+    counts = {"hits": 7, "misses": 2, "errors": 0, "in_flight": 0, **counted(5000, 100, 2000, 300, no_usage=4)}
     with Proxy(dict(counts)) as proxy:
         before = runner_common.reading(proxy.url)
         assert before == counts
@@ -137,8 +142,10 @@ def test_a_cost_is_not_known_without_the_proxys_four_counts():
     with Proxy({"hits": 7, "misses": 0, "prompt_tokens": 5000, "completion_tokens": 300}) as old:
         two_counts = runner_common.reading(old.url)
         assert two_counts == old.stats and runner_common.calls_between(two_counts, two_counts) == 0
-    known = tokens(10, 0, 0, 1)
-    for before, after in (({}, known), (known, {}), ({}, {}), (two_counts, known), (known, two_counts)):
+    known, four_counts = counted(10, 0, 0, 1), tokens(10, 0, 0, 1)        # the second: no count of unread usages
+    assert runner_common.tokens_between(known, known) == tokens(0, 0, 0, 0)
+    for before, after in (({}, known), (known, {}), ({}, {}), (two_counts, known), (known, two_counts),
+                          (four_counts, known), (known, four_counts), (four_counts, four_counts)):
         used = runner_common.tokens_between(before, after)
         assert used == dict.fromkeys(runner_common.PRICED)
         assert runner_common.cost("gpt-5.6-luna", used) is None
@@ -147,6 +154,30 @@ def test_a_cost_is_not_known_without_the_proxys_four_counts():
     assert runner_common.total_cost([{"cost_usd": 0.1}, {"cost_usd": 0.25}]) == 0.35
     assert runner_common.total_cost([{"cost_usd_est": 0.1}], "cost_usd_est") == 0.1
     assert runner_common.usd(None) == "n/a" and runner_common.usd(0.12345) == "0.1235"
+
+
+def test_a_query_with_an_answer_of_unknown_tokens_has_no_cost(capsys):
+    """The proxy could not read the usage of an answer it returned (a stream cut short, a body with none): its
+    tokens are in none of the four counts, so the query's cost is not known. It is not the cost of the rest."""
+    before = counted(5000, 100, 2000, 300, no_usage=1)
+    after = counted(5000 + 1047, 100, 2000 + 1044, 300 + 37, no_usage=3)
+    used = runner_common.tokens_between(before, after)
+    assert used == dict.fromkeys(runner_common.PRICED) and runner_common.cost("gpt-5.6-luna", used) is None
+    assert "2 answer(s) came back without a usage" in capsys.readouterr().err
+    # the count is the proxy's since it started: only its change over the query matters
+    assert runner_common.cost("gpt-5.6-luna", runner_common.tokens_between(after, after)) == 0.0
+    assert capsys.readouterr().err == ""
+
+
+def test_a_cost_that_is_not_known_is_never_formatted_as_a_number():
+    """A runner's log line shows a cost through runner_common.usd (or the Sema runners' own usd): a format of
+    the number itself stops the run on the first query whose cost is not known."""
+    for path in sorted(glob.glob(os.path.join(HERE, "*.py")) + glob.glob(os.path.join(HERE, "*", "*.py"))):
+        text = source(path)
+        if os.path.basename(path).startswith("test_") or not ("runner_common.cost(" in text or "priced_tokens" in text
+                                                                 or "meter.snapshot()" in text):
+            continue
+        assert not re.search(r"cost_usd(_est)?'\]:\.\d+f", text), f"{path} formats a cost that can be None"
 
 
 def test_a_model_without_a_price_is_not_priced():

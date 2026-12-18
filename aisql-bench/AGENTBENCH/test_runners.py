@@ -200,10 +200,11 @@ def test_the_blendsql_runner_records_no_count_without_the_proxys_counter():
 
 def test_the_blendsql_runner_prices_the_tokens_the_proxy_returned():
     """A query's cost is the list price of the answers the proxy returned while it ran, by price class (prompt,
-    cached, cache-write and completion tokens); a proxy that reports only its requests gives no cost."""
-    def reading(misses, prompt, cached, written, completion):
+    cached, cache-write and completion tokens); a proxy that reports only its requests gives no cost, and a
+    query one of whose answers came back without a usage has none either."""
+    def reading(misses, prompt, cached, written, completion, no_usage=0):
         return {"hits": 0, "misses": misses, "in_flight": 0, "prompt_tokens": prompt, "cached_tokens": cached,
-                "cache_write_tokens": written, "completion_tokens": completion}
+                "cache_write_tokens": written, "completion_tokens": completion, "no_usage": no_usage}
     readings = [reading(10, 5000, 0, 0, 100), reading(13, 5000 + 1047, 0, 1044, 100 + 37),
                 reading(13, 6047, 0, 1044, 137), reading(13, 6047 + 10347, 3840, 1044, 137 + 12)]
     with tempfile.TemporaryDirectory() as tmp, Proxy(readings) as proxy:
@@ -217,6 +218,13 @@ def test_the_blendsql_runner_prices_the_tokens_the_proxy_returned():
     with tempfile.TemporaryDirectory() as tmp, Proxy([10, 13, 13, 13]) as proxy:
         recs, out = blendsql_run(tmp, proxy.url)
         assert recs["Q1"]["cost_usd"] is None and recs["Q1"]["llm_calls_fresh"] == 3 and "~$n/a" in out, (recs, out)
+    # Q1 got an answer whose usage the proxy could not read: no cost for Q1, the usual one for Q2
+    readings = [reading(10, 5000, 0, 0, 100), reading(13, 5000 + 1047, 0, 1044, 100 + 37, no_usage=1),
+                reading(13, 6047, 0, 1044, 137, no_usage=1), reading(13, 6047 + 10347, 3840, 1044, 137 + 12, no_usage=1)]
+    with tempfile.TemporaryDirectory() as tmp, Proxy(readings) as proxy:
+        recs, out = blendsql_run(tmp, proxy.url)
+        assert recs["Q1"]["cost_usd"] is None and recs["Q1"]["prompt_tokens"] is None and recs["Q1"]["error"] is None, recs
+        assert recs["Q2"]["cost_usd"] == 0.00139 and "~$n/a" in out and "~$0.0014" in out, (recs, out)
 
 
 if __name__ == "__main__":

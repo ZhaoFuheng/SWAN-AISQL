@@ -72,35 +72,66 @@ _con.execute("CREATE INDEX IF NOT EXISTS cache_canon_idx ON cache(canon_key)")
 _db_lock = threading.Lock()
 atexit.register(lambda: _con.close())
 _stats = {"hits": 0, "misses": 0, "errors": 0, "prompt_tokens": 0, "completion_tokens": 0,
-          "cached_tokens": 0, "cache_write_tokens": 0, "in_flight": 0}
+          "cached_tokens": 0, "cache_write_tokens": 0, "no_usage": 0, "in_flight": 0}
+
+
+def sse_data(text):
+    """The data of each event of a server-sent event stream, in order. A line is a field (`data:`, `event:`,
+    `id:`, `retry:`) or, when it begins with a colon, a comment; an event ends at a blank line, and its `data:`
+    lines are one value, joined by newlines. Every event is read, whatever the stream begins with: a keep-alive
+    comment or an `id:` before the first `data:` is as valid a start as the `data:` itself. Lines end as the
+    format says (CR LF, LF or CR) and nowhere else, so a line separator inside a JSON string breaks nothing."""
+    data = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = line.strip(" \t")
+        if not line:
+            if data:
+                yield data
+                data = []
+        elif line.startswith("data:"):
+            data.append(line[5:].strip(" \t"))
+    if data:
+        yield data
 
 
 def usage_tokens(body_str):
     """(prompt, cached, cache-write, completion) tokens of one answer, from its `usage`: a chat completion or a
     Responses API body, plain or streamed (server-sent events: the last event that carries a usage). Cached and
     cache-write tokens are part of the prompt tokens; the provider prices each of the four differently. None
-    when the body carries no usage."""
+    when the body carries no usage with a token count: what that answer cost is then not known."""
+    def usage_in(obj):
+        if not isinstance(obj, dict):
+            return None
+        found = obj.get("usage")
+        if not isinstance(found, dict) and isinstance(obj.get("response"), dict):
+            found = obj["response"].get("usage")       # a Responses stream event (response.completed)
+        return found if isinstance(found, dict) else None
+
     usage = None
-    text = body_str.lstrip()
+    text = body_str.lstrip("\ufeff \t\r\n")
     try:
-        if text.startswith("data:") or text.startswith("event:"):
-            for line in text.splitlines():
-                line = line.strip()
-                if line.startswith("data:") and '"usage"' in line:
+        if text.startswith("{"):
+            usage = usage_in(json.loads(text))
+        else:
+            for lines in sse_data(text):
+                # one JSON value per event; a stream that puts an event on each line without the blank line
+                # between them is read line by line
+                for piece in (["\n".join(lines)] if len(lines) == 1 else ["\n".join(lines)] + lines):
+                    if '"usage"' not in piece:
+                        continue
                     try:
-                        event = json.loads(line[5:])
+                        found = usage_in(json.loads(piece))
                     except ValueError:
                         continue
-                    found = event.get("usage") or (event.get("response") or {}).get("usage")
-                    if isinstance(found, dict):
+                    if found is not None:
                         usage = found
-        else:
-            usage = (json.loads(text) or {}).get("usage")
-        if not isinstance(usage, dict):
+        if usage is None:
+            return None
+        prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
+        if prompt is None:
             return None
         details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
-        return (int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0),
-                int(details.get("cached_tokens") or 0), int(details.get("cache_write_tokens") or 0),
+        return (int(prompt), int(details.get("cached_tokens") or 0), int(details.get("cache_write_tokens") or 0),
                 int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0))
     except (ValueError, AttributeError, TypeError):
         return None
@@ -108,11 +139,14 @@ def usage_tokens(body_str):
 
 def _accumulate_tokens(body_str):
     # Sum the tokens of the answers returned, by price class, so a runner can read clean token deltas around a
-    # query and price them. Embeddings never reach this proxy (routed straight to the embed server).
+    # query and price them. An answer whose usage cannot be read is counted apart (no_usage): its tokens are in
+    # none of the sums, so a cost over it is not known, and a runner that sees this count move reports no cost.
+    # Embeddings never reach this proxy (routed straight to the embed server).
     tokens = usage_tokens(body_str)
-    if tokens is None:
-        return
     with _db_lock:
+        if tokens is None:
+            _stats["no_usage"] += 1
+            return
         for name, n in zip(("prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens"), tokens):
             _stats[name] += n
 

@@ -6,7 +6,9 @@ of the answers the cache proxy returned while it ran: the proxy counts them by p
 prices, the figures the SWAN 2.0 meter uses (swanbench_meter.py) and the ones behind the cost header the other
 systems' costs come from. Every system's cost of the same model is so counted at the same prices. A model with no
 listed price stops the run before it starts: a cost at another model's price would be a wrong number. The proxy's
-counters are per proxy, not per client: such a runner needs the proxy to itself.
+counters are per proxy, not per client: such a runner needs the proxy to itself. An answer whose usage the proxy
+could not read is in none of the token counts; the proxy counts such answers apart, and a query that got one has
+no cost: part of what it used is not known.
 
 Results files. A runner called with some of a suite's queries adds them to the suite's results file and leaves
 the other queries in it as they are. `saved_queries(path, config)` is what such a run starts from. It stops the
@@ -15,6 +17,7 @@ whatever else the runner records about a run): the file would otherwise name thi
 earlier run's results.
 """
 import json
+import sys
 import time
 import urllib.request
 
@@ -24,6 +27,9 @@ TOKEN_PRICES = {"gpt-5.6-luna": (0.20, 0.02, 0.25, 1.20)}
 #: the token counts a cost is computed from, under the names of the cache proxy's /cache/stats; cached and
 #: cache-write tokens are part of the prompt tokens
 PRICED = ("prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens")
+
+#: the proxy's count of the answers it returned whose usage it could not read: their tokens are in no count
+UNCOUNTED = "no_usage"
 
 
 def token_prices(model):
@@ -56,9 +62,15 @@ def reading(proxy, wait=120.0):
 
 
 def tokens_between(before, after):
-    """The tokens returned between two readings, by price class; every count None when a reading lacks one of
-    the four: another endpoint, or a proxy that does not count cached and cache-write tokens."""
-    if any(name not in reading for reading in (before, after) for name in PRICED):
+    """The tokens returned between two readings, by price class. Every count is None when they are not known:
+    a reading lacks one of the four counts or the count of answers without a usage (another endpoint, or a proxy
+    that does not keep them), or an answer returned between the two readings had no usage the proxy could read,
+    so that its tokens are in none of the counts."""
+    if any(name not in reading for reading in (before, after) for name in PRICED + (UNCOUNTED,)):
+        return dict.fromkeys(PRICED)
+    uncounted = int(after[UNCOUNTED]) - int(before[UNCOUNTED])
+    if uncounted:
+        print(f"no cost: {uncounted} answer(s) came back without a usage, their tokens are not known", file=sys.stderr)
         return dict.fromkeys(PRICED)
     return {name: int(after[name]) - int(before[name]) for name in PRICED}
 

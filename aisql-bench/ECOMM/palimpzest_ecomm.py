@@ -63,7 +63,7 @@ def run_one(name, stamp):
     raw_entry = {"predicted": [list(x) if isinstance(x, tuple) else x for x in out][:3000]}
     tag = f"ERR {err}" if err else f"P={Pq} R={R} quality={M}"
     line = (f"{name:4} lat={rec['latency_s']:7.1f}s calls={rec['llm_calls']:>6} fresh={rec['llm_calls_fresh']:>5} "
-            f"tok={rec['tokens']:>9} ~${rec['cost_usd']:.4f}  n={rec['n_out']}/{rec['n_gold']}  {tag}")
+            f"tok={rec['tokens']:>9} ~${runner_common.usd(rec['cost_usd'])}  n={rec['n_out']}/{rec['n_gold']}  {tag}")
     return rec, raw_entry, line
 
 

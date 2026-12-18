@@ -84,13 +84,14 @@ def run_one(name, meter, stamp, replays_latency):
            "llm_calls_fresh": fresh, "timing": S.timing(fresh, replays_latency),
            "prompt_tokens": use["prompt_tokens"], "completion_tokens": use["completion_tokens"],
            "reasoning_tokens": use["reasoning_tokens"],
-           "tokens": use["prompt_tokens"] + use["completion_tokens"], "cost_usd": round(use["cost_usd"], 5),
+           "tokens": use["prompt_tokens"] + use["completion_tokens"],
+           "cost_usd": None if use["cost_usd"] is None else round(use["cost_usd"], 5),
            "n_out": len(out), "n_gold": len(gold), **metric_fields(name, P, R),
            "quality": M, "query_sha256": S.sha256_of(query), "error": err, "ran_at": stamp}
     raw_entry = {"predicted": [list(x) for x in out][:5000]}
     tag = f"ERR {err}" if err else f"{metric_tag(name, P, R)} quality={M}"
     line = (f"{name:4} lat={rec['latency_s']:7.1f}s calls={rec['llm_calls']:>6} errors={rec['errors']:>4} "
-            f"fresh={str(rec['llm_calls_fresh']):>6} tok={rec['tokens']:>9} ${rec['cost_usd']:.4f}  "
+            f"fresh={str(rec['llm_calls_fresh']):>6} tok={rec['tokens']:>9} ${S.usd(rec['cost_usd'])}  "
             f"n={rec['n_out']}/{rec['n_gold']}  {tag}")
     return rec, raw_entry, line
 
@@ -102,7 +103,7 @@ def totals(per_query):
             "errors": sum(r["errors"] for r in per_query.values()),
             "unanswered_requests": sum(r["unanswered"] for r in per_query.values()),
             "failed_queries": sum(1 for r in per_query.values() if r["error"]),
-            "cost_usd": round(sum(r["cost_usd"] for r in per_query.values()), 4),
+            "cost_usd": S.total_cost(r["cost_usd"] for r in per_query.values()),
             "tokens": sum(r["tokens"] for r in per_query.values()),
             "macro_quality": round(sum(r["quality"] for r in per_query.values()) / len(per_query), 3)}
 
@@ -142,7 +143,7 @@ def main():
             S.write(raw_p, json.dumps(raw, indent=1))
     tot = totals(per_query)
     tline = (f"TOTAL({len(per_query)}q)  latency={tot['latency_s']}s  calls={tot['llm_calls']}  errors={tot['errors']}  "
-             f"cost=${tot['cost_usd']}  tokens={tot['tokens']}  macro-quality={tot['macro_quality']}")
+             f"cost=${'n/a' if tot['cost_usd'] is None else tot['cost_usd']}  tokens={tot['tokens']}  macro-quality={tot['macro_quality']}")
     print("\n" + tline)
     with open(log_p, "a") as f:
         f.write(f"\n== {stamp} ==\n{header}\n" + "\n".join(lines) + "\n" + tline + "\n")

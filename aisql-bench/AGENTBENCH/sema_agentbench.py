@@ -139,11 +139,12 @@ def main():
                    "unanswered": use["unanswered"], "llm_calls_fresh": fresh,
                    "timing": S.timing(fresh, replays_latency),
                    "tokens": use["prompt_tokens"] + use["completion_tokens"],
-                   "reasoning_tokens": use["reasoning_tokens"], "cost_usd": round(use["cost_usd"], 5),
+                   "reasoning_tokens": use["reasoning_tokens"],
+                   "cost_usd": None if use["cost_usd"] is None else round(use["cost_usd"], 5),
                    "rows": rows, "query_sha256": S.sha256_of(query), "error": err, "ran_at": stamp}
             write_rows(os.path.join(HERE, "results", TAG, name + ".csv"), out + "\n")
             print(f"{name:>4} lat={dt:7.1f}s calls={rec['llm_calls']:>6} errors={rec['errors']:>4} "
-                  f"fresh={str(rec['llm_calls_fresh']):>6} tok={rec['tokens']:>8} ${rec['cost_usd']:.4f} rows={rows}"
+                  f"fresh={str(rec['llm_calls_fresh']):>6} tok={rec['tokens']:>8} ${S.usd(rec['cost_usd'])} rows={rows}"
                   + (f"  ERR {err}" if err else ""), flush=True)
             old = json.load(open(path)) if os.path.exists(path) else {}
             old = {**config, "updated": stamp, "per_query": {**old.get("per_query", {}), name: rec}}
@@ -151,7 +152,7 @@ def main():
             old["total"] = {"n_queries": len(tot),
                             "latency_s": round(sum(q["latency_s"] for q in tot.values()), 1),
                             "llm_calls": sum(q["llm_calls"] for q in tot.values()),
-                            "cost_usd": round(sum(q["cost_usd"] for q in tot.values()), 4),
+                            "cost_usd": S.total_cost(q["cost_usd"] for q in tot.values()),
                             "tokens": sum(q["tokens"] for q in tot.values()),
                             "errors": sum(1 for q in tot.values() if q["error"]),
                             "failed_requests": sum(q["errors"] for q in tot.values()),

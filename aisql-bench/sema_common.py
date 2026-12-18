@@ -47,6 +47,17 @@ SETTINGS = {**DEFAULTS, "threads": "1"}
 PATCH_MARKERS = (b"SEMA_LLM_MAX_CONNECTIONS", b"SEMA_LLM_TIMEOUT_S")  # the two variables sema_fork.patch reads
 
 
+def usd(cost):
+    """A cost for a log line: the meter gives None when it could not price one of a query's answers."""
+    return "n/a" if cost is None else f"{cost:.4f}"
+
+
+def total_cost(costs):
+    """The sum of the queries' costs, or None when one of them is not known."""
+    costs = list(costs)
+    return None if any(c is None for c in costs) else round(sum(costs), 4)
+
+
 def shell(script, *args, cwd, binary=None, timeout=None):
     """One run of a DuckDB shell on `script` (sent as UTF-8, the encoding of the query files): Sema's, unless
     `binary` names another."""
