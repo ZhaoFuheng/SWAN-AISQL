@@ -26,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))  # the folder that holds this checkout and Sema's
 sys.path.insert(0, HERE)
 from swanbench_meter import Meter  # noqa: E402,F401 -- SWANBench's meter (stdlib only); the runners take it from here
+import timing as clock  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits (`timing` below is a function)
 
 BIN = os.environ.get("SEMA_BIN", os.path.join(ROOT, "Sema", "build", "release", "duckdb"))
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
@@ -46,9 +47,21 @@ SETTINGS = {**DEFAULTS, "threads": "1"}
 PATCH_MARKERS = (b"SEMA_LLM_MAX_CONNECTIONS", b"SEMA_LLM_TIMEOUT_S")  # the two variables sema_fork.patch reads
 
 
+def usd(cost):
+    """A cost for a log line: the meter gives None when it could not price one of a query's answers."""
+    return "n/a" if cost is None else f"{cost:.4f}"
+
+
+def total_cost(costs):
+    """The sum of the queries' costs, or None when one of them is not known."""
+    costs = list(costs)
+    return None if any(c is None for c in costs) else round(sum(costs), 4)
+
+
 def shell(script, *args, cwd, binary=None, timeout=None):
-    """One run of a DuckDB shell on `script`: Sema's, unless `binary` names another."""
-    return subprocess.run([binary or BIN, *NO_RC, *args], input=script, text=True, capture_output=True, env=ENV,
+    """One run of a DuckDB shell on `script` (sent as UTF-8, the encoding of the query files): Sema's, unless
+    `binary` names another."""
+    return subprocess.run([binary or BIN, *NO_RC, *args], input=script, encoding="utf-8", capture_output=True, env=ENV,
                           cwd=cwd, timeout=timeout)
 
 
@@ -126,14 +139,30 @@ def timing(fresh, replays_latency):
     return {True: "replay", False: "replay without recorded latency"}.get(replays_latency, "replay, latency mode unknown")
 
 
+def query_script(meter_url, path):
+    """The script of one query: the session's lines, then the text of the query file at `path` as it is, with the
+    shell's timer on from its query statement (the first one that holds a semantic string, to the end of the
+    file); the statements above it attach or load the data."""
+    with open(path, encoding="utf-8", newline="") as f:  # no newline translation: the prompts reach Sema as written
+        return session(meter_url) + clock.timed(*clock.split_setup(f.read(), clock.SEMA_CALL))
+
+
 def run_query(script, *args, cwd):
-    """(the finished shell, or None when the query ran past SEMA_QUERY_TIMEOUT_S; seconds)."""
+    """(the finished shell, or None when the query ran past SEMA_QUERY_TIMEOUT_S; seconds). The seconds are the
+    shell's own timer over the query statement (`query_script`), whose lines are taken out of the shell's stdout;
+    when it printed none (the shell failed or timed out before the query finished) they are the wall time of the
+    whole shell."""
     start = time.time()
     try:
         p = shell(script, *args, cwd=cwd, timeout=QUERY_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         p = None
-    return p, time.time() - start
+    wall = time.time() - start
+    if p is None:
+        return p, wall
+    seconds = clock.shell_seconds(p.stdout)
+    p.stdout = clock.without_timer(p.stdout)
+    return p, wall if seconds is None else seconds
 
 
 def query_error(p, usage):

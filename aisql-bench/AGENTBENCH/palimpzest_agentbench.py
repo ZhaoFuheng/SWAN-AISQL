@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import palimpzest_common as P  # noqa: E402
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 
 TAG = os.environ.get("PALIMPZEST_TAG", "palimpzest")      # results/<tag>/ and results/<tag>_agentbench_results.json
 EXEC = os.path.join(HERE, "..", "palimpzest_hybrid_exec.py")
@@ -31,6 +32,9 @@ EXEC = os.path.join(HERE, "..", "palimpzest_hybrid_exec.py")
 
 def main():
     which = sys.argv[1:] or [f"Q{i}" for i in range(1, 31)]
+    # a results file of another configuration stops the run here, before any query
+    runner_common.saved_queries(os.path.join(HERE, "results", TAG + "_agentbench_results.json"),
+                                {"model": P.MODEL, "concurrency": P.DOP, "optimizer": P.OPTIMIZER, "policy": P.POLICY})
     out_dir = os.path.join(HERE, "results", TAG)
     os.makedirs(out_dir, exist_ok=True)
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -41,6 +45,7 @@ def main():
         if os.path.exists(csv_path):
             os.remove(csv_path)
         r0, m0, p0, c0 = P.proxy_counters()
+        s0 = runner_common.reading(P.PROXY)
         t0 = time.time()
         cmd = [P.python(), EXEC, os.path.join(HERE, "lotus_queries", name + ".py"), os.path.join(HERE, "dataset"), csv_path,
                P.MODEL, P.PROXY, str(P.DOP), "--optimizer", P.OPTIMIZER, "--policy", P.POLICY]
@@ -48,8 +53,11 @@ def main():
             p = subprocess.run(cmd, text=True, capture_output=True, timeout=7200, cwd=HERE, env=P.child_env())
         except subprocess.TimeoutExpired:  # Palimpzest has no cap of its own; record the overrun, keep going
             p = None
-        dt = time.time() - t0  # wall time, interpreter start-up included; latency_s is the program's own time
+        # wall time, interpreter start-up included; latency_s is the program's own time, from its loaded tables to
+        # its result frame (../timing.py), and this wall time for a query that failed or timed out
+        dt = time.time() - t0
         r1, m1, p1, c1 = P.proxy_counters()
+        used = runner_common.tokens_between(s0, runner_common.reading(P.PROXY))
         err, rows, secs, operators = None, 0, dt, []
         if p is None:
             err = "timeout after 7200 s"
@@ -59,12 +67,12 @@ def main():
         else:
             res = json.loads(p.stdout)
             rows, secs, operators = res["rows"], res["seconds"], res["operators"]
-        cost = round((p1 - p0) / 1e6 * P.P_IN + (c1 - c0) / 1e6 * P.P_OUT, 5)
+        cost = runner_common.cost(P.MODEL, used)
         rec = {"latency_s": round(secs, 1), "wall_s": round(dt, 1), "llm_calls": r1 - r0, "llm_calls_fresh": m1 - m0,
-               "tokens": (p1 - p0) + (c1 - c0), "cost_usd": cost, "cost_is_estimate": True, "optimizer": P.OPTIMIZER,
+               "tokens": (p1 - p0) + (c1 - c0), **used, "cost_usd": cost, "cost_is_estimate": True, "optimizer": P.OPTIMIZER,
                "policy": P.POLICY, "rows": rows, "operators": operators, "error": err, "ran_at": stamp}
         per_query[name] = rec
-        print(f"{name:>4} lat={secs:7.1f}s calls={rec['llm_calls']:>6} fresh={rec['llm_calls_fresh']:>6} tok={rec['tokens']:>8} ~${cost:.4f} rows={rows}"
+        print(f"{name:>4} lat={secs:7.1f}s calls={rec['llm_calls']:>6} fresh={rec['llm_calls_fresh']:>6} tok={rec['tokens']:>8} ~${runner_common.usd(cost)} rows={rows}"
               + (f"  ERR {err}" if err else ""), flush=True)
         path = os.path.join(HERE, "results", TAG + "_agentbench_results.json")
         old = json.load(open(path)) if os.path.exists(path) else {"per_query": {}}
@@ -74,7 +82,7 @@ def main():
         old["total"] = {"n_queries": len(tot),
                         "latency_s": round(sum(q["latency_s"] for q in tot.values()), 1),
                         "llm_calls": sum(q["llm_calls"] for q in tot.values()),
-                        "cost_usd": round(sum(q["cost_usd"] for q in tot.values()), 4), "cost_is_estimate": True,
+                        "cost_usd": runner_common.total_cost(tot.values()), "cost_is_estimate": True,
                         "tokens": sum(q["tokens"] for q in tot.values()),
                         "errors": sum(1 for q in tot.values() if q["error"])}
         json.dump(old, open(path, "w"), indent=1)

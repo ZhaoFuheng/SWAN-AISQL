@@ -12,10 +12,10 @@
   "semantic_voting_rounds": "1",
   "threads": "1"
  },
- "updated": "2026-11-26 20:06:44 MST",
+ "updated": "2026-12-12 01:19:18 MST",
  "per_query": {
   "q1": {
-   "latency_s": 82.2,
+   "latency_s": 79.8,
    "llm_calls": 2000,
    "errors": 0,
    "unanswered": 0,
@@ -33,10 +33,10 @@
    "quality": 1.0,
    "query_sha256": "7e18c7b213c70816d055279268860411ed6ee33fd37da3be8344473a1f2e437d",
    "error": null,
-   "ran_at": "2026-11-26 20:06:44 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "q2": {
-   "latency_s": 5.0,
+   "latency_s": 5.2,
    "llm_calls": 120,
    "errors": 0,
    "unanswered": 0,
@@ -54,10 +54,10 @@
    "quality": 0.8,
    "query_sha256": "2c218a0806664fdd1da4ec38463ca2d15f0ecd867bd79175d021ed5f240abadd",
    "error": null,
-   "ran_at": "2026-11-26 20:06:44 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "q3": {
-   "latency_s": 5.3,
+   "latency_s": 5.5,
    "llm_calls": 120,
    "errors": 0,
    "unanswered": 0,
@@ -75,10 +75,10 @@
    "quality": 0.571,
    "query_sha256": "c97c6f43350a3330a75c5e87eb54149db2677be97952da21b5512233a3ca4f6a",
    "error": null,
-   "ran_at": "2026-11-26 20:06:44 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "q4": {
-   "latency_s": 5.1,
+   "latency_s": 4.9,
    "llm_calls": 120,
    "errors": 0,
    "unanswered": 0,
@@ -96,10 +96,10 @@
    "quality": 0.571,
    "query_sha256": "1fde24b46b7b01be7cff580d3c3505262d769c352b793310d409df2b4f8eb4d1",
    "error": null,
-   "ran_at": "2026-11-26 20:06:44 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "q5": {
-   "latency_s": 176.5,
+   "latency_s": 176.6,
    "llm_calls": 4064,
    "errors": 0,
    "unanswered": 0,
@@ -117,10 +117,10 @@
    "quality": 0.9,
    "query_sha256": "97f6a161e16580ee0c2e6580981db5a8c4eb9a72edb499ffaba5f02f4a8030f9",
    "error": null,
-   "ran_at": "2026-11-26 20:06:44 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "q6": {
-   "latency_s": 159.6,
+   "latency_s": 159.4,
    "llm_calls": 4064,
    "errors": 0,
    "unanswered": 0,
@@ -138,10 +138,10 @@
    "quality": 0.737,
    "query_sha256": "c1f6c5344305b67b13c3be34a550e39b0e7ba2d3fc3c04a2a93b52229c2efcff",
    "error": null,
-   "ran_at": "2026-11-26 20:06:44 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "q7": {
-   "latency_s": 2663.9,
+   "latency_s": 2652.4,
    "llm_calls": 65024,
    "errors": 0,
    "unanswered": 0,
@@ -159,7 +159,7 @@
    "quality": 0.757,
    "query_sha256": "060537a275efde3247e51c36d83593d1661a88530a24d3a930a764250ec05aa1",
    "error": null,
-   "ran_at": "2026-11-26 20:06:44 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "q8": {
    "latency_s": 4.5,
@@ -180,10 +180,10 @@
    "quality": 0.96,
    "query_sha256": "68186052564c09b8ff6fdf33a7e3936c16e45f17816ec37db1c75884cd9b4837",
    "error": null,
-   "ran_at": "2026-11-26 20:06:44 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "q9": {
-   "latency_s": 11.0,
+   "latency_s": 11.2,
    "llm_calls": 256,
    "errors": 0,
    "unanswered": 0,
@@ -201,10 +201,10 @@
    "quality": 0.753,
    "query_sha256": "51322028135876a9717e5b9f8578a0e45ffc2147be8aac403a6fc1e2ccf411fb",
    "error": null,
-   "ran_at": "2026-11-26 20:06:44 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "q10": {
-   "latency_s": 79.7,
+   "latency_s": 79.0,
    "llm_calls": 2000,
    "errors": 0,
    "unanswered": 0,
@@ -222,12 +222,12 @@
    "quality": 0.461,
    "query_sha256": "c85fc6466f909b6c343d2b9622620b02d7361f68508061e88dd1a7878326f39f",
    "error": null,
-   "ran_at": "2026-11-26 20:06:44 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   }
  },
  "total": {
   "n_queries": 10,
-  "latency_s": 3192.8,
+  "latency_s": 3178.5,
   "llm_calls": 77888,
   "errors": 0,
   "unanswered_requests": 0,

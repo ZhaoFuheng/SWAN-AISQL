@@ -7,486 +7,6 @@
       "Michael Ritchie"
     ]
   },
-  "q3a": {
-    "predicted": [
-      "The World's End (film)",
-      "Magical Mystery Tour (film)",
-      "The Mouse That Roared (film)",
-      "Bloodstone (1988 film)",
-      "The Interview",
-      "My Best Friend's Girl",
-      "Bachelorette",
-      "Shout at the Devil (film)",
-      "Shorts (2009 film)",
-      "The People We Hate at the Wedding",
-      "Save the Date",
-      "High Road",
-      "That's What She Said (film)",
-      "Orange County",
-      "Faust (1994 film)",
-      "The Butcher Boy (1997 film)",
-      "Whiskey Tango Foxtrot (film)",
-      "Hot Tub Time Machine",
-      "3, 2, 1... Frankie Go Boom",
-      "The Night Before",
-      "Mean Girls",
-      "The Disaster Artist",
-      "Queens of Country"
-    ],
-    "gold": [
-      "Orange County",
-      "Mean Girls",
-      "My Best Friend's Girl",
-      "Hot Tub Time Machine",
-      "High Road",
-      "Save the Date",
-      "Bachelorette",
-      "3, 2, 1... Frankie Go Boom",
-      "Queens of Country",
-      "The Interview",
-      "The Night Before",
-      "The Disaster Artist",
-      "The People We Hate at the Wedding"
-    ]
-  },
-  "q3f": {
-    "predicted": [
-      "My Best Friend's Girl",
-      "The People We Hate at the Wedding",
-      "Save the Date"
-    ],
-    "gold": [
-      "My Best Friend's Girl",
-      "Save the Date",
-      "The People We Hate at the Wedding"
-    ]
-  },
-  "q4": {
-    "predicted": [
-      [
-        "action",
-        "item 47"
-      ],
-      [
-        "comedy",
-        "item 47"
-      ],
-      [
-        "science fiction",
-        "item 47"
-      ],
-      [
-        "crime",
-        "item 47"
-      ],
-      [
-        "political satire",
-        "the interview"
-      ],
-      [
-        "action",
-        "the interview"
-      ],
-      [
-        "comedy",
-        "the interview"
-      ],
-      [
-        "biographical drama",
-        "127 hours"
-      ],
-      [
-        "survival",
-        "127 hours"
-      ],
-      [
-        "adventure",
-        "127 hours"
-      ],
-      [
-        "heist",
-        "now you see me 2"
-      ],
-      [
-        "crime",
-        "now you see me 2"
-      ],
-      [
-        "thriller",
-        "now you see me 2"
-      ],
-      [
-        "mystery",
-        "now you see me 2"
-      ],
-      [
-        "action",
-        "now you see me 2"
-      ],
-      [
-        "comedy",
-        "now you see me 2"
-      ],
-      [
-        "romance",
-        "allied"
-      ],
-      [
-        "war",
-        "allied"
-      ],
-      [
-        "drama",
-        "allied"
-      ],
-      [
-        "thriller",
-        "allied"
-      ],
-      [
-        "romantic comedy",
-        "my best friend's girl"
-      ],
-      [
-        "comedy",
-        "bachelorette"
-      ],
-      [
-        "drama",
-        "love is the drug"
-      ],
-      [
-        "crime",
-        "love is the drug"
-      ],
-      [
-        "thriller",
-        "love is the drug"
-      ],
-      [
-        "romance",
-        "love is the drug"
-      ],
-      [
-        "romance",
-        "the people we hate at the wedding"
-      ],
-      [
-        "comedy",
-        "the people we hate at the wedding"
-      ],
-      [
-        "romantic comedy",
-        "save the date"
-      ],
-      [
-        "drama",
-        "save the date"
-      ],
-      [
-        "crime drama",
-        "crossing over"
-      ],
-      [
-        "found footage",
-        "cloverfield"
-      ],
-      [
-        "monster horror",
-        "cloverfield"
-      ],
-      [
-        "comedy",
-        "high road"
-      ],
-      [
-        "comedy",
-        "orange county"
-      ],
-      [
-        "horror",
-        "cobweb"
-      ],
-      [
-        "drama",
-        "crashing"
-      ],
-      [
-        "comedy",
-        "crashing"
-      ],
-      [
-        "science fiction",
-        "hot tub time machine"
-      ],
-      [
-        "comedy",
-        "hot tub time machine"
-      ],
-      [
-        "farce",
-        "hot tub time machine"
-      ],
-      [
-        "western",
-        "the last rites of ransom pride"
-      ],
-      [
-        "comedy",
-        "3, 2, 1... frankie go boom"
-      ],
-      [
-        "comedy",
-        "the night before"
-      ],
-      [
-        "stoner",
-        "the night before"
-      ],
-      [
-        "christmas",
-        "the night before"
-      ],
-      [
-        "science fiction",
-        "extinction"
-      ],
-      [
-        "action",
-        "extinction"
-      ],
-      [
-        "teen comedy",
-        "mean girls"
-      ],
-      [
-        "coming-of-age",
-        "mean girls"
-      ],
-      [
-        "comedy",
-        "mean girls"
-      ],
-      [
-        "drama",
-        "the disaster artist"
-      ],
-      [
-        "romance",
-        "the disaster artist"
-      ],
-      [
-        "comedy",
-        "the disaster artist"
-      ],
-      [
-        "biography",
-        "the disaster artist"
-      ],
-      [
-        "comedy",
-        "queens of country"
-      ]
-    ],
-    "gold": [
-      [
-        "comedy",
-        "orange county"
-      ],
-      [
-        "comedy",
-        "mean girls"
-      ],
-      [
-        "comedy",
-        "my best friend's girl"
-      ],
-      [
-        "comedy",
-        "hot tub time machine"
-      ],
-      [
-        "comedy",
-        "high road"
-      ],
-      [
-        "comedy",
-        "save the date"
-      ],
-      [
-        "comedy",
-        "bachelorette"
-      ],
-      [
-        "comedy",
-        "3, 2, 1... frankie go boom"
-      ],
-      [
-        "comedy",
-        "queens of country"
-      ],
-      [
-        "comedy",
-        "the interview"
-      ],
-      [
-        "comedy",
-        "the night before"
-      ],
-      [
-        "comedy",
-        "the disaster artist"
-      ],
-      [
-        "comedy",
-        "the people we hate at the wedding"
-      ],
-      [
-        "drama",
-        "love is the drug"
-      ],
-      [
-        "drama",
-        "crashing"
-      ],
-      [
-        "drama",
-        "crossing over"
-      ],
-      [
-        "drama",
-        "127 hours"
-      ],
-      [
-        "drama",
-        "save the date"
-      ],
-      [
-        "drama",
-        "allied"
-      ],
-      [
-        "drama",
-        "the disaster artist"
-      ],
-      [
-        "crime",
-        "crossing over"
-      ],
-      [
-        "science fiction",
-        "hot tub time machine"
-      ],
-      [
-        "science fiction",
-        "item 47"
-      ],
-      [
-        "science fiction",
-        "extinction"
-      ],
-      [
-        "romance",
-        "my best friend's girl"
-      ],
-      [
-        "romance",
-        "save the date"
-      ],
-      [
-        "romance",
-        "allied"
-      ],
-      [
-        "romance",
-        "the people we hate at the wedding"
-      ],
-      [
-        "horror",
-        "cloverfield"
-      ],
-      [
-        "horror",
-        "cobweb"
-      ],
-      [
-        "western",
-        "the last rites of ransom pride"
-      ],
-      [
-        "heist",
-        "now you see me 2"
-      ],
-      [
-        "biography",
-        "127 hours"
-      ],
-      [
-        "biography",
-        "the disaster artist"
-      ],
-      [
-        "action",
-        "the interview"
-      ],
-      [
-        "action",
-        "extinction"
-      ],
-      [
-        "satire",
-        "the interview"
-      ],
-      [
-        "war",
-        "allied"
-      ],
-      [
-        "thriller",
-        "allied"
-      ]
-    ]
-  },
-  "q5": {
-    "predicted": [
-      "Lizzy Caplan"
-    ],
-    "gold": [
-      "Lizzy Caplan"
-    ]
-  },
-  "q6a": {
-    "predicted": [
-      "Discover Airlines"
-    ],
-    "gold": [
-      "Discover Airlines"
-    ]
-  },
-  "q6b": {
-    "predicted": [
-      "Discover Airlines"
-    ],
-    "gold": [
-      "Discover Airlines"
-    ]
-  },
-  "q6c": {
-    "predicted": [
-      "British Airways",
-      "Delta Air Lines",
-      "Virgin Atlantic",
-      "Discover Airlines",
-      "Edelweiss Air"
-    ],
-    "gold": [
-      "British Airways",
-      "Delta Air Lines",
-      "Discover Airlines",
-      "Edelweiss Air",
-      "Virgin Atlantic"
-    ]
-  },
   "q2a": {
     "predicted": [
       [
@@ -1415,6 +935,486 @@
         "117d500aaa630023c4038b8268b309c0.png",
         "blue"
       ]
+    ]
+  },
+  "q3a": {
+    "predicted": [
+      "The World's End (film)",
+      "Magical Mystery Tour (film)",
+      "The Mouse That Roared (film)",
+      "Bloodstone (1988 film)",
+      "The Interview",
+      "My Best Friend's Girl",
+      "Bachelorette",
+      "Shout at the Devil (film)",
+      "Shorts (2009 film)",
+      "The People We Hate at the Wedding",
+      "Save the Date",
+      "High Road",
+      "That's What She Said (film)",
+      "Orange County",
+      "Faust (1994 film)",
+      "The Butcher Boy (1997 film)",
+      "Whiskey Tango Foxtrot (film)",
+      "Hot Tub Time Machine",
+      "3, 2, 1... Frankie Go Boom",
+      "The Night Before",
+      "Mean Girls",
+      "The Disaster Artist",
+      "Queens of Country"
+    ],
+    "gold": [
+      "Orange County",
+      "Mean Girls",
+      "My Best Friend's Girl",
+      "Hot Tub Time Machine",
+      "High Road",
+      "Save the Date",
+      "Bachelorette",
+      "3, 2, 1... Frankie Go Boom",
+      "Queens of Country",
+      "The Interview",
+      "The Night Before",
+      "The Disaster Artist",
+      "The People We Hate at the Wedding"
+    ]
+  },
+  "q3f": {
+    "predicted": [
+      "My Best Friend's Girl",
+      "The People We Hate at the Wedding",
+      "Save the Date"
+    ],
+    "gold": [
+      "My Best Friend's Girl",
+      "Save the Date",
+      "The People We Hate at the Wedding"
+    ]
+  },
+  "q4": {
+    "predicted": [
+      [
+        "action",
+        "item 47"
+      ],
+      [
+        "comedy",
+        "item 47"
+      ],
+      [
+        "science fiction",
+        "item 47"
+      ],
+      [
+        "crime",
+        "item 47"
+      ],
+      [
+        "political satire",
+        "the interview"
+      ],
+      [
+        "action",
+        "the interview"
+      ],
+      [
+        "comedy",
+        "the interview"
+      ],
+      [
+        "biographical drama",
+        "127 hours"
+      ],
+      [
+        "survival",
+        "127 hours"
+      ],
+      [
+        "adventure",
+        "127 hours"
+      ],
+      [
+        "heist",
+        "now you see me 2"
+      ],
+      [
+        "crime",
+        "now you see me 2"
+      ],
+      [
+        "thriller",
+        "now you see me 2"
+      ],
+      [
+        "mystery",
+        "now you see me 2"
+      ],
+      [
+        "action",
+        "now you see me 2"
+      ],
+      [
+        "comedy",
+        "now you see me 2"
+      ],
+      [
+        "romance",
+        "allied"
+      ],
+      [
+        "war",
+        "allied"
+      ],
+      [
+        "drama",
+        "allied"
+      ],
+      [
+        "thriller",
+        "allied"
+      ],
+      [
+        "romantic comedy",
+        "my best friend's girl"
+      ],
+      [
+        "comedy",
+        "bachelorette"
+      ],
+      [
+        "drama",
+        "love is the drug"
+      ],
+      [
+        "crime",
+        "love is the drug"
+      ],
+      [
+        "thriller",
+        "love is the drug"
+      ],
+      [
+        "romance",
+        "love is the drug"
+      ],
+      [
+        "romance",
+        "the people we hate at the wedding"
+      ],
+      [
+        "comedy",
+        "the people we hate at the wedding"
+      ],
+      [
+        "romantic comedy",
+        "save the date"
+      ],
+      [
+        "drama",
+        "save the date"
+      ],
+      [
+        "crime drama",
+        "crossing over"
+      ],
+      [
+        "found footage",
+        "cloverfield"
+      ],
+      [
+        "monster horror",
+        "cloverfield"
+      ],
+      [
+        "comedy",
+        "high road"
+      ],
+      [
+        "comedy",
+        "orange county"
+      ],
+      [
+        "horror",
+        "cobweb"
+      ],
+      [
+        "drama",
+        "crashing"
+      ],
+      [
+        "comedy",
+        "crashing"
+      ],
+      [
+        "science fiction",
+        "hot tub time machine"
+      ],
+      [
+        "comedy",
+        "hot tub time machine"
+      ],
+      [
+        "farce",
+        "hot tub time machine"
+      ],
+      [
+        "western",
+        "the last rites of ransom pride"
+      ],
+      [
+        "comedy",
+        "3, 2, 1... frankie go boom"
+      ],
+      [
+        "comedy",
+        "the night before"
+      ],
+      [
+        "stoner",
+        "the night before"
+      ],
+      [
+        "christmas",
+        "the night before"
+      ],
+      [
+        "science fiction",
+        "extinction"
+      ],
+      [
+        "action",
+        "extinction"
+      ],
+      [
+        "teen comedy",
+        "mean girls"
+      ],
+      [
+        "coming-of-age",
+        "mean girls"
+      ],
+      [
+        "comedy",
+        "mean girls"
+      ],
+      [
+        "drama",
+        "the disaster artist"
+      ],
+      [
+        "romance",
+        "the disaster artist"
+      ],
+      [
+        "comedy",
+        "the disaster artist"
+      ],
+      [
+        "biography",
+        "the disaster artist"
+      ],
+      [
+        "comedy",
+        "queens of country"
+      ]
+    ],
+    "gold": [
+      [
+        "comedy",
+        "orange county"
+      ],
+      [
+        "comedy",
+        "mean girls"
+      ],
+      [
+        "comedy",
+        "my best friend's girl"
+      ],
+      [
+        "comedy",
+        "hot tub time machine"
+      ],
+      [
+        "comedy",
+        "high road"
+      ],
+      [
+        "comedy",
+        "save the date"
+      ],
+      [
+        "comedy",
+        "bachelorette"
+      ],
+      [
+        "comedy",
+        "3, 2, 1... frankie go boom"
+      ],
+      [
+        "comedy",
+        "queens of country"
+      ],
+      [
+        "comedy",
+        "the interview"
+      ],
+      [
+        "comedy",
+        "the night before"
+      ],
+      [
+        "comedy",
+        "the disaster artist"
+      ],
+      [
+        "comedy",
+        "the people we hate at the wedding"
+      ],
+      [
+        "drama",
+        "love is the drug"
+      ],
+      [
+        "drama",
+        "crashing"
+      ],
+      [
+        "drama",
+        "crossing over"
+      ],
+      [
+        "drama",
+        "127 hours"
+      ],
+      [
+        "drama",
+        "save the date"
+      ],
+      [
+        "drama",
+        "allied"
+      ],
+      [
+        "drama",
+        "the disaster artist"
+      ],
+      [
+        "crime",
+        "crossing over"
+      ],
+      [
+        "science fiction",
+        "hot tub time machine"
+      ],
+      [
+        "science fiction",
+        "item 47"
+      ],
+      [
+        "science fiction",
+        "extinction"
+      ],
+      [
+        "romance",
+        "my best friend's girl"
+      ],
+      [
+        "romance",
+        "save the date"
+      ],
+      [
+        "romance",
+        "allied"
+      ],
+      [
+        "romance",
+        "the people we hate at the wedding"
+      ],
+      [
+        "horror",
+        "cloverfield"
+      ],
+      [
+        "horror",
+        "cobweb"
+      ],
+      [
+        "western",
+        "the last rites of ransom pride"
+      ],
+      [
+        "heist",
+        "now you see me 2"
+      ],
+      [
+        "biography",
+        "127 hours"
+      ],
+      [
+        "biography",
+        "the disaster artist"
+      ],
+      [
+        "action",
+        "the interview"
+      ],
+      [
+        "action",
+        "extinction"
+      ],
+      [
+        "satire",
+        "the interview"
+      ],
+      [
+        "war",
+        "allied"
+      ],
+      [
+        "thriller",
+        "allied"
+      ]
+    ]
+  },
+  "q5": {
+    "predicted": [
+      "Lizzy Caplan"
+    ],
+    "gold": [
+      "Lizzy Caplan"
+    ]
+  },
+  "q6a": {
+    "predicted": [
+      "Discover Airlines"
+    ],
+    "gold": [
+      "Discover Airlines"
+    ]
+  },
+  "q6b": {
+    "predicted": [
+      "Discover Airlines"
+    ],
+    "gold": [
+      "Discover Airlines"
+    ]
+  },
+  "q6c": {
+    "predicted": [
+      "British Airways",
+      "Delta Air Lines",
+      "Virgin Atlantic",
+      "Discover Airlines",
+      "Edelweiss Air"
+    ],
+    "gold": [
+      "British Airways",
+      "Delta Air Lines",
+      "Discover Airlines",
+      "Edelweiss Air",
+      "Virgin Atlantic"
     ]
   },
   "q7": {

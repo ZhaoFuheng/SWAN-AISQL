@@ -60,7 +60,7 @@ the same model: on queries whose answer hinges on a handful of judgments ({empty
 ground truth; LOTUS admitted {lotus_rows} rows) any disagreement scores 0 even when LOTUS's answer
 is a perfectly reasonable reading. Its macro therefore measures verdict agreement with PLOP's samples as
 much as correctness; the calls / latency / cost columns are the like-for-like comparison. BlendSQL (our
-mechanical translation, translate_to_blendsql.py; zero-shot; cost estimated from its token counts) is in
+mechanical translation, translate_to_blendsql.py; cost estimated from its token counts) is in
 the same position as LOTUS: independent samples. Palimpzest (Abacus optimizer; the LOTUS
 programs with their semantic operators served by Palimpzest; cost estimated from its token counts) likewise{sema}.
 

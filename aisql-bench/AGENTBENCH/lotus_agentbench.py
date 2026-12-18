@@ -5,6 +5,8 @@ Protocol matches the other suites: unmodified pip lotus-ai, its in-process cache
 before each query (query-scoped; cross-run reuse is the server cache's job), routed via the :4001
 recording proxy, true request counting = proxy hits+misses delta per query. No ground truth exists
 for this benchmark; result frames are saved to results/lotus/QN.csv for cross-system agreement checks.
+A query's latency is the wall time of its program's `run`, from the tables it loads already read into
+memory and the model object built to its result frame (../timing.py).
 
   run:  python3 lotus_agentbench.py [Q1 Q2 ...]
   env:  AI_PROXY_URL (:4001), AI_MODEL (gpt-5.6-luna), AI_MAX_CONCURRENCY (20)
@@ -33,6 +35,9 @@ lotus.settings.configure(enable_cache=LOTUS_CACHE)
 from lotus.models import LM
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 DATA = os.path.join(HERE, "dataset")
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
 MODEL = os.environ.get("AI_MODEL", "gpt-5.6-luna")
@@ -77,26 +82,36 @@ def cache_misses():
 
 def main():
     which = sys.argv[1:] or [f"Q{i}" for i in range(1, 31)]
+    # a results file of another configuration stops the run here, before any query
+    runner_common.saved_queries(os.path.join(HERE, "results", TAG + "_agentbench_results.json"),
+                                {"model": MODEL, "concurrency": CONC})
     lm = LM(model=MODEL, api_base=PROXY + "/v1", api_key="sk-test", max_batch_size=CONC)
     lotus.settings.configure(lm=lm, enable_cache=LOTUS_CACHE)
     os.makedirs(os.path.join(HERE, "results", TAG), exist_ok=True)
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     per_query = {}
     for name in which:
-        spec = importlib.util.spec_from_file_location("lq_" + name,
-                                                      os.path.join(HERE, "lotus_queries", name + ".py"))
+        program = os.path.join(HERE, "lotus_queries", name + ".py")
+        spec = importlib.util.spec_from_file_location("lq_" + name, program)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        with open(program, encoding="utf-8") as f:
+            tables = timing.loaded_tables(f.read())
+        for table in tables:  # the tables the program loads, in memory before the clock starts
+            try:
+                load(table)
+            except Exception:  # a table that cannot be read fails the query itself, where the failure is recorded
+                pass
         lm.reset_stats()
         lm.reset_cache(LOTUS_CACHE_SIZE)   # query-scoped: an earlier query's answers never serve this one
         r0, m0 = cache_requests(), cache_misses()
-        t0 = time.time()
+        t0 = time.perf_counter()
         err = None
         try:
             out = mod.run(load, lm)
         except Exception as e:
             out, err = pd.DataFrame(), repr(e)[:300]
-        dt = time.time() - t0
+        dt = time.perf_counter() - t0
         u = lm.stats.physical_usage
         rec = {"latency_s": round(dt, 1), "llm_calls": cache_requests() - r0,
                "llm_calls_fresh": cache_misses() - m0,

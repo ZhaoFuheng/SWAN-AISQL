@@ -3,7 +3,8 @@
 
 Head-to-head companion to lotus_mmqa.py: the SAME 11 subqueries, data, cache, concurrency, and P/R/F1
 accuracy metric -- so SWAN vs LOTUS is directly comparable. SWAN's own ai_usage() gives llm_calls / tokens /
-cost_usd per query; latency = wall-clock; accuracy = precision/recall/F1 vs ground_truth/*.json.
+cost_usd per query; latency = the shell's own timer over the query statement, from the opened database to the
+written result (../timing.py); accuracy = precision/recall/F1 vs ground_truth/*.json.
 
   run (from aisql-bench/MMQA):  python3 swan_mmqa.py [q1 q3a q3f q4 q5 q6a q6b q6c q2a q2b q7]
   env: AI_PROXY_URL (:4001), AI_MODEL (gpt-5-mini), AI_MAX_CONCURRENCY (20). Optimizer flags off by default
@@ -12,6 +13,9 @@ cost_usd per query; latency = wall-clock; accuracy = precision/recall/F1 vs grou
 import os, sys, time, json, subprocess, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 # Provider keys come from the repo's .env (git-ignored; see .env.example): loaded here so the engine and
 # the proxy see OPENAI_API_KEY / TYPESAFE_API_KEY without exporting them by hand. Existing env wins.
 _ENV_FILE = os.path.join(HERE, "../../.env")
@@ -58,7 +62,7 @@ def prf(out, gold):
 
 def ensure_db():
     if not os.path.exists(DB):
-        subprocess.run([BIN, DB], input=open(os.path.join(HERE, "setup.sql")).read(),
+        subprocess.run([BIN, *timing.NO_RC, DB], input=open(os.path.join(HERE, "setup.sql")).read(),
                        env=ENV, text=True, capture_output=True, cwd=HERE)
 
 def run_sql(query):
@@ -68,15 +72,18 @@ def run_sql(query):
     for stale in (OUTF, USEF):
         if os.path.exists(stale):
             os.remove(stale)
-    script = ".bail on\n" + os.environ.get("SWAN_EXTRA_SET", "") + "\n" + (".mode json\n.once %s\n%s\n.once %s\n"
+    # the shell's timer is on for the query alone: after the settings, before the usage statement (.timer on comes
+    # before the query's .once, which a dot command after it would undo)
+    script = ".bail on\n" + os.environ.get("SWAN_EXTRA_SET", "") + "\n" + (".mode json\n.timer on\n.once %s\n%s\n.timer off\n.once %s\n"
               "SELECT sum(llm_calls)::BIGINT AS llm_calls, sum(cache_hits)::BIGINT AS cache_hits, "
               "sum(input_tokens)::BIGINT AS input_tokens, sum(output_tokens)::BIGINT AS output_tokens, "
               "sum(reasoning_tokens)::BIGINT AS reasoning_tokens, sum(total_tokens)::BIGINT AS total_tokens, "
               "sum(cost_usd) AS cost_usd FROM ai_usage();\n" % (OUTF, query, USEF))
-    p = subprocess.run([BIN, DB], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
+    p = subprocess.run([BIN, *timing.NO_RC, DB], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
+    seconds = timing.shell_seconds(p.stdout)  # None when the shell stopped before the query finished
     if p.returncode != 0:
         last = (p.stderr.strip().splitlines() or ["(no message)"])[-1]
-        return [], {}, p.stderr.rstrip() + f"\nduckdb exited with code {p.returncode}: {last}"
+        return [], {}, p.stderr.rstrip() + f"\nduckdb exited with code {p.returncode}: {last}", seconds
     try:
         rows = json.load(open(OUTF))
     except Exception:
@@ -85,7 +92,7 @@ def run_sql(query):
         usage = json.load(open(USEF))[0]
     except Exception:
         usage = {}
-    return rows, usage, p.stderr
+    return rows, usage, p.stderr, seconds
 
 # ---- 11 subqueries: bigquery-faithful prompts (AI.IF -> ai_filter, AI.GENERATE -> ai_complete), copied
 # as-close-as-possible from files/mmqa/query/bigquery/*.sql so the comparison is on the ENGINES, not the
@@ -163,7 +170,8 @@ def main():
             return json.load(open(p))
         except Exception:
             return {}
-    per_query = _load(RES).get("per_query", {})
+    config = {"model": MODEL, "concurrency": CONC}
+    per_query = runner_common.saved_queries(RES, config)  # a file of another configuration stops the run here
     raw = _load(RAW)
     ensure_db()
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -174,8 +182,8 @@ def main():
         sql, extract, gold_fn = QUERIES[name]
         m0 = cache_misses()
         t0 = time.time()
-        rows, usage, err = run_sql(sql)
-        dt = time.time() - t0
+        rows, usage, err, seconds = run_sql(sql)
+        dt = seconds if seconds is not None else time.time() - t0  # no timer line: the wall time of the whole shell
         try:
             out, gold, e = extract(rows), gold_fn(), None
         except Exception as ex:
@@ -207,7 +215,7 @@ def main():
     tline = (f"TOTAL({len(allq)}q)  latency={tot['latency_s']}s  cost=${tot['cost_usd']}  "
              f"tokens={tot['tokens']}  macro-F1={tot['macro_f1']}")
     print("\n" + tline)
-    json.dump({"model": MODEL, "concurrency": CONC, "updated": stamp, "per_query": per_query, "total": tot},
+    json.dump({**config, "updated": stamp, "per_query": per_query, "total": tot},
               open(RES, "w"), indent=2)
     json.dump(raw, open(RAW, "w"), indent=2)
     with open(LOG, "a") as f:

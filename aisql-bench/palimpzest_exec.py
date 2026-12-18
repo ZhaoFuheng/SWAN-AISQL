@@ -1,5 +1,5 @@
 """Run one Palimpzest query program and print the result as JSON. Runs in Palimpzest's own interpreter
-(setup_palimpzest.sh), so it imports nothing from this repository.
+(setup_palimpzest.sh), so it imports nothing from this repository but timing.py (standard library only).
 
     python palimpzest_exec.py MODULE_PATH FUNCTION DATA_DIR MODEL PROXY_URL DOP [--policy MaxQuality|MinCost]
                               [--optimizer pareto|none] [--execution parallel|sequential]
@@ -13,6 +13,10 @@ benchmark model through the cache proxy (`Model(model_id, api_base=...)`, which 
 self-hosted model priced at zero, so calls and cost are measured outside, at the proxy). stdout carries one
 JSON object: {"columns", "rows", "stats": <numeric execution statistics>, "seconds"}; Palimpzest's own
 output goes to stderr.
+
+`seconds` is the query's latency as every runner measures it (timing.py): the wall time of the program function,
+from after the imports, the configuration, the module and the tables the program names are loaded, to its rows.
+Palimpzest's own count of its optimizer and execution time stays in `stats` (`total_execution_time`).
 """
 import dataclasses
 import importlib.util
@@ -20,6 +24,8 @@ import json
 import math
 import sys
 import time
+
+import timing
 
 
 def _py(value):
@@ -44,6 +50,7 @@ def main() -> None:
     sys.stdout = sys.stderr
 
     import palimpzest as pz
+    import pandas as pd
     from palimpzest.constants import Model
 
     lm_model = model if "/" in model else f"openai/{model}"
@@ -53,22 +60,26 @@ def main() -> None:
                                      max_workers=int(dop), join_parallelism=int(dop), available_models=[m],
                                      progress=False, verbose=False)
 
+    timing.keep_frames(pd)  # the programs read their tables themselves: each file is read once and kept
     spec = importlib.util.spec_from_file_location("pz_query_module", module_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     fn = getattr(module, function)
+    with open(module_path, encoding="utf-8") as f:
+        timing.read_named(pd, f.read(), data_dir)  # the tables the program names, in memory before the clock starts
 
-    t0 = time.time()
+    t0 = time.perf_counter()
     output = fn(config, data_dir)
-    seconds = round(time.time() - t0, 2)
     if isinstance(output, dict):  # SemBench's post-processed form: {"results": DataFrame, "execution_stats": ...}
         df, stats = output["results"], output["execution_stats"]
     else:
         df, stats = output.to_df(), output.execution_stats
+    rows = [[_py(v) for v in row] for row in df.itertuples(index=False, name=None)]
+    seconds = round(time.perf_counter() - t0, 2)  # the clock stops on the materialized rows
     numeric = {k: v for k, v in (dataclasses.asdict(stats).items() if dataclasses.is_dataclass(stats) else vars(stats).items())
                if isinstance(v, (int, float)) and not isinstance(v, bool)}
     out = {"columns": [str(c) for c in df.columns],
-           "rows": [[_py(v) for v in row] for row in df.itertuples(index=False, name=None)],
+           "rows": rows,
            "stats": numeric, "seconds": seconds}
     json.dump(out, real_stdout, default=str)
     real_stdout.write("\n")

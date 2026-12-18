@@ -7,6 +7,9 @@ pre-filters, so the comparison is engine-vs-engine, not prompt-vs-prompt.
   AI.IF -> ai_filter    AI.GENERATE -> ai_complete    AI.CLASSIFY(categories=>) -> ai_classify(struct)
   images -> ai_image(filepath)
 
+A query's latency is the shell's own timer over the query statement, from the opened database to the written
+result (../timing.py).
+
   run (from aisql-bench/ECOMM):  python3 swan_ecomm.py [q1 q2 ...]
   env: AI_PROXY_URL (:4001), AI_MODEL (gpt-5-mini), AI_MAX_CONCURRENCY (20); optimizer flags at defaults.
 """
@@ -20,6 +23,9 @@ import urllib.request
 from ecomm_common import ARI_QUERIES, gt, score
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 # Provider keys come from the repo's .env (git-ignored; see .env.example): loaded here so the engine and
 # the proxy see OPENAI_API_KEY / TYPESAFE_API_KEY without exporting them by hand. Existing env wins.
 _ENV_FILE = os.path.join(HERE, "../../.env")
@@ -222,7 +228,7 @@ def cache_misses():
 
 def ensure_db():
     if not os.path.exists(DB):
-        subprocess.run([BIN, DB], input=open(os.path.join(HERE, "setup.sql")).read(),
+        subprocess.run([BIN, *timing.NO_RC, DB], input=open(os.path.join(HERE, "setup.sql")).read(),
                        env=ENV, text=True, capture_output=True, cwd=HERE)
 
 
@@ -232,11 +238,14 @@ def run_sql(name, query):
     # extra SET statements for config A/Bs (e.g. SWAN_EXTRA_SET="SET ai_leaf_prior='mlp';")
     # .bail on: a rejected SET (or any failing statement) ends the shell with a nonzero exit instead of running
     # the query on default settings and reporting it as a success
-    script = ".bail on\n" + os.environ.get("SWAN_EXTRA_SET", "") + "\n" + (".mode json\n.once %s\n%s\n.once %s\n"
+    # the shell's timer is on for the query alone: after the settings, before the usage statement (.timer on comes
+    # before the query's .once, which a dot command after it would undo)
+    script = ".bail on\n" + os.environ.get("SWAN_EXTRA_SET", "") + "\n" + (".mode json\n.timer on\n.once %s\n%s\n.timer off\n.once %s\n"
               "SELECT sum(llm_calls)::BIGINT AS llm_calls, sum(cache_hits)::BIGINT AS cache_hits, "
               "sum(total_tokens)::BIGINT AS total_tokens, sum(reasoning_tokens)::BIGINT AS reasoning_tokens, "
               "sum(cost_usd) AS cost_usd FROM ai_usage();\n" % (outf(name), query, usef(name)))
-    p = subprocess.run([BIN, "-readonly", DB], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
+    p = subprocess.run([BIN, *timing.NO_RC, "-readonly", DB], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
+    seconds = timing.shell_seconds(p.stdout)  # None when the shell stopped before the query finished
     if p.returncode != 0:
         for f in (outf(name), usef(name)):
             try:
@@ -244,7 +253,7 @@ def run_sql(name, query):
             except OSError:
                 pass
         last = (p.stderr.strip().splitlines() or ["(no message)"])[-1]
-        return [], {}, p.stderr.rstrip() + f"\nduckdb exited with code {p.returncode}: {last}"
+        return [], {}, p.stderr.rstrip() + f"\nduckdb exited with code {p.returncode}: {last}", seconds
     try:
         rows = json.load(open(outf(name)))
     except Exception:
@@ -258,7 +267,7 @@ def run_sql(name, query):
             os.remove(f)
         except OSError:
             pass
-    return rows, usage, p.stderr
+    return rows, usage, p.stderr, seconds
 
 
 def extract(name, rows):
@@ -270,8 +279,8 @@ def extract(name, rows):
 def run_one(name, stamp):
     """Run one query end-to-end -> (record, raw_entry, printable line). Thread-safe."""
     t0 = time.time()
-    rows, usage, err_txt = run_sql(name, SQL[name])
-    dt = time.time() - t0
+    rows, usage, err_txt, seconds = run_sql(name, SQL[name])
+    dt = seconds if seconds is not None else time.time() - t0  # no timer line: the wall time of the whole shell
     try:
         out, gold, err = extract(name, rows), gt(name), None
     except Exception as ex:
@@ -310,7 +319,8 @@ def main():
             return json.load(open(p))
         except Exception:
             return {}
-    per_query = _load(RES).get("per_query", {})
+    config = {"model": MODEL, "concurrency": CONC}
+    per_query = runner_common.saved_queries(RES, config)  # a file of another configuration stops the run here
     raw = _load(RAW)
     ensure_db()
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -352,7 +362,7 @@ def main():
     tline = (f"TOTAL({len(allq)}q)  latency={tot['latency_s']}s  wall={wall}s  cost=${tot['cost_usd']}  "
              f"tokens={tot['tokens']}  fresh={sweep_fresh}  macro-quality={tot['macro_quality']}")
     print("\n" + tline)
-    json.dump({"model": MODEL, "concurrency": CONC, "updated": stamp, "per_query": per_query, "total": tot},
+    json.dump({**config, "updated": stamp, "per_query": per_query, "total": tot},
               open(RES, "w"), indent=1)
     json.dump(raw, open(RAW, "w"), indent=1)
     with open(LOG, "a") as f:

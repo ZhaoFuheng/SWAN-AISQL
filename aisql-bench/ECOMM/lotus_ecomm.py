@@ -3,7 +3,10 @@
 
 Runs the VENDORED official SemBench LOTUS dialect scripts (lotus_queries/qN.py, unmodified `run(data_dir)`
 functions) and scores them with the TOML metrics: f1 over the output ids, adjusted-rand-index for q3-q6.
-Reports llm calls (fresh via proxy misses), tokens+cost (litellm physical usage), wall latency, quality.
+Reports llm calls (fresh via proxy misses), tokens+cost (litellm physical usage), latency, quality. A query's
+latency is the wall time of its `run`, from the tables it names already read into memory (the scripts read
+their parquet files themselves; here each file is read once and a script gets a copy) and the model object
+built, to the rows that are scored (../timing.py).
 
   run (from aisql-bench/ECOMM):  <swan-env>/bin/python lotus_ecomm.py [q1 q2 ...]
 """
@@ -18,6 +21,7 @@ import time
 import urllib.request
 
 import lotus
+import pandas as pd
 
 # BENCHMARK RULE: local caches must be query-scoped (Q1's cache must not serve Q2). LOTUS's
 # in-process cache has no query boundary, so the runner gives it one: the cache is on (LOTUS's own
@@ -34,6 +38,10 @@ from lotus.models import LM
 from ecomm_common import ARI_QUERIES, gt, score
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
+timing.keep_frames(pd)  # the query scripts call pd.read_parquet themselves: each file is read once and kept
 DATA = os.path.join(HERE, "data", "sf_500")
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
 MODEL = os.environ.get("AI_MODEL", "gpt-5.6-luna")
@@ -58,10 +66,13 @@ def cache_misses():
 
 
 def load_query(name):
+    """The query's script as a module, with the tables it names read into memory."""
     p = os.path.join(HERE, "lotus_queries", name + ".py")
     spec = importlib.util.spec_from_file_location("lq_" + name, p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    with open(p, encoding="utf-8") as f:
+        timing.read_named(pd, f.read(), DATA)
     return mod
 
 
@@ -84,7 +95,8 @@ def main():
             return json.load(open(p))
         except Exception:
             return {}
-    per_query = _load(RES).get("per_query", {})
+    config = {"model": MODEL, "concurrency": CONC}
+    per_query = runner_common.saved_queries(RES, config)  # a file of another configuration stops the run here
     raw = _load(RAW)
 
     lm = LM(model=MODEL, api_base=PROXY, api_key="dummy", max_batch_size=CONC)
@@ -99,13 +111,17 @@ def main():
         lm.reset_cache(LOTUS_CACHE_SIZE)   # query-scoped: an earlier query's answers never serve this one
         m0 = cache_misses()
         r0 = cache_requests()
-        t0 = time.time()
+        t0, dt = time.perf_counter(), None  # t0 moves forward once the script and its tables are loaded
         try:
-            out = extract(name, load_query(name).run(DATA))
+            run = load_query(name).run
+            t0 = time.perf_counter()
+            out = extract(name, run(DATA))
+            dt = time.perf_counter() - t0  # the clock stops on the rows that are scored: the ground truth is read after
             gold, err = gt(name), None
         except Exception as e:
             out, gold, err = [], [], repr(e)[:300]
-        dt = time.time() - t0
+        if dt is None:  # the script or the query failed: the time until it did
+            dt = time.perf_counter() - t0
         P, R, M = score(name, out, gold) if err is None else (0.0, 0.0, 0.0)
         u = lm.stats.physical_usage
         metric = "ari" if name in ARI_QUERIES else "f1"
@@ -133,7 +149,7 @@ def main():
     tline = (f"TOTAL({len(allq)}q)  latency={tot['latency_s']}s  cost=${tot['cost_usd']}  "
              f"tokens={tot['tokens']}  fresh={tot['llm_calls_fresh']}  macro-quality={tot['macro_quality']}")
     print("\n" + tline)
-    json.dump({"model": MODEL, "concurrency": CONC, "updated": stamp, "per_query": per_query, "total": tot},
+    json.dump({**config, "updated": stamp, "per_query": per_query, "total": tot},
               open(RES, "w"), indent=1)
     json.dump(raw, open(RAW, "w"), indent=1)
     with open(LOG, "a") as f:

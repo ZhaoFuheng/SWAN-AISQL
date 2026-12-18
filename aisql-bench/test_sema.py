@@ -113,7 +113,7 @@ def _refused(runner, folder, saved_name, saved, argv):
     with tempfile.TemporaryDirectory() as tmp:
         bench = os.path.join(tmp, "aisql-bench", folder)
         os.makedirs(os.path.dirname(os.path.join(bench, saved_name)))
-        for f in (COMMON, os.path.join(HERE, "swanbench_meter.py")):
+        for f in (COMMON, os.path.join(HERE, "swanbench_meter.py"), os.path.join(HERE, "timing.py")):
             shutil.copy(f, os.path.join(tmp, "aisql-bench"))
         shutil.copy(runner, bench)
         if folder == "MOVIE":

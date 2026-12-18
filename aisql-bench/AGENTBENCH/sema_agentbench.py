@@ -9,6 +9,8 @@ cost from the replayed cost header). Sema's answers are its own samples (its own
 and Palimpzest's. Concurrency is the other runners' 20 (SEMA_LLM_MAX_CONNECTIONS from sema_fork.patch, SET
 threads=1), with SEMA_LLM_TIMEOUT_S so a queued request does not time out (sema_movie.py explains both). Result
 rows go to results/<tag>/QN.csv for eval_agentbench.py (an output over 20 MB as QN.csv.gz, which the scorer reads).
+A query's latency is the shell's own timer over the query statement (the first one that holds a semantic
+string, to the end of the file), after the statements above it have attached or loaded the data (../timing.py).
 
 The TPC-H tables come from the benchmark's parquet files (dataset/tpch/, which swan_queries/ reads): Sema's build
 has neither the tpch nor the parquet extension, so SWAN-AISQL's shell reads the parquet once and Sema's own shell
@@ -126,7 +128,7 @@ def main():
             query = os.path.join(HERE, "sema_queries", name + ".sql")
             meter.reset()
             m0 = meter.upstream_misses()
-            p, dt = S.run_query(S.session(meter.url) + f".read sema_queries/{name}.sql\n", "-csv", cwd=HERE)
+            p, dt = S.run_query(S.query_script(meter.url, query), "-csv", cwd=HERE)
             use = meter.snapshot()
             m1 = meter.upstream_misses()
             err = S.query_error(p, use)
@@ -137,11 +139,12 @@ def main():
                    "unanswered": use["unanswered"], "llm_calls_fresh": fresh,
                    "timing": S.timing(fresh, replays_latency),
                    "tokens": use["prompt_tokens"] + use["completion_tokens"],
-                   "reasoning_tokens": use["reasoning_tokens"], "cost_usd": round(use["cost_usd"], 5),
+                   "reasoning_tokens": use["reasoning_tokens"],
+                   "cost_usd": None if use["cost_usd"] is None else round(use["cost_usd"], 5),
                    "rows": rows, "query_sha256": S.sha256_of(query), "error": err, "ran_at": stamp}
             write_rows(os.path.join(HERE, "results", TAG, name + ".csv"), out + "\n")
             print(f"{name:>4} lat={dt:7.1f}s calls={rec['llm_calls']:>6} errors={rec['errors']:>4} "
-                  f"fresh={str(rec['llm_calls_fresh']):>6} tok={rec['tokens']:>8} ${rec['cost_usd']:.4f} rows={rows}"
+                  f"fresh={str(rec['llm_calls_fresh']):>6} tok={rec['tokens']:>8} ${S.usd(rec['cost_usd'])} rows={rows}"
                   + (f"  ERR {err}" if err else ""), flush=True)
             old = json.load(open(path)) if os.path.exists(path) else {}
             old = {**config, "updated": stamp, "per_query": {**old.get("per_query", {}), name: rec}}
@@ -149,7 +152,7 @@ def main():
             old["total"] = {"n_queries": len(tot),
                             "latency_s": round(sum(q["latency_s"] for q in tot.values()), 1),
                             "llm_calls": sum(q["llm_calls"] for q in tot.values()),
-                            "cost_usd": round(sum(q["cost_usd"] for q in tot.values()), 4),
+                            "cost_usd": S.total_cost(q["cost_usd"] for q in tot.values()),
                             "tokens": sum(q["tokens"] for q in tot.values()),
                             "errors": sum(1 for q in tot.values() if q["error"]),
                             "failed_requests": sum(q["errors"] for q in tot.values()),

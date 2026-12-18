@@ -5,7 +5,9 @@ Per query: a fresh CLI process (query-scoped local cache by construction), route
 :4001 recording proxy; calls = chat only (embeds excluded, per the reporting rule); the final
 SELECT's rows go to results/swan/QN.csv for cross-system agreement. Fresh calls (llm_calls_fresh, as every
 other runner records them) = the requests the proxy had to send on to the provider while the query ran, its
-miss-counter delta: 0 in a replay. Run it with nothing else on the proxy.
+miss-counter delta: 0 in a replay. Run it with nothing else on the proxy. A query's latency is the shell's own
+timer over the query statement (the first one that asks the model, to the end of the file), after the
+statements above it have loaded the data (../timing.py).
 
   run:  python3 swan_agentbench.py [Q1 Q2 ...]
   env:  DUCKDB_BIN, AI_PROXY_URL (:4001), AI_MODEL (gpt-5.6-luna), AI_MAX_CONCURRENCY (20), AI_PROMPT_VARIANT (plain)
@@ -19,6 +21,9 @@ import urllib.request
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 # Provider keys come from the repo's .env (git-ignored; see .env.example): loaded here so the engine and
 # the proxy see OPENAI_API_KEY / TYPESAFE_API_KEY without exporting them by hand. Existing env wins.
 _ENV_FILE = os.path.join(HERE, "../../.env")
@@ -68,13 +73,18 @@ def csv_row_count(text):
 
 def main():
     which = sys.argv[1:] or [f"Q{i}" for i in range(1, 31)]
+    # a results file of another configuration stops the run here, before any query
+    runner_common.saved_queries(os.path.join(HERE, "results", TAG + "_agentbench_results.json"),
+                                {"model": MODEL, "concurrency": CONC})
     os.makedirs(os.path.join(HERE, "results", TAG), exist_ok=True)
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     per_query = {}
     for name in which:
         sql = open(os.path.join(HERE, QUERY_DIR, name + ".sql")).read()
         # .bail on: a rejected SET ends the shell (no usage marker -> error) instead of running on defaults
-        script = (f".bail on\nSET ai_endpoint='{PROXY}';\n{EXTRA_SET}\n.mode csv\n.headers on\n" + sql +
+        # the file's leading statements load the data; the shell's timer is on from the query to the usage marker
+        script = (f".bail on\nSET ai_endpoint='{PROXY}';\n{EXTRA_SET}\n.mode csv\n.headers on\n" +
+                  timing.timed(*timing.split_setup(sql, timing.SWAN_CALL)) +
                   f"\n.print {MARK}\n"
                   "SELECT sum(llm_calls)::BIGINT AS chat, sum(cache_hits)::BIGINT AS hits,"
                   " sum(total_tokens)::BIGINT AS tok, round(sum(cost_usd),5) AS cost,"
@@ -86,8 +96,11 @@ def main():
             os.remove(csv_path)
         m0 = cache_misses()
         t0 = time.time()
-        p = subprocess.run([BIN], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
+        p = subprocess.run([BIN, *timing.NO_RC], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
         dt = time.time() - t0
+        seconds = timing.shell_seconds(p.stdout)
+        if seconds is not None:  # no timer line (the shell stopped before the query finished): the shell's wall time
+            dt = seconds
         m1 = cache_misses()
         fresh = m1 - m0 if m0 is not None and m1 is not None else None
         err = None
@@ -96,7 +109,7 @@ def main():
         cost = 0.0
         if p.returncode != 0 or "Error" in p.stderr:
             err = (p.stderr.strip().split("\n")[-1] or "nonzero exit")[:300]
-        out = p.stdout
+        out = timing.without_timer(p.stdout)  # the timer's line is not a row of the result
         if MARK in out:
             result_part, usage_part = out.split(MARK, 1)
             usage_lines = [l for l in usage_part.strip().split("\n") if l and not l.startswith("chat")]

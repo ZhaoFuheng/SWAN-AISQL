@@ -6,7 +6,7 @@ import hashlib, json, os, re
 
 SRC = open(os.path.join(os.path.dirname(__file__), "ai_cache_server.py")).read()
 NS = {"hashlib": hashlib, "json": json}
-for name in ("_hash_data_url", "_merge_text_parts", "_carries_cache_fields", "_canon_user", "canon_for", "responses_to_chat", "chat_to_responses", "redact_responses", "redact_images", "key_for"):
+for name in ("_hash_data_url", "_merge_text_parts", "_carries_cache_fields", "_canon_user", "canon_for", "responses_to_chat", "chat_to_responses", "redact_responses", "redact_images", "key_for", "sse_data", "usage_tokens"):
     exec(re.search(r"^def %s\(.*?(?=^def |^[A-Z_]+ *=|^class )" % re.escape(name), SRC, re.S | re.M).group(0), NS)
 key = lambda b: NS["key_for"](NS["redact_images"](b))
 IMG = "data:image/jpeg;base64," + "QUJD" * 50
@@ -102,6 +102,62 @@ def test_envelope_conversions_round_trip():
     assert chat_body["usage"]["prompt_tokens_details"]["cached_tokens"] == 7
     back = json.loads(NS["chat_to_responses"](json.dumps(chat_body)))
     assert back["output"][0]["content"][0]["text"] == "{\"result\": true}" and back["usage"]["input_tokens"] == 8
+
+
+def test_tokens_are_counted_by_price_class():
+    """/cache/stats sums the answers' tokens in four counts (prompt, cached, cache-write, completion): what a
+    runner prices a query from. Cached and cache-write tokens are part of the prompt tokens."""
+    count = NS["usage_tokens"]
+    chat_usage = {"prompt_tokens": 1047, "completion_tokens": 37, "total_tokens": 1084,
+                  "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 1044, "cached_tokens": 0}}
+    assert count(json.dumps({"id": "chatcmpl-1", "choices": [], "usage": chat_usage})) == (1047, 0, 1044, 37)
+    assert count(json.dumps({"usage": {"prompt_tokens": 10347, "completion_tokens": 12,
+                                       "prompt_tokens_details": {"cached_tokens": 3840}}})) == (10347, 3840, 0, 12)
+    assert count(json.dumps({"usage": {"prompt_tokens": 3, "completion_tokens": 1}})) == (3, 0, 0, 1)
+    # the Responses API names them input and output tokens
+    responses_usage = {"input_tokens": 152, "output_tokens": 95, "total_tokens": 247,
+                       "input_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 100, "text_tokens": None}}
+    assert count(json.dumps({"object": "response", "usage": responses_usage})) == (152, 40, 100, 95)
+    # a streamed answer: the usage of the last event that carries one
+    streamed = ('data: {"choices":[{"delta":{"content":"x"}}],"usage":null}\n\n'
+                'data: ' + json.dumps({"choices": [], "usage": chat_usage}) + '\n\ndata: [DONE]\n\n')
+    assert count(streamed) == (1047, 0, 1044, 37)
+    completed = ('event: response.completed\ndata: ' + json.dumps({"type": "response.completed",
+                                                                  "response": {"usage": responses_usage}}) + '\n\n')
+    assert count(completed) == (152, 40, 100, 95)
+    # no usage, nothing to count
+    assert count(json.dumps({"choices": []})) is None and count("not json") is None
+    assert count('data: {"choices":[{"delta":{"content":"x"}}]}\n\ndata: [DONE]\n\n') is None
+
+
+def test_a_stream_is_read_whatever_it_begins_with():
+    """Server-sent events: a comment, an `id:` or a `retry:` field may come before the first `data:`; lines end
+    with CR LF, LF or CR; an event's data may span lines. The same answer counts the same tokens in all of them."""
+    count = NS["usage_tokens"]
+    usage = {"prompt_tokens": 1000, "completion_tokens": 40, "prompt_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 300}}
+    first = 'data: ' + json.dumps({"choices": [{"delta": {"content": "yes"}}], "usage": None}) + "\n\n"
+    last = 'data: ' + json.dumps({"choices": [], "usage": usage}) + "\n\ndata: [DONE]\n\n"
+    plain = first + last
+    assert count(plain) == (1000, 200, 300, 40)
+    streams = {"a keep-alive comment first": ": keep-alive\n\n" + plain, "an id first": "id: 1\n" + plain,
+               "a retry first": "retry: 3000\n\n" + plain, "an event name first": "event: message\n" + plain,
+               "a byte order mark first": "\ufeff" + plain, "blank lines first": "\n\n" + plain,
+               "no space after the colon": plain.replace("data: ", "data:"),
+               "CR LF line ends": plain.replace("\n", "\r\n"), "CR line ends": plain.replace("\n", "\r"),
+               "comments between the events": first + ": ping\n\n" + last,
+               "no blank line between the events": plain.replace("\n\n", "\n"),
+               "data over several lines": first + "data: " + json.dumps({"choices": [], "usage": usage}, indent=1).replace("\n", "\ndata: ") + "\n\n"}
+    for name, stream in streams.items():
+        assert count(stream) == (1000, 200, 300, 40), name
+    # a line separator inside a JSON string is no line end of the stream (the text of a Responses answer)
+    completed = {"type": "response.completed",
+                 "response": {"output_text": "one\u2028two\x85three", "usage": {"input_tokens": 152, "output_tokens": 95}}}
+    assert count(": ok\n\nevent: response.completed\ndata: " + json.dumps(completed, ensure_ascii=False) + "\n\n") == (152, 0, 0, 95)
+    # no usage with a token count anywhere: not known, which is not (0, 0, 0, 0)
+    for body in (first + "data: [DONE]\n\n", ": keep-alive\n\n", "", "[1, 2]", json.dumps({"usage": {}}),
+                 json.dumps({"usage": {"total_tokens": 7}}), json.dumps({"usage": {"prompt_tokens": "many"}}),
+                 'data: {"error": {"message": "the connection was reset"}}\n\n'):
+        assert count(body) is None, body
 
 
 def test_different_text_still_differs():

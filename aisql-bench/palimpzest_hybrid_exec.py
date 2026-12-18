@@ -1,5 +1,5 @@
 """Run one hybrid-bench program on Palimpzest and write its result. Runs in Palimpzest's own interpreter
-(setup_palimpzest.sh), so it imports nothing from this repository.
+(setup_palimpzest.sh), so it imports nothing from this repository but timing.py (standard library only).
 
     python palimpzest_hybrid_exec.py PROGRAM.py DATASET_DIR OUT.csv MODEL PROXY_URL DOP [--optimizer pareto|none] [--policy ...]
 
@@ -13,6 +13,10 @@ operator's `depends_on` columns, shown to the model by
 Palimpzest under their names (its own form of the labelled context); what remains of the prompt is the
 operator's instruction. The result frame is written with pandas, as the LOTUS runner writes its own. stdout
 carries {"rows", "seconds", "operators"}; Palimpzest's own output goes to stderr.
+
+`seconds` is the query's latency as every runner measures it (timing.py): the wall time of the program's `run`,
+from after the imports, the program and the tables it loads are in memory, to its result frame; writing the
+frame to OUT.csv is outside.
 """
 import importlib.util
 import json
@@ -20,6 +24,8 @@ import os
 import re
 import sys
 import time
+
+import timing
 
 CSV = {
     "books_info": "book_review/books_info.csv", "reviews": "book_review/reviews.csv",
@@ -111,9 +117,16 @@ def main() -> None:
     spec = importlib.util.spec_from_file_location("hybrid_program", program)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    t0 = time.time()
+    with open(program, encoding="utf-8") as f:
+        tables = timing.loaded_tables(f.read())
+    for table in tables:  # the tables the program loads, in memory before the clock starts
+        try:
+            load(table)
+        except Exception:  # noqa: BLE001 -- a table that cannot be read fails the program itself, below
+            pass
+    t0 = time.perf_counter()
     out = mod.run(load, None)
-    seconds = round(time.time() - t0, 2)
+    seconds = round(time.perf_counter() - t0, 2)
     out.to_csv(out_csv, index=False)
     json.dump({"rows": len(out), "seconds": seconds, "operators": state["operators"]}, real_stdout, default=str)
     real_stdout.write("\n")

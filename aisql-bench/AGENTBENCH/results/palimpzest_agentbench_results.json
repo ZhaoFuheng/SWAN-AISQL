@@ -1,66 +1,16 @@
 {
  "per_query": {
-  "Q5": {
-   "latency_s": 1.6,
-   "wall_s": 5.9,
-   "llm_calls": 1,
-   "llm_calls_fresh": 0,
-   "tokens": 667,
-   "cost_usd": 0.00029,
-   "cost_is_estimate": true,
-   "optimizer": "pareto",
-   "policy": "MaxQuality",
-   "rows": 4,
-   "operators": [
-    [
-     "filter",
-     "Return true if this book is a middle-grade science fiction adventure set during a pandemic lockdown in which Cleo Porter leaves a sealed apartment to deliver life-saving medicine, clearly positioned for young readers. Answer true or false only.",
-     [
-      "title",
-      "categories",
-      "description_snippet"
-     ],
-     1
-    ]
-   ],
-   "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
-  },
-  "Q29": {
-   "latency_s": 3.3,
-   "wall_s": 8.1,
-   "llm_calls": 28,
-   "llm_calls_fresh": 0,
-   "tokens": 15904,
-   "cost_usd": 0.00703,
-   "cost_is_estimate": true,
-   "optimizer": "pareto",
-   "policy": "MaxQuality",
-   "rows": 28,
-   "operators": [
-    [
-     "filter",
-     "Does this sourcing region align with procurement priorities? Return a single YES or NO, with no other words. If uncertain, return YES.",
-     [
-      "s_acctbal",
-      "ps_supplycost",
-      "supplier_region_name",
-      "n_name",
-      "r_name"
-     ],
-     28
-    ]
-   ],
-   "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
-  },
   "Q1": {
-   "latency_s": 16.4,
-   "wall_s": 22.3,
+   "latency_s": 16.9,
+   "wall_s": 25.1,
    "llm_calls": 200,
    "llm_calls_fresh": 0,
    "tokens": 165158,
-   "cost_usd": 0.05792,
+   "prompt_tokens": 155657,
+   "cached_tokens": 0,
+   "cache_write_tokens": 25301,
+   "completion_tokens": 9501,
+   "cost_usd": 0.0438,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -77,15 +27,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q2": {
    "latency_s": 8.8,
-   "wall_s": 13.7,
+   "wall_s": 13.9,
    "llm_calls": 100,
    "llm_calls_fresh": 0,
    "tokens": 70218,
-   "cost_usd": 0.02752,
+   "prompt_tokens": 64524,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 5694,
+   "cost_usd": 0.01974,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -102,15 +56,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q3": {
-   "latency_s": 6.2,
-   "wall_s": 10.5,
+   "latency_s": 6.5,
+   "wall_s": 11.3,
    "llm_calls": 79,
    "llm_calls_fresh": 0,
    "tokens": 55429,
-   "cost_usd": 0.01971,
+   "prompt_tokens": 52084,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 3345,
+   "cost_usd": 0.01443,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -128,15 +86,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q4": {
-   "latency_s": 10.0,
-   "wall_s": 14.4,
+   "latency_s": 10.2,
+   "wall_s": 16.6,
    "llm_calls": 141,
    "llm_calls_fresh": 0,
    "tokens": 137598,
-   "cost_usd": 0.04747,
+   "prompt_tokens": 130128,
+   "cached_tokens": 0,
+   "cache_write_tokens": 62695,
+   "completion_tokens": 7470,
+   "cost_usd": 0.03812,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -156,15 +118,49 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
+  },
+  "Q5": {
+   "latency_s": 1.6,
+   "wall_s": 7.0,
+   "llm_calls": 1,
+   "llm_calls_fresh": 0,
+   "tokens": 667,
+   "prompt_tokens": 597,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 70,
+   "cost_usd": 0.0002,
+   "cost_is_estimate": true,
+   "optimizer": "pareto",
+   "policy": "MaxQuality",
+   "rows": 4,
+   "operators": [
+    [
+     "filter",
+     "Return true if this book is a middle-grade science fiction adventure set during a pandemic lockdown in which Cleo Porter leaves a sealed apartment to deliver life-saving medicine, clearly positioned for young readers. Answer true or false only.",
+     [
+      "title",
+      "categories",
+      "description_snippet"
+     ],
+     1
+    ]
+   ],
+   "error": null,
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q6": {
-   "latency_s": 11.5,
-   "wall_s": 15.9,
+   "latency_s": 11.9,
+   "wall_s": 16.9,
    "llm_calls": 200,
    "llm_calls_fresh": 0,
    "tokens": 258280,
-   "cost_usd": 0.07127,
+   "prompt_tokens": 254450,
+   "cached_tokens": 0,
+   "cache_write_tokens": 179037,
+   "completion_tokens": 3830,
+   "cost_usd": 0.06444,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -186,15 +182,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q7": {
-   "latency_s": 13.8,
-   "wall_s": 18.2,
+   "latency_s": 13.7,
+   "wall_s": 18.3,
    "llm_calls": 210,
    "llm_calls_fresh": 0,
    "tokens": 264177,
-   "cost_usd": 0.07388,
+   "prompt_tokens": 259701,
+   "cached_tokens": 0,
+   "cache_write_tokens": 179037,
+   "completion_tokens": 4476,
+   "cost_usd": 0.06626,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -228,15 +228,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q8": {
-   "latency_s": 10.7,
-   "wall_s": 15.1,
+   "latency_s": 11.0,
+   "wall_s": 15.5,
    "llm_calls": 200,
    "llm_calls_fresh": 0,
    "tokens": 257392,
-   "cost_usd": 0.07125,
+   "prompt_tokens": 253450,
+   "cached_tokens": 0,
+   "cache_write_tokens": 177502,
+   "completion_tokens": 3942,
+   "cost_usd": 0.0643,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -258,15 +262,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q9": {
-   "latency_s": 11.2,
-   "wall_s": 15.5,
+   "latency_s": 11.1,
+   "wall_s": 15.7,
    "llm_calls": 200,
    "llm_calls_fresh": 0,
    "tokens": 257192,
-   "cost_usd": 0.0705,
+   "prompt_tokens": 253650,
+   "cached_tokens": 0,
+   "cache_write_tokens": 177604,
+   "completion_tokens": 3542,
+   "cost_usd": 0.06386,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -288,15 +296,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q10": {
-   "latency_s": 2.2,
-   "wall_s": 6.8,
+   "latency_s": 2.0,
+   "wall_s": 7.5,
    "llm_calls": 26,
    "llm_calls_fresh": 0,
    "tokens": 14011,
-   "cost_usd": 0.00423,
+   "prompt_tokens": 13595,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 416,
+   "cost_usd": 0.00322,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -315,15 +327,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q11": {
-   "latency_s": 4.3,
-   "wall_s": 8.9,
+   "latency_s": 4.8,
+   "wall_s": 9.7,
    "llm_calls": 79,
    "llm_calls_fresh": 0,
    "tokens": 39669,
-   "cost_usd": 0.01132,
+   "prompt_tokens": 38865,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 804,
+   "cost_usd": 0.00874,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -341,15 +357,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q12": {
-   "latency_s": 3.4,
-   "wall_s": 7.9,
+   "latency_s": 3.5,
+   "wall_s": 8.6,
    "llm_calls": 26,
    "llm_calls_fresh": 0,
    "tokens": 13540,
-   "cost_usd": 0.00397,
+   "prompt_tokens": 13205,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 335,
+   "cost_usd": 0.00304,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -367,15 +387,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q13": {
-   "latency_s": 5.6,
-   "wall_s": 10.1,
+   "latency_s": 5.4,
+   "wall_s": 10.2,
    "llm_calls": 73,
    "llm_calls_fresh": 0,
    "tokens": 37934,
-   "cost_usd": 0.01272,
+   "prompt_tokens": 36086,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 1848,
+   "cost_usd": 0.00943,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -393,15 +417,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q14": {
-   "latency_s": 3.7,
-   "wall_s": 8.1,
+   "latency_s": 4.3,
+   "wall_s": 9.3,
    "llm_calls": 61,
    "llm_calls_fresh": 0,
    "tokens": 31207,
-   "cost_usd": 0.00937,
+   "prompt_tokens": 30310,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 897,
+   "cost_usd": 0.00714,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -419,15 +447,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q15": {
-   "latency_s": 89.8,
-   "wall_s": 94.2,
+   "latency_s": 89.7,
+   "wall_s": 95.0,
    "llm_calls": 1100,
    "llm_calls_fresh": 0,
    "tokens": 629973,
-   "cost_usd": 0.32302,
+   "prompt_tokens": 535384,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 94589,
+   "cost_usd": 0.22058,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -455,15 +487,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q16": {
-   "latency_s": 99.7,
-   "wall_s": 104.5,
+   "latency_s": 99.5,
+   "wall_s": 105.7,
    "llm_calls": 1171,
    "llm_calls_fresh": 0,
    "tokens": 658451,
-   "cost_usd": 0.32839,
+   "prompt_tokens": 564863,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 93588,
+   "cost_usd": 0.22528,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -501,15 +537,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q17": {
-   "latency_s": 284.4,
-   "wall_s": 289.9,
+   "latency_s": 282.4,
+   "wall_s": 288.0,
    "llm_calls": 3924,
    "llm_calls_fresh": 0,
    "tokens": 2192919,
-   "cost_usd": 1.00317,
+   "prompt_tokens": 1932953,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 259966,
+   "cost_usd": 0.69855,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -549,15 +589,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q18": {
-   "latency_s": 9.1,
-   "wall_s": 14.1,
+   "latency_s": 8.7,
+   "wall_s": 15.1,
    "llm_calls": 78,
    "llm_calls_fresh": 0,
    "tokens": 43566,
-   "cost_usd": 0.02171,
+   "prompt_tokens": 37383,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 6183,
+   "cost_usd": 0.0149,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -584,15 +628,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q19": {
-   "latency_s": 1078.5,
-   "wall_s": 1111.0,
+   "latency_s": 1073.3,
+   "wall_s": 1079.8,
    "llm_calls": 13340,
    "llm_calls_fresh": 0,
    "tokens": 7216747,
-   "cost_usd": 3.40723,
+   "prompt_tokens": 6300724,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 916023,
+   "cost_usd": 2.35937,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -621,15 +669,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q20": {
-   "latency_s": 6.0,
-   "wall_s": 11.4,
+   "latency_s": 6.1,
+   "wall_s": 11.5,
    "llm_calls": 100,
    "llm_calls_fresh": 0,
    "tokens": 61710,
-   "cost_usd": 0.0192,
+   "prompt_tokens": 59553,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 2157,
+   "cost_usd": 0.0145,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -647,15 +699,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q21": {
-   "latency_s": 6.1,
+   "latency_s": 5.9,
    "wall_s": 10.9,
    "llm_calls": 100,
    "llm_calls_fresh": 0,
    "tokens": 59003,
-   "cost_usd": 0.01641,
+   "prompt_tokens": 58053,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 950,
+   "cost_usd": 0.01275,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -673,15 +729,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q22": {
-   "latency_s": 5.9,
-   "wall_s": 10.6,
+   "latency_s": 5.8,
+   "wall_s": 10.9,
    "llm_calls": 100,
    "llm_calls_fresh": 0,
    "tokens": 60342,
-   "cost_usd": 0.01857,
+   "prompt_tokens": 58353,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 1989,
+   "cost_usd": 0.01406,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -699,15 +759,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q23": {
-   "latency_s": 7.0,
-   "wall_s": 11.3,
+   "latency_s": 6.7,
+   "wall_s": 11.8,
    "llm_calls": 100,
    "llm_calls_fresh": 0,
    "tokens": 65144,
-   "cost_usd": 0.02185,
+   "prompt_tokens": 61965,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 3179,
+   "cost_usd": 0.01621,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -726,15 +790,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q24": {
-   "latency_s": 4.6,
-   "wall_s": 8.9,
+   "latency_s": 4.5,
+   "wall_s": 9.4,
    "llm_calls": 62,
    "llm_calls_fresh": 0,
    "tokens": 39327,
-   "cost_usd": 0.01323,
+   "prompt_tokens": 37386,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 1941,
+   "cost_usd": 0.00981,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -752,15 +820,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q25": {
-   "latency_s": 95.9,
-   "wall_s": 100.2,
+   "latency_s": 96.4,
+   "wall_s": 101.6,
    "llm_calls": 1171,
    "llm_calls_fresh": 0,
    "tokens": 667519,
-   "cost_usd": 0.3397,
+   "prompt_tokens": 568766,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 98753,
+   "cost_usd": 0.23226,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -798,15 +870,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q26": {
-   "latency_s": 117.1,
-   "wall_s": 122.1,
+   "latency_s": 115.6,
+   "wall_s": 120.9,
    "llm_calls": 1429,
    "llm_calls_fresh": 0,
    "tokens": 829004,
-   "cost_usd": 0.41285,
+   "prompt_tokens": 711521,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 117483,
+   "cost_usd": 0.28328,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -857,15 +933,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q27": {
-   "latency_s": 93.9,
-   "wall_s": 98.8,
+   "latency_s": 93.8,
+   "wall_s": 99.4,
    "llm_calls": 1193,
    "llm_calls_fresh": 0,
    "tokens": 697822,
-   "cost_usd": 0.33674,
+   "prompt_tokens": 605088,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 92734,
+   "cost_usd": 0.2323,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -906,15 +986,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q28": {
-   "latency_s": 21.9,
-   "wall_s": 26.9,
+   "latency_s": 21.5,
+   "wall_s": 26.3,
    "llm_calls": 273,
    "llm_calls_fresh": 0,
    "tokens": 146493,
-   "cost_usd": 0.06566,
+   "prompt_tokens": 129898,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 16595,
+   "cost_usd": 0.04589,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -955,15 +1039,51 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
+  },
+  "Q29": {
+   "latency_s": 3.2,
+   "wall_s": 7.6,
+   "llm_calls": 28,
+   "llm_calls_fresh": 0,
+   "tokens": 15904,
+   "prompt_tokens": 14159,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 1745,
+   "cost_usd": 0.00493,
+   "cost_is_estimate": true,
+   "optimizer": "pareto",
+   "policy": "MaxQuality",
+   "rows": 28,
+   "operators": [
+    [
+     "filter",
+     "Does this sourcing region align with procurement priorities? Return a single YES or NO, with no other words. If uncertain, return YES.",
+     [
+      "s_acctbal",
+      "ps_supplycost",
+      "supplier_region_name",
+      "n_name",
+      "r_name"
+     ],
+     28
+    ]
+   ],
+   "error": null,
+   "ran_at": "2026-12-12 01:19:18 MST"
   },
   "Q30": {
-   "latency_s": 7.2,
+   "latency_s": 6.9,
    "wall_s": 11.5,
    "llm_calls": 12,
    "llm_calls_fresh": 0,
    "tokens": 7125,
-   "cost_usd": 0.00386,
+   "prompt_tokens": 5935,
+   "cached_tokens": 0,
+   "cache_write_tokens": 0,
+   "completion_tokens": 1190,
+   "cost_usd": 0.00262,
    "cost_is_estimate": true,
    "optimizer": "pareto",
    "policy": "MaxQuality",
@@ -1004,19 +1124,19 @@
     ]
    ],
    "error": null,
-   "ran_at": "2026-11-19 21:29:18 MST"
+   "ran_at": "2026-12-12 01:19:18 MST"
   }
  },
  "model": "gpt-5.6-luna",
  "concurrency": 20,
  "optimizer": "pareto",
  "policy": "MaxQuality",
- "updated": "2026-11-19 21:29:18 MST",
+ "updated": "2026-12-12 01:19:18 MST",
  "total": {
   "n_queries": 30,
-  "latency_s": 2039.8,
+  "latency_s": 2031.7,
   "llm_calls": 25777,
-  "cost_usd": 6.82,
+  "cost_usd": 4.794,
   "cost_is_estimate": true,
   "tokens": 14993521,
   "errors": 0
