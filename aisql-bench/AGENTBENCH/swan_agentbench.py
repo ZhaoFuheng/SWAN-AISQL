@@ -96,7 +96,7 @@ def main():
             os.remove(csv_path)
         m0 = cache_misses()
         t0 = time.time()
-        p = subprocess.run([BIN], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
+        p = subprocess.run([BIN, *timing.NO_RC], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
         dt = time.time() - t0
         seconds = timing.shell_seconds(p.stdout)
         if seconds is not None:  # no timer line (the shell stopped before the query finished): the shell's wall time

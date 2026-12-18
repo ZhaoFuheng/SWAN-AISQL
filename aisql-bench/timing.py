@@ -10,7 +10,8 @@ loading or generating data, statements that only stage data for the query, build
 statements that ask for usage (SWAN's `ai_usage()`), reading the ground truth, scoring, writing result files and
 reading the proxy's counters.
 
-  Shell systems (SWAN-AISQL, PLOP, Sema; one shell per query): the runner's script is the setup statements,
+  Shell systems (SWAN-AISQL, PLOP, Sema; one shell per query, started without the user's ~/.duckdbrc: `NO_RC`,
+  so that nothing but the runner's script reaches it): the runner's script is the setup statements,
   `.timer on`, the query, `.timer off`, then any accounting. The shell prints one `Run Time (s): real ...` line
   to stdout per timed input, which covers running it and writing its result; the latency is the sum of those
   lines (`shell_seconds`), and the wall time of the shell only when it printed none (it failed before the query
@@ -30,6 +31,10 @@ from __future__ import annotations
 
 import os
 import re
+
+#: a shell is started without ~/.duckdbrc. It runs that file's statements before anything it is given: they could
+#: change a setting of the run, or turn the timer on for the setup statements, whose time `shell_seconds` would add
+NO_RC = ("-init", os.devnull)
 
 _NUMBER = r"\d+(?:\.\d+)?"
 _TIMER_LINE = re.compile(rf"^Run Time \(s\): real ({_NUMBER}) user {_NUMBER} sys {_NUMBER}[ \t]*\r?(?:\n|\Z)", re.M)

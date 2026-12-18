@@ -751,7 +751,7 @@ environment variables, is [SETTINGS.md](SETTINGS.md).
 ## 9. Measured state
 
 All numbers are the mean (± standard deviation) of three replays of the recorded runs in `aisql-bench/` on one
-machine (a MacBook Air M5, 2026-12-12, BlendSQL 2026-12-16; chat model `gpt-5.6-luna`): the cache proxy answering every call from the
+machine (a MacBook Air M5, 2026-12-12 to 2026-12-17; chat model `gpt-5.6-luna`): the cache proxy answering every call from the
 one recorded store after its recorded response time, with no provider reachable, so each cell reproduces from the
 store without a key (protocol: `aisql-bench/README.md`). Across the three, cost varied by less than $0.01 and
 quality not at all except where shown. The Jev column routes ai_filter, ai_classify

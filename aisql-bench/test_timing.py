@@ -240,6 +240,24 @@ def _suite(tmp, suite, files, folders=()):
     return root
 
 
+def test_no_shell_reads_the_users_startup_file():
+    """~/.duckdbrc is the user's: a shell that reads it can get another setting than the run records, and one that
+    finds `.timer on` there times the setup statements too, which `shell_seconds` would add to the query's
+    latency. Every shell a runner starts leaves the file out."""
+    assert timing.NO_RC == ("-init", os.devnull)
+    assert timing.shell_seconds(TIMER.replace("2.791", "0.250") + TIMER) == 0.25 + 2.791  # every timer line counts
+    started = 0
+    for path in sorted(glob.glob(os.path.join(HERE, "*.py")) + glob.glob(os.path.join(HERE, "*", "*.py"))):
+        if os.path.basename(path).startswith("test_"):
+            continue
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        for launch in re.findall(r"subprocess\.run\(\[((?:binary or )?BIN\b[^\]]*)\]", text):
+            started += 1
+            assert re.match(r'(binary or )?BIN, (\*(timing\.)?NO_RC|"-init", os\.devnull)', launch), (path, launch)
+    assert started == 11, started   # SWAN's eight (setup and query), PLOP's two, Sema's one
+
+
 def test_a_sembench_swan_query_is_timed_by_the_shell():
     extra = os.environ.get("SWAN_EXTRA_SET")
     os.environ["SWAN_EXTRA_SET"] = "SET threads=2;"
@@ -267,6 +285,7 @@ def test_a_sembench_swan_query_is_timed_by_the_shell():
                         # the timer's seconds when the shell printed them, else the shell's wall time (well under them)
                         assert (rec["latency_s"] == 2.8) if timed else (rec["latency_s"] < 2.8), (suite, rec)
                     script = _scripts(seen)[0]["script"]
+                    assert _scripts(seen)[0]["argv"][:2] == ["-init", os.devnull], _scripts(seen)[0]["argv"]  # no ~/.duckdbrc
                     # settings, then the timer, the query's own output file and the query, then the usage statement
                     shape = (r"\.bail on\nSET threads=2;\n\.mode json\n\.timer on\n\.once \S+\n(?s:.+?;)\n\.timer off\n"
                              r"\.once \S+\nSELECT [^\n]+ FROM ai_usage\(\);\n")
@@ -289,7 +308,7 @@ def test_a_plop_query_is_timed_by_the_shell_and_its_rows_are_the_shells():
                            env=clean_env(PLOP_BIN=shell, FAKE_SCRIPTS=seen, FAKE_STDOUT="reviewId\nr1\nr2\n" + TIMER))
         assert p.returncode == 0, p.stderr
         call = _scripts(seen)[0]
-        assert call["argv"] == ["-csv"] and "clearly positive.\r\n caf\u00e9 " in text
+        assert call["argv"] == ["-init", os.devnull, "-csv"] and "clearly positive.\r\n caf\u00e9 " in text  # no ~/.duckdbrc
         # the file's text reaches the shell as it is, to the byte: no line end of a prompt is rewritten
         assert call["script"].replace(".timer on\n", "").replace(".timer off\n", "") == text
         timed_part = call["script"].split(".timer on\n")[1].split(".timer off\n")[0]

@@ -251,7 +251,7 @@ repository. The 120 queries are also kept here under `SWAN2/`.
 ## Protocol notes behind the tables
 
 - **Every table.** A cell is the mean ± standard deviation of three full passes of one system over the suite
-  on one machine (a MacBook Air M5, 2026-12-12; BlendSQL 2026-12-16), replayed: the cache proxy answers each request from
+  on one machine (a MacBook Air M5, 2026-12-12 to 2026-12-17), replayed: the cache proxy answers each request from
   `serve/.llm_cache.duckdb` after its recorded response time and has no provider behind it
   (`CACHE_UPSTREAM=http://127.0.0.1:9`), so a prompt that was never recorded fails instead of being asked.
   Quality, calls and cost come from the store alone; latency is the recorded response times plus the system's

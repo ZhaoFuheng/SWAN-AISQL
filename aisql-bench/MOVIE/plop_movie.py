@@ -60,7 +60,7 @@ def run_one(name, stamp):
     with open(os.path.join(HERE, "plop_queries", name + ".sql"), encoding="utf-8", newline="") as fh:
         script = timing.timed(*timing.split_setup(fh.read(), timing.PLOP_CALL))
     t0 = time.time()
-    p = subprocess.run([BIN, "-csv"], input=script, env=ENV, encoding="utf-8",
+    p = subprocess.run([BIN, *timing.NO_RC, "-csv"], input=script, env=ENV, encoding="utf-8",
                        capture_output=True, cwd=HERE, timeout=7200)
     dt = time.time() - t0
     seconds = timing.shell_seconds(p.stdout)

@@ -127,7 +127,7 @@ def cache_misses():
 
 def ensure_db():
     if not os.path.exists(DB):
-        subprocess.run([BIN, DB], input=open(os.path.join(HERE, "setup.sql")).read(),
+        subprocess.run([BIN, *timing.NO_RC, DB], input=open(os.path.join(HERE, "setup.sql")).read(),
                        env=ENV, text=True, capture_output=True, cwd=HERE)
 
 
@@ -141,7 +141,7 @@ def run_sql(name, query):
               "SELECT sum(llm_calls)::BIGINT AS llm_calls, sum(cache_hits)::BIGINT AS cache_hits, "
               "sum(total_tokens)::BIGINT AS total_tokens, sum(reasoning_tokens)::BIGINT AS reasoning_tokens, "
               "sum(cost_usd) AS cost_usd FROM ai_usage();\n" % (outf(name), query, usef(name)))
-    p = subprocess.run([BIN, "-readonly", DB], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
+    p = subprocess.run([BIN, *timing.NO_RC, "-readonly", DB], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
     seconds = timing.shell_seconds(p.stdout)  # None when the shell stopped before the query finished
     if p.returncode != 0:
         for f in (outf(name), usef(name)):

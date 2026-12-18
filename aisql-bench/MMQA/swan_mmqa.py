@@ -62,7 +62,7 @@ def prf(out, gold):
 
 def ensure_db():
     if not os.path.exists(DB):
-        subprocess.run([BIN, DB], input=open(os.path.join(HERE, "setup.sql")).read(),
+        subprocess.run([BIN, *timing.NO_RC, DB], input=open(os.path.join(HERE, "setup.sql")).read(),
                        env=ENV, text=True, capture_output=True, cwd=HERE)
 
 def run_sql(query):
@@ -79,7 +79,7 @@ def run_sql(query):
               "sum(input_tokens)::BIGINT AS input_tokens, sum(output_tokens)::BIGINT AS output_tokens, "
               "sum(reasoning_tokens)::BIGINT AS reasoning_tokens, sum(total_tokens)::BIGINT AS total_tokens, "
               "sum(cost_usd) AS cost_usd FROM ai_usage();\n" % (OUTF, query, USEF))
-    p = subprocess.run([BIN, DB], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
+    p = subprocess.run([BIN, *timing.NO_RC, DB], input=script, env=ENV, text=True, capture_output=True, cwd=HERE)
     seconds = timing.shell_seconds(p.stdout)  # None when the shell stopped before the query finished
     if p.returncode != 0:
         last = (p.stderr.strip().splitlines() or ["(no message)"])[-1]
