@@ -30,13 +30,14 @@ from movie_common import gt, metric_fields, metric_tag, score
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 BIN = os.environ.get("PLOP_BIN", os.path.join(HERE, "..", "..", "..", "Morrila", "build", "release", "duckdb"))
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
 MODEL = os.environ.get("AI_MODEL", "gpt-5.6-luna")
 CONC = os.environ.get("AI_MAX_CONCURRENCY", "20")
 MODE = os.environ.get("PLOP_MODE", "costmodel")
 TAG = os.environ.get("SWAN_TAG", "")
-P_IN, P_OUT = 0.25, 2.00  # gpt-5.6 list price per 1M tokens (input / output); estimate only
+runner_common.token_prices(MODEL)  # a model without a listed price stops the run here
 ENV = {**os.environ, "SEMANTIC_OPTIMIZER": "true", "DUCKDB_SEMANTIC_MODE": MODE,
        "LLM_API_URL": PROXY + "/v1/responses", "API_KEY": "sk-test", "LLM_MODEL": MODEL, "NUM_LLM_WORKERS": CONC}
 LOG_PATH = os.path.join(HERE, f"llm_calls_{MODEL}.log")
@@ -53,6 +54,7 @@ def stats():
 def run_one(name, stamp):
     log0 = os.path.getsize(LOG_PATH) if os.path.exists(LOG_PATH) else 0
     r0, m0 = stats()
+    s0 = runner_common.reading(PROXY)
     # the file's text goes to the shell as it is (no newline translation), with the shell's timer on from the
     # query statement: the statement above it loads the data
     with open(os.path.join(HERE, "plop_queries", name + ".sql"), encoding="utf-8", newline="") as fh:
@@ -66,6 +68,8 @@ def run_one(name, stamp):
         dt = seconds
     stdout = timing.without_timer(p.stdout)  # the timer's line is not a row of the result
     r1, m1 = stats()
+    # what is priced: the tokens of the answers the proxy returned while the query ran, by price class
+    used = runner_common.tokens_between(s0, runner_common.reading(PROXY))
     p_tok = c_tok = 0
     n_prompts = None
     try:
@@ -85,16 +89,16 @@ def run_one(name, stamp):
     out = [tuple(r) for r in rows[1:]]  # the shell's CSV mode prints a header row
     gold = gt(name)
     P, R, M = score(name, out, gold) if err is None else (0.0, 0.0, 0.0)
-    cost = round(p_tok / 1e6 * P_IN + c_tok / 1e6 * P_OUT, 5)
+    cost = runner_common.cost(MODEL, used)
     rec = {"latency_s": round(dt, 1), "llm_calls_fresh": m1 - m0, "llm_calls": n_prompts if n_prompts is not None else r1 - r0,
            "cache_hits": None,
-           "tokens": p_tok + c_tok, "reasoning_tokens": None, "cost_usd": cost, "cost_is_estimate": True,
+           "tokens": p_tok + c_tok, **used, "reasoning_tokens": None, "cost_usd": cost, "cost_is_estimate": True,
            "n_out": len(out), "n_gold": len(gold), **metric_fields(name, P, R),
            "quality": M, "error": err, "ran_at": stamp}
     raw_entry = {"predicted": [list(x) for x in out][:5000]}
     tag = f"ERR {err}" if err else f"{metric_tag(name, P, R)} quality={M}"
     line = (f"{name:4} lat={rec['latency_s']:7.1f}s calls={rec['llm_calls']:>6} fresh={rec['llm_calls_fresh']:>5} "
-            f"tok={rec['tokens']:>9} ~${cost:.4f}  n={rec['n_out']}/{rec['n_gold']}  {tag}")
+            f"tok={rec['tokens']:>9} ~${runner_common.usd(cost)}  n={rec['n_out']}/{rec['n_gold']}  {tag}")
     return rec, raw_entry, line
 
 
@@ -108,7 +112,8 @@ def main():
             return json.load(open(p))
         except Exception:
             return {}
-    per_query = _load(RES).get("per_query", {})
+    config = {"model": MODEL, "mode": MODE, "concurrency": CONC}
+    per_query = runner_common.saved_queries(RES, config)  # a file of another configuration stops the run here
     raw = _load(RAW)
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     header = f"PLOP MOVIE {MODEL} via {PROXY}  mode={MODE}  workers={CONC}  sf2000  serial  queries={which}"
@@ -122,14 +127,14 @@ def main():
     allq = per_query
     tot = {"n_queries": len(allq),
            "latency_s": round(sum(r["latency_s"] for r in allq.values()), 1),
-           "cost_usd": round(sum(r["cost_usd"] for r in allq.values()), 4), "cost_is_estimate": True,
+           "cost_usd": runner_common.total_cost(allq.values()), "cost_is_estimate": True,
            "tokens": sum(r.get("tokens") or 0 for r in allq.values()),
            "llm_calls": sum(r.get("llm_calls") or 0 for r in allq.values()),
            "macro_quality": round(sum(r["quality"] for r in allq.values()) / len(allq), 3)}
     tline = (f"TOTAL({len(allq)}q)  latency={tot['latency_s']}s  calls={tot['llm_calls']}  ~cost=${tot['cost_usd']}  "
              f"tokens={tot['tokens']}  macro-quality={tot['macro_quality']}")
     print("\n" + tline)
-    json.dump({"model": MODEL, "mode": MODE, "concurrency": CONC, "updated": stamp, "per_query": per_query, "total": tot},
+    json.dump({**config, "updated": stamp, "per_query": per_query, "total": tot},
               open(RES, "w"), indent=1)
     json.dump(raw, open(RAW, "w"), indent=1)
     with open(LOG, "a") as f:

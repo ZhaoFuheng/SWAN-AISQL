@@ -26206,70 +26206,6 @@
  "q10": {
   "predicted": [
    [
-    "black_panther_2018",
-    "4.4772727272727275"
-   ],
-   [
-    "nomadland",
-    "4.090909090909091"
-   ],
-   [
-    "captain_america_civil_war",
-    "3.9"
-   ],
-   [
-    "avengers_infinity_war",
-    "3.9473684210526314"
-   ],
-   [
-    "suicide_squad_2016",
-    "2.0"
-   ],
-   [
-    "shazam",
-    "4.142857142857143"
-   ],
-   [
-    "deadpool_2",
-    "4.25"
-   ],
-   [
-    "no_time_to_die_2021",
-    "3.7"
-   ],
-   [
-    "captain_marvel",
-    "3.6595744680851063"
-   ],
-   [
-    "the_revenant_2015",
-    "3.6"
-   ],
-   [
-    "the_batman",
-    "3.8292682926829267"
-   ],
-   [
-    "a_star_is_born_2018",
-    "4.022222222222222"
-   ],
-   [
-    "the_front_runner_2018",
-    "2.92"
-   ],
-   [
-    "avatar_the_way_of_water",
-    "4.076923076923077"
-   ],
-   [
-    "doctor_strange_2016",
-    "3.6"
-   ],
-   [
-    "stillwater_2020",
-    "3.8"
-   ],
-   [
     "thor_love_and_thunder",
     "2.5384615384615383"
    ],
@@ -26324,118 +26260,6 @@
    [
     "the_irishman",
     "4.071428571428571"
-   ],
-   [
-    "everything_everywhere_all_at_once",
-    "4.6"
-   ],
-   [
-    "batman_v_superman_dawn_of_justice",
-    "2.2857142857142856"
-   ],
-   [
-    "the_lion_king_2019",
-    "3.25"
-   ],
-   [
-    "28_days_later",
-    "3.5384615384615383"
-   ],
-   [
-    "justice_league_2017",
-    "1.8333333333333333"
-   ],
-   [
-    "bohemian_rhapsody",
-    "2.7142857142857144"
-   ],
-   [
-    "mission_impossible_fallout",
-    "4.266666666666667"
-   ],
-   [
-    "incredibles_2",
-    "4.0"
-   ],
-   [
-    "little_women_2019",
-    "4.538461538461538"
-   ],
-   [
-    "guardians_of_the_galaxy_vol_2",
-    "4.0"
-   ],
-   [
-    "jurassic_world_dominion",
-    "2.8"
-   ],
-   [
-    "star_wars_the_last_jedi",
-    "4.1891891891891895"
-   ],
-   [
-    "the_favourite_2018",
-    "4.0"
-   ],
-   [
-    "catch_me_if_you_can",
-    "4.6"
-   ],
-   [
-    "baby_driver",
-    "4.8"
-   ],
-   [
-    "ant_man_and_the_wasp_quantumania",
-    "2.8125"
-   ],
-   [
-    "la_la_land",
-    "4.333333333333333"
-   ],
-   [
-    "elvis",
-    "3.2"
-   ],
-   [
-    "the_invisible_man_2020",
-    "4.142857142857143"
-   ],
-   [
-    "mad_max_fury_road",
-    "3.7857142857142856"
-   ],
-   [
-    "blue_is_the_warmest_color",
-    "4.0"
-   ],
-   [
-    "marriage_story_2019",
-    "3.0"
-   ],
-   [
-    "i_tonya",
-    "4.2"
-   ],
-   [
-    "jurassic_world_fallen_kingdom",
-    "3.0"
-   ],
-   [
-    "cruella",
-    "3.3333333333333335"
-   ],
-   [
-    "snow_white_and_the_huntsman",
-    "2.84375"
-   ],
-   [
-    "halloween_2018",
-    "3.4"
-   ],
-   [
-    "glass_onion_a_knives_out_mystery",
-    "4.2"
    ],
    [
     "get_out",
@@ -26506,6 +26330,38 @@
     "4.75"
    ],
    [
+    "black_panther_2018",
+    "4.4772727272727275"
+   ],
+   [
+    "nomadland",
+    "4.090909090909091"
+   ],
+   [
+    "captain_america_civil_war",
+    "3.9"
+   ],
+   [
+    "avengers_infinity_war",
+    "3.9473684210526314"
+   ],
+   [
+    "suicide_squad_2016",
+    "2.0"
+   ],
+   [
+    "shazam",
+    "4.142857142857143"
+   ],
+   [
+    "deadpool_2",
+    "4.25"
+   ],
+   [
+    "no_time_to_die_2021",
+    "3.7"
+   ],
+   [
     "taken_3",
     "1.8833333333333333"
    ],
@@ -26536,6 +26392,154 @@
    [
     "promising_young_woman",
     "4.571428571428571"
+   ],
+   [
+    "ant_man_and_the_wasp_quantumania",
+    "2.8125"
+   ],
+   [
+    "la_la_land",
+    "4.333333333333333"
+   ],
+   [
+    "elvis",
+    "3.2"
+   ],
+   [
+    "the_invisible_man_2020",
+    "4.142857142857143"
+   ],
+   [
+    "mad_max_fury_road",
+    "3.7857142857142856"
+   ],
+   [
+    "blue_is_the_warmest_color",
+    "4.0"
+   ],
+   [
+    "marriage_story_2019",
+    "3.0"
+   ],
+   [
+    "i_tonya",
+    "4.2"
+   ],
+   [
+    "solo_a_star_wars_story",
+    "3.5833333333333335"
+   ],
+   [
+    "aquaman_2018",
+    "2.857142857142857"
+   ],
+   [
+    "black_widow_2021",
+    "3.6363636363636362"
+   ],
+   [
+    "logan_2017",
+    "3.9"
+   ],
+   [
+    "widows_2018",
+    "4.222222222222222"
+   ],
+   [
+    "midsommar",
+    "3.0"
+   ],
+   [
+    "kong_skull_island",
+    "2.8"
+   ],
+   [
+    "jurassic_world_fallen_kingdom",
+    "3.0"
+   ],
+   [
+    "cruella",
+    "3.3333333333333335"
+   ],
+   [
+    "snow_white_and_the_huntsman",
+    "2.84375"
+   ],
+   [
+    "halloween_2018",
+    "3.4"
+   ],
+   [
+    "glass_onion_a_knives_out_mystery",
+    "4.2"
+   ],
+   [
+    "captain_marvel",
+    "3.6595744680851063"
+   ],
+   [
+    "the_revenant_2015",
+    "3.6"
+   ],
+   [
+    "the_batman",
+    "3.8292682926829267"
+   ],
+   [
+    "a_star_is_born_2018",
+    "4.022222222222222"
+   ],
+   [
+    "the_front_runner_2018",
+    "2.92"
+   ],
+   [
+    "avatar_the_way_of_water",
+    "4.076923076923077"
+   ],
+   [
+    "doctor_strange_2016",
+    "3.6"
+   ],
+   [
+    "stillwater_2020",
+    "3.8"
+   ],
+   [
+    "star_wars_the_last_jedi",
+    "4.1891891891891895"
+   ],
+   [
+    "the_favourite_2018",
+    "4.0"
+   ],
+   [
+    "catch_me_if_you_can",
+    "4.6"
+   ],
+   [
+    "baby_driver",
+    "4.8"
+   ],
+   [
+    "mission_impossible_fallout",
+    "4.266666666666667"
+   ],
+   [
+    "incredibles_2",
+    "4.0"
+   ],
+   [
+    "little_women_2019",
+    "4.538461538461538"
+   ],
+   [
+    "guardians_of_the_galaxy_vol_2",
+    "4.0"
+   ],
+   [
+    "jurassic_world_dominion",
+    "2.8"
    ],
    [
     "dunkirk_2017",
@@ -26574,32 +26578,28 @@
     "3.4"
    ],
    [
-    "solo_a_star_wars_story",
-    "3.5833333333333335"
+    "everything_everywhere_all_at_once",
+    "4.6"
    ],
    [
-    "aquaman_2018",
-    "2.857142857142857"
+    "batman_v_superman_dawn_of_justice",
+    "2.2857142857142856"
    ],
    [
-    "black_widow_2021",
-    "3.6363636363636362"
+    "the_lion_king_2019",
+    "3.25"
    ],
    [
-    "logan_2017",
-    "3.9"
+    "28_days_later",
+    "3.5384615384615383"
    ],
    [
-    "widows_2018",
-    "4.222222222222222"
+    "justice_league_2017",
+    "1.8333333333333333"
    ],
    [
-    "midsommar",
-    "3.0"
-   ],
-   [
-    "kong_skull_island",
-    "2.8"
+    "bohemian_rhapsody",
+    "2.7142857142857144"
    ],
    [
     "joker_2019",

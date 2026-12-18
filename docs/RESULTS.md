@@ -12,7 +12,7 @@ rows are the one exception to the model: the same engine under
 [`SET ai_typesafe`](SETTINGS.md), where TypeSafe's Jev answers the text filters and classifications (on MOVIE
 also the bounded scores) and `gpt-5.6-luna` the rest ([per query](../aisql-bench/typesafe_comparison_20261120.md)).
 Quality is each benchmark's own metric; calls are model requests; cost is
-the provider's price for them; latency is wall-clock over the suite's queries run one after the other. For every
+the provider's list price for their tokens (input, cached input, cache writes and output); latency is wall-clock over the suite's queries run one after the other. For every
 system the clock of a query starts when the system is handed the query, with its data loaded and its client built,
 and stops when the last row is delivered. Every
 cell is the mean ± standard deviation of three replays of the recorded calls on one machine (a MacBook Air M5,
@@ -25,9 +25,9 @@ protocol behind each table, and how to rerun every system, is in [aisql-bench/RE
 | | quality | calls | cost | latency |
 |---|---|---|---|---|
 | LOTUS 1.2.4 | 0.780 | 201,344 ± 1 | $14.45 | 10,544 ± 17 s |
-| BlendSQL 0.1.30 | 0.719 ± 0.000† | 18,802 ± 3 | $1.49 | 949 ± 0 s |
-| Palimpzest 1.5.3 (Abacus optimizer) | 0.756 ± 0.018† | 68,456 ± 0 | $17.88 | 4,760 ± 2 s |
-| PLOP-DP | 0.721 ± 0.015† | 19,209 ± 3 | $1.70 | 1,634 ± 9 s |
+| BlendSQL 0.1.30 | 0.719 ± 0.000† | 18,803 ± 1 | $1.50 | 947 ± 0 s |
+| Palimpzest 1.5.3 (Abacus optimizer) | 0.756 ± 0.018† | 68,456 ± 0 | $12.82 | 4,760 ± 2 s |
+| PLOP-DP | 0.732 ± 0.027† | 19,199 ± 4 | $1.15 | 1,638 ± 13 s |
 | Sema | 0.751 | 77,888 ± 0 | $4.46 | 3,179 ± 0 s |
 | **SWAN-AISQL** | **0.818** | 18,760 ± 0 | $2.24 | 1,481 ± 0 s |
 | SWAN-AISQL (Jev) | 0.795 | 18,798 ± 1 | $0.39 | 456 ± 1 s |
@@ -42,8 +42,8 @@ queries its authors published ([source](../aisql-bench/MOVIE/blendsql_queries/SO
 | ECOMM | quality | calls | cost | latency |
 |---|---|---|---|---|
 | LOTUS 1.2.4 | 0.639 | 17,804 ± 1 | $6.41 | 1,562 ± 8 s |
-| BlendSQL 0.1.30 | 0.773 | 14,116 ± 0 | $4.92 | 980 ± 1 s |
-| Palimpzest 1.5.3 (Abacus optimizer) | 0.739 | 18,194 ± 0 | $16.74 | 1,381 ± 7 s |
+| BlendSQL 0.1.30 | 0.773 | 14,116 ± 0 | $5.76 | 980 ± 1 s |
+| Palimpzest 1.5.3 (Abacus optimizer) | 0.739 | 18,194 ± 0 | $13.40 | 1,381 ± 7 s |
 | **SWAN-AISQL** | **0.832** | 15,746 ± 0 | $6.74 | 1,218 ± 1 s |
 | SWAN-AISQL (Jev) | 0.814 | 15,732 ± 0 | $5.77 | 828 ± 0 s |
 
@@ -53,8 +53,8 @@ parse the two files as their authors wrote them ([source](../aisql-bench/ECOMM/b
 | MMQA | quality | calls | cost | latency |
 |---|---|---|---|---|
 | LOTUS 1.2.4 | 0.679 | 18,922 ± 0 | $2.51 | 1,368 ± 4 s |
-| BlendSQL 0.1.30 | 0.688 | 30,554 ± 0 | $3.91 | 1,775 ± 0 s |
-| Palimpzest 1.5.3 (Abacus optimizer) | 0.687 | 46,343 ± 0 | $13.79 | 3,231 ± 1 s |
+| BlendSQL 0.1.30 | 0.688 | 30,554 ± 0 | $4.09 | 1,775 ± 0 s |
+| Palimpzest 1.5.3 (Abacus optimizer) | 0.687 | 46,343 ± 0 | $10.26 | 3,231 ± 1 s |
 | **SWAN-AISQL** | 0.648 | 16,540 ± 0 | $2.41 | 1,259 ± 1 s |
 | SWAN-AISQL (Jev) | 0.599 | 14,140 ± 0 | $1.93 | 1,003 ± 1 s |
 
@@ -64,9 +64,9 @@ parse the two files as their authors wrote them ([source](../aisql-bench/ECOMM/b
 | | macro-F1 | calls | cost | latency |
 |---|---|---|---|---|
 | LOTUS 1.2.4 | 0.632* | 25,741 ± 0 | $2.90 | 1,786 ± 1 s |
-| BlendSQL 0.1.30 | 0.691* | 25,454 ± 0 | $3.84 | 2,076 ± 14 s |
-| Palimpzest 1.5.3 (Abacus optimizer) | 0.735* | 25,777 ± 0 | $6.82 | 2,032 ± 1 s |
-| PLOP-DP | 1.000 | 13,327 ± 1 | $0.50 | 887 ± 1 s |
+| BlendSQL 0.1.30 | 0.691* | 25,454 ± 0 | $3.86 | 2,076 ± 14 s |
+| Palimpzest 1.5.3 (Abacus optimizer) | 0.735* | 25,777 ± 0 | $4.79 | 2,032 ± 1 s |
+| PLOP-DP | 1.000 | 13,328 ± 1 | $0.36 | 888 ± 1 s |
 | Sema | 0.672* | 245,857 ± 0 | $20.40 | 12,999 ± 33 s |
 | **SWAN-AISQL** | **1.000** | **10,996 ± 1** | **$0.28** | **729 ± 1 s** |
 

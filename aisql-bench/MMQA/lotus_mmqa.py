@@ -35,6 +35,8 @@ from lotus.models import LM
 from lotus.dtype_extensions import ImageArray
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 DATA = os.path.join(HERE, "files/mmqa/data/sf_200")
 GT = os.path.join(HERE, "ground_truth")
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
@@ -215,7 +217,8 @@ def main():
             return json.load(open(p))
         except Exception:
             return {}
-    per_query = _load(RES).get("per_query", {})           # MERGE: keep prior queries, never clobber
+    config = {"model": MODEL, "concurrency": CONC}
+    per_query = runner_common.saved_queries(RES, config)  # a file of another configuration stops the run here
     raw = _load(RAW)
 
     lm = LM(model=MODEL, api_base=PROXY, api_key="dummy", max_batch_size=CONC)
@@ -272,7 +275,7 @@ def main():
     tline = (f"TOTAL({len(allq)}q)  latency={tot['latency_s']}s  cost=${tot['cost_usd']}  "
              f"tokens={tot['tokens']}  fresh_calls={tot['llm_calls_fresh']}  macro-F1={tot['macro_f1']}")
     print("\n" + tline)
-    json.dump({"model": MODEL, "concurrency": CONC, "updated": stamp, "per_query": per_query, "total": tot},
+    json.dump({**config, "updated": stamp, "per_query": per_query, "total": tot},
               open(RES, "w"), indent=2)
     json.dump(raw, open(RAW, "w"), indent=2)
     with open(LOG, "a") as f:

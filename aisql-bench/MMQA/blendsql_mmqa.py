@@ -105,10 +105,10 @@ def to_rows(name, frame):
 def run_one(name, stamp):
     sql = B.query_text(HERE, QUERIES[name])
     titles()  # read before the clock
-    out, err, dt, calls, p_tok, c_tok, fresh = B.run_query(connect, sql, lambda frame: to_rows(name, frame))
+    out, err, dt, calls, p_tok, c_tok, fresh, used = B.run_query(connect, sql, lambda frame: to_rows(name, frame))
     gold = SWAN_QUERIES[name][2]()
     P, R, F = prf(out, gold) if err is None else (0.0, 0.0, 0.0)
-    rec = {**B.usage_fields(dt, calls, p_tok, c_tok, fresh),
+    rec = {**B.usage_fields(dt, calls, p_tok, c_tok, fresh, used),
            "n_out": len(out), "n_gold": len(gold), "precision": P, "recall": R, "f1": F,
            "error": err, "ran_at": stamp}
     raw_entry = {"predicted": [list(x) if isinstance(x, tuple) else x for x in out],

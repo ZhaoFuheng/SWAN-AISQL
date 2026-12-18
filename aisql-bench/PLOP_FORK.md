@@ -62,8 +62,8 @@ None of the edits touches the optimizer (`src/optimizer/semantic.cpp`) or the SQ
 - DP cost-model mode (`DUCKDB_SEMANTIC_MODE=costmodel`), `NUM_LLM_WORKERS` = the benchmark concurrency.
 - Calls are counted from the fork's own log (`llm_calls_<model>.log`, one `PROMPT:` line per request): the
   proxy's counters would include other systems running at the same time.
-- Cost is estimated from the logged token counts at the gpt-5.6 list price (the fork's `/v1/responses`
-  requests carry no provider cost header through the proxy).
+- Cost is the list price of the tokens of the answers the proxy returned while the query ran (input, cached
+  input, cache writes, output), so a run needs the proxy to itself for its cost to be its own.
 - PLOP does not support images, so SemBench ECOMM and MMQA are not run for it; on the hybrid bench its
   prompts are the originals, so SWAN replays its verdicts through the proxy's shared-verdict alias.
 - The hybrid bench's 30 queries and data ship in the fork under `test/semantic/agent_bench/`.

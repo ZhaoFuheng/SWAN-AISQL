@@ -71,21 +71,50 @@ _con.execute("ALTER TABLE cache ADD COLUMN IF NOT EXISTS canon_key VARCHAR")
 _con.execute("CREATE INDEX IF NOT EXISTS cache_canon_idx ON cache(canon_key)")
 _db_lock = threading.Lock()
 atexit.register(lambda: _con.close())
-_stats = {"hits": 0, "misses": 0, "errors": 0, "prompt_tokens": 0, "completion_tokens": 0}
+_stats = {"hits": 0, "misses": 0, "errors": 0, "prompt_tokens": 0, "completion_tokens": 0,
+          "cached_tokens": 0, "cache_write_tokens": 0, "in_flight": 0}
+
+
+def usage_tokens(body_str):
+    """(prompt, cached, cache-write, completion) tokens of one answer, from its `usage`: a chat completion or a
+    Responses API body, plain or streamed (server-sent events: the last event that carries a usage). Cached and
+    cache-write tokens are part of the prompt tokens; the provider prices each of the four differently. None
+    when the body carries no usage."""
+    usage = None
+    text = body_str.lstrip()
+    try:
+        if text.startswith("data:") or text.startswith("event:"):
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("data:") and '"usage"' in line:
+                    try:
+                        event = json.loads(line[5:])
+                    except ValueError:
+                        continue
+                    found = event.get("usage") or (event.get("response") or {}).get("usage")
+                    if isinstance(found, dict):
+                        usage = found
+        else:
+            usage = (json.loads(text) or {}).get("usage")
+        if not isinstance(usage, dict):
+            return None
+        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+        return (int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0),
+                int(details.get("cached_tokens") or 0), int(details.get("cache_write_tokens") or 0),
+                int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0))
+    except (ValueError, AttributeError, TypeError):
+        return None
 
 
 def _accumulate_tokens(body_str):
-    # Sum chat prompt/completion tokens so the harness can read clean chat-only token deltas.
-    # Embeddings never reach this proxy (routed straight to the embed server), so this is chat-only.
-    try:
-        u = (json.loads(body_str) or {}).get("usage") or {}
-        pt = int(u.get("prompt_tokens", u.get("input_tokens", 0)) or 0)
-        ct = int(u.get("completion_tokens", u.get("output_tokens", 0)) or 0)
-    except (ValueError, AttributeError, TypeError):
+    # Sum the tokens of the answers returned, by price class, so a runner can read clean token deltas around a
+    # query and price them. Embeddings never reach this proxy (routed straight to the embed server).
+    tokens = usage_tokens(body_str)
+    if tokens is None:
         return
     with _db_lock:
-        _stats["prompt_tokens"] += pt
-        _stats["completion_tokens"] += ct
+        for name, n in zip(("prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens"), tokens):
+            _stats[name] += n
 
 
 def _hash_data_url(url):
@@ -507,6 +536,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, b'{"status":"ok"}', {"Content-Type": "application/json"})
 
     def do_POST(self):
+        # in_flight: the requests not yet answered. A client that stopped waiting for an answer (a query that
+        # had its LIMIT) still gets it, and it is counted: a runner reads its token counts once this is 0 again.
+        with _db_lock:
+            _stats["in_flight"] += 1
+        try:
+            self._post()
+        finally:
+            with _db_lock:
+                _stats["in_flight"] -= 1
+
+    def _post(self):
         raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         cacheable = (self.path.endswith("/chat/completions") or self.path.endswith("/embeddings") or
                      self.path.endswith("/responses") or  # OpenAI Responses API (PLOP's client)

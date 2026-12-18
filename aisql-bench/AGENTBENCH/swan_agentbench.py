@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 # Provider keys come from the repo's .env (git-ignored; see .env.example): loaded here so the engine and
 # the proxy see OPENAI_API_KEY / TYPESAFE_API_KEY without exporting them by hand. Existing env wins.
 _ENV_FILE = os.path.join(HERE, "../../.env")
@@ -72,6 +73,9 @@ def csv_row_count(text):
 
 def main():
     which = sys.argv[1:] or [f"Q{i}" for i in range(1, 31)]
+    # a results file of another configuration stops the run here, before any query
+    runner_common.saved_queries(os.path.join(HERE, "results", TAG + "_agentbench_results.json"),
+                                {"model": MODEL, "concurrency": CONC})
     os.makedirs(os.path.join(HERE, "results", TAG), exist_ok=True)
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     per_query = {}

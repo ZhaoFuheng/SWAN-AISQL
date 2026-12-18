@@ -40,10 +40,10 @@ def to_rows(name, frame):
 
 def run_one(name, stamp):
     sql = B.query_text(HERE, QUERIES[name])
-    out, err, dt, calls, p_tok, c_tok, fresh = B.run_query(connect, sql, lambda frame: to_rows(name, frame))
+    out, err, dt, calls, p_tok, c_tok, fresh, used = B.run_query(connect, sql, lambda frame: to_rows(name, frame))
     gold = gt(name)
     P, R, M = score(name, out, gold) if err is None else (0.0, 0.0, 0.0)
-    rec = {**B.usage_fields(dt, calls, p_tok, c_tok, fresh),
+    rec = {**B.usage_fields(dt, calls, p_tok, c_tok, fresh, used),
            "n_out": len(out), "n_gold": len(gold), **metric_fields(name, P, R),
            "quality": M, "error": err, "ran_at": stamp}
     raw_entry = {"predicted": [list(x) for x in out][:5000]}

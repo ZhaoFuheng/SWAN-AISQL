@@ -94,9 +94,13 @@ def answer(text):
     return "stub"
 
 
+PRICED = ("prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens")
+WRITTEN_FROM = 256    # the stand-in reports a prompt of that many tokens or more as a cache write
+
+
 class Stub:
     """An OpenAI-compatible endpoint on a free local port: /v1/chat/completions (streamed or not) and the cache
-    proxy's /cache/stats. It keeps counts and a digest of what it was sent, never the request bodies. It answers
+    proxy's /cache/stats, with the proxy's counts of the tokens it returned. It keeps counts and a digest of what it was sent, never the request bodies. It answers
     at most `max_rate` requests a second, since every request arrives on a connection of its own."""
 
     def __init__(self, max_rate=400):
@@ -128,7 +132,9 @@ class Stub:
 
             def do_GET(self):
                 if self.path.startswith("/cache/stats"):
-                    self._send(json.dumps({"hits": 0, "misses": 0}).encode(), "application/json")
+                    with stub.lock:
+                        stats = {"hits": stub.calls, "misses": 0, "in_flight": stub.busy, **stub.served}
+                    self._send(json.dumps(stats).encode(), "application/json")
                 else:
                     self.send_error(404)
 
@@ -152,6 +158,12 @@ class Stub:
                 reply = stub.reply(text)
                 usage = {"prompt_tokens": max(1, len(text) // 4), "completion_tokens": 1}
                 usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+                # a long prompt is reported as written to the provider's prompt cache, all but its last tokens
+                written = usage["prompt_tokens"] - 3 if usage["prompt_tokens"] >= WRITTEN_FROM else 0
+                usage["prompt_tokens_details"] = {"cached_tokens": 0, "cache_write_tokens": written}
+                with stub.lock:   # counted as the cache proxy counts: every answer, when it is returned
+                    for kind, n in zip(PRICED, (usage["prompt_tokens"], 0, written, usage["completion_tokens"])):
+                        stub.served[kind] += n
                 head = {"id": "stub", "created": 0, "model": request.get("model", "stub")}
                 if request.get("stream"):
                     head["object"] = "chat.completion.chunk"
@@ -185,6 +197,7 @@ class Stub:
             self.calls = self.image_calls = self.images = self.text_chars = 0
             self.leaks = self.one_shot = self.not_data_url = self.streamed = 0
             self.digest = 0          # the sum of the bodies' SHA-256: the same requests in any order give the same
+            self.served = dict.fromkeys(PRICED, 0)   # the tokens of the answers returned, by price class
             self.first_text = None   # one request's text, for a look at the prompt
 
     def settle(self, quiet=0.2, limit=30.0):
@@ -243,7 +256,8 @@ class Stub:
         with self.lock:
             return {"calls": self.calls, "image_calls": self.image_calls, "images": self.images,
                     "text_chars": self.text_chars, "leaks": self.leaks, "one_shot": self.one_shot,
-                    "not_data_url": self.not_data_url, "streamed": self.streamed, "digest": f"{self.digest:064x}"}
+                    "not_data_url": self.not_data_url, "streamed": self.streamed, "digest": f"{self.digest:064x}",
+                    "served": dict(self.served)}
 
 
 # ---- a runner against the stand-in ----------------------------------------------------------------------------
@@ -402,6 +416,16 @@ def check_query(suite, name):
     metrics = [k for k in ("precision", "recall", "value", "rel_err") if k in record]
     assert len(metrics) == 2 and all(is_number(record[k]) for k in metrics), record
     assert is_number(record["latency_s"]) and is_number(record["cost_usd"]) and record["llm_calls_fresh"] == 0
+    # the cost is the list price of the tokens the stand-in returned, by price class: every answer, also one
+    # BlendSQL no longer waited for, which its own token count leaves out
+    priced = {kind: record[kind] for kind in PRICED}
+    assert priced == sent["served"] and priced["prompt_tokens"] > 0, (priced, sent["served"])
+    assert record["cost_usd"] == runner(suite).B.runner_common.cost(runner(suite).B.MODEL, priced)
+    own = record["tokens"]
+    if name in EARLY_EXIT.get(suite, ()):
+        assert 0 < own <= priced["prompt_tokens"] + priced["completion_tokens"]
+    else:
+        assert own == priced["prompt_tokens"] + priced["completion_tokens"], (own, priced)
     assert record["n_out"] >= len(raw["predicted"]) > 0 or result["rows"] == 0
     check_shape(suite, name, raw["predicted"])
     assert sent["calls"] > 0 and sent["streamed"] == sent["calls"]

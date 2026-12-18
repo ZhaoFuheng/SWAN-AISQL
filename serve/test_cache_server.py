@@ -22,7 +22,8 @@ class Upstream(BaseHTTPRequestHandler):
         upstream_hits.append(self.path)
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         body = json.dumps({"choices": [{"message": {"content": "OK"}}],
-                           "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}}).encode()
+                           "usage": {"prompt_tokens": 1200, "completion_tokens": 1, "total_tokens": 1201,
+                                     "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 1024}}}).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("x-litellm-response-cost", "0.000123")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
@@ -52,17 +53,22 @@ def main():
         before = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         assert call() == "OK" and call() == "OK"
         assert len(upstream_hits) == 1, f"replay hit the upstream: {upstream_hits}"
+        # the answers returned are counted by price class, the recorded one and its replay alike
+        s = json.load(urllib.request.urlopen(f"http://127.0.0.1:{PROXY_PORT}/cache/stats", timeout=10))
+        counted = {k: s[k] for k in ("hits", "misses", "prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens")}
+        assert counted == {"hits": 1, "misses": 1, "prompt_tokens": 2400, "cached_tokens": 200,
+                           "cache_write_tokens": 2048, "completion_tokens": 2}, counted
     finally:
         proxy.terminate(); proxy.wait(timeout=10); up.shutdown()
     c = duckdb.connect(db, read_only=True)
     cols = [r[0] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_name='cache' ORDER BY ordinal_position").fetchall()]
-    assert cols[-1] == "recorded_at", cols
+    assert cols[-2:] == ["recorded_at", "canon_key"], cols
     rows = {k: (rec, lat) for k, rec, lat in c.execute("SELECT key, recorded_at, latency FROM cache").fetchall()}
     assert len(rows) == 2, rows                                  # legacy + exactly one new row
     assert rows["legacy"][0] is None, "legacy row must keep recorded_at NULL"
     (new_rec, _), = [v for k, v in rows.items() if k != "legacy"]
     assert new_rec is not None and abs((new_rec - before).total_seconds()) < 60, new_rec
-    print("cache server self-test: migration, recorded_at stamping, replay -- OK")
+    print("cache server self-test: migration, recorded_at stamping, replay, token counts -- OK")
 
 if __name__ == "__main__":
     main()

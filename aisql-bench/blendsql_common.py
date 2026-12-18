@@ -18,7 +18,7 @@ scoring, the proxy's counters and the result files are outside it.
 
 Calls are the requests BlendSQL sends, counted where it builds each one: its own counter rises when an answer
 starts, so it leaves out a request that a LIMIT abandons in flight. Tokens are BlendSQL's own counters (streamed
-usage); cost is priced from those tokens at gpt-5.6-luna prices. Fresh calls (llm_calls_fresh) are the requests the proxy had to send on to the
+usage); cost is priced from those tokens at the model's prices (runner_common.py). Fresh calls (llm_calls_fresh) are the requests the proxy had to send on to the
 provider while the query ran, its miss-counter delta: 0 in a replay. Run a suite with nothing else on the proxy.
 
   env:  AI_PROXY_URL (:4001), AI_MODEL (gpt-5.6-luna), AI_MAX_CONCURRENCY (20), SWAN_TAG (suffix of the result files)
@@ -26,24 +26,16 @@ provider while the query ran, its miss-counter delta: 0 in a replay. Run a suite
 import json
 import os
 import time
-import urllib.request
 from datetime import datetime, timezone
+
+import runner_common
 
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
 MODEL = os.environ.get("AI_MODEL", "gpt-5.6-luna")
 CONC = os.environ.get("AI_MAX_CONCURRENCY", "20")
 TAG = os.environ.get("SWAN_TAG", "")
-P_IN, P_OUT = 0.20, 1.20  # $ per 1M tokens, gpt-5.6-luna (SWAN_bench/src/swan_bench/meter.py)
+runner_common.token_prices(MODEL)  # a model without a listed price stops the run here
 DUCKDB_SEED = 0.5         # the authors' runner: SELECT setseed(0.5) on its connection
-
-def cache_misses():
-    """The requests the cache proxy has sent on to the provider so far (its /cache/stats), or None when that
-    cannot be read: the endpoint is not the cache proxy, so what was fresh is not known."""
-    try:
-        return int(json.load(urllib.request.urlopen(PROXY + "/cache/stats", timeout=5))["misses"])
-    except Exception:  # noqa: BLE001
-        return None
-
 
 def query_text(here, upstream_name):
     """The text of <here>/blendsql_queries/<upstream_name>.sql, exactly as the file holds it."""
@@ -78,11 +70,11 @@ def make_engine(con):
 
 def run_query(connect, sql, to_rows):
     """One query on a fresh connection and engine -> (rows, error, seconds, calls, prompt tokens, completion
-    tokens, fresh calls). `connect()` gives a DuckDB connection holding the suite's tables; `to_rows(frame)` turns
+    tokens, fresh calls, the tokens to price: those of the answers the proxy returned, by price class). `connect()` gives a DuckDB connection holding the suite's tables; `to_rows(frame)` turns
     BlendSQL's result (a polars frame) into the rows the suite's scorer takes. A query that raises gives no rows
     and its error; what it had sent by then is still counted."""
     engine, llm = make_engine(connect())  # nothing carries over from another query
-    m0 = cache_misses()
+    c0 = runner_common.reading(PROXY)
     err, out = None, []
     t0 = time.perf_counter()
     try:
@@ -97,21 +89,22 @@ def run_query(connect, sql, to_rows):
         out = []
         calls, p_tok, c_tok = llm.spent
     calls = max(calls, llm.sent)
-    m1 = cache_misses()
-    fresh = m1 - m0 if m0 is not None and m1 is not None else None
-    return out, err, dt, calls, p_tok, c_tok, fresh
+    c1 = runner_common.reading(PROXY)
+    used = runner_common.tokens_between(c0, c1)
+    fresh = runner_common.calls_between(c0, c1)  # None: the endpoint is not the cache proxy, so it is not known
+    return out, err, dt, calls, p_tok, c_tok, fresh, used
 
 
-def usage_fields(dt, calls, p_tok, c_tok, fresh):
+def usage_fields(dt, calls, p_tok, c_tok, fresh, used):
     """The record fields every suite shares, in the order the runners write them."""
     return {"latency_s": round(dt, 1), "llm_calls_fresh": fresh, "llm_calls": calls, "cache_hits": None,
-            "tokens": p_tok + c_tok, "reasoning_tokens": None,
-            "cost_usd": round(p_tok / 1e6 * P_IN + c_tok / 1e6 * P_OUT, 5), "cost_is_estimate": True}
+            "tokens": p_tok + c_tok, **used, "reasoning_tokens": None,
+            "cost_usd": runner_common.cost(MODEL, used), "cost_is_estimate": True}
 
 
 def usage_text(name, rec, width=4):
     return (f"{name:{width}} lat={rec['latency_s']:7.1f}s calls={rec['llm_calls']:>6} "
-            f"fresh={str(rec['llm_calls_fresh']):>5} tok={rec['tokens']:>9} ~${rec['cost_usd']:.4f}")
+            f"fresh={str(rec['llm_calls_fresh']):>5} tok={rec['tokens']:>9} ~${runner_common.usd(rec['cost_usd'])}")
 
 
 def run_suite(here, suite, scale, which, run_one, macro_key, quality_key):
@@ -126,7 +119,8 @@ def run_suite(here, suite, scale, which, run_one, macro_key, quality_key):
             return json.load(open(p))
         except Exception:
             return {}
-    per_query = _load(RES).get("per_query", {})
+    config = {"model": MODEL, "concurrency": CONC}
+    per_query = runner_common.saved_queries(RES, config)  # a file of another configuration stops the run here
     raw = _load(RAW)
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     header = f"BlendSQL {suite} {MODEL} via {PROXY}  concurrency={CONC}  {scale}  serial  queries={which}"
@@ -140,14 +134,14 @@ def run_suite(here, suite, scale, which, run_one, macro_key, quality_key):
     allq = per_query
     tot = {"n_queries": len(allq),
            "latency_s": round(sum(r["latency_s"] for r in allq.values()), 1),
-           "cost_usd": round(sum(r["cost_usd"] for r in allq.values()), 4), "cost_is_estimate": True,
+           "cost_usd": runner_common.total_cost(allq.values()), "cost_is_estimate": True,
            "tokens": sum(r.get("tokens") or 0 for r in allq.values()),
            "llm_calls": sum(r.get("llm_calls") or 0 for r in allq.values()),
            macro_key: round(sum(r[quality_key] for r in allq.values()) / len(allq), 3)}
     tline = (f"TOTAL({len(allq)}q)  latency={tot['latency_s']}s  calls={tot['llm_calls']}  ~cost=${tot['cost_usd']}  "
              f"tokens={tot['tokens']}  {macro_key.replace('_', '-')}={tot[macro_key]}")
     print("\n" + tline)
-    json.dump({"model": MODEL, "concurrency": CONC, "updated": stamp, "per_query": per_query, "total": tot},
+    json.dump({**config, "updated": stamp, "per_query": per_query, "total": tot},
               open(RES, "w"), indent=1)
     json.dump(raw, open(RAW, "w"), indent=1)
     with open(LOG, "a") as f:

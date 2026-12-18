@@ -38,6 +38,8 @@ from lotus.models import LM
 from movie_common import gt, metric_fields, metric_tag, score
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 DATA = os.path.join(HERE, "data", "sf_2000")
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
 MODEL = os.environ.get("AI_MODEL", "gpt-5.6-luna")
@@ -195,7 +197,8 @@ def main():
             return json.load(open(p))
         except Exception:
             return {}
-    per_query = _load(RES).get("per_query", {})
+    config = {"model": MODEL, "concurrency": CONC}
+    per_query = runner_common.saved_queries(RES, config)  # a file of another configuration stops the run here
     raw = _load(RAW)
 
     lm = LM(model=MODEL, api_base=PROXY, api_key="dummy", max_batch_size=CONC)
@@ -246,7 +249,7 @@ def main():
     tline = (f"TOTAL({len(allq)}q)  latency={tot['latency_s']}s  cost=${tot['cost_usd']}  "
              f"tokens={tot['tokens']}  fresh={tot['llm_calls_fresh']}  macro-quality={tot['macro_quality']}")
     print("\n" + tline)
-    json.dump({"model": MODEL, "concurrency": CONC, "updated": stamp, "per_query": per_query, "total": tot},
+    json.dump({**config, "updated": stamp, "per_query": per_query, "total": tot},
               open(RES, "w"), indent=1)
     json.dump(raw, open(RAW, "w"), indent=1)
     with open(LOG, "a") as f:

@@ -48,7 +48,8 @@ BLENDSQL_QUERY = "-- setup (DuckDB backend)\nCREATE TABLE t AS SELECT 7 AS id;\n
 
 
 class Proxy:
-    """A stand-in for the cache proxy's /cache/stats: each read answers the next miss count of `counts`."""
+    """A stand-in for the cache proxy's /cache/stats: each read answers the next miss count of `counts`, or the
+    next reading when `counts` holds whole readings (dicts)."""
 
     def __init__(self, counts):
         counts = list(counts)
@@ -56,7 +57,8 @@ class Proxy:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 known = self.path == "/cache/stats" and bool(counts)
-                body = json.dumps({"hits": 0, "misses": counts.pop(0)}).encode() if known else b"{}"
+                nxt = counts.pop(0) if known else None
+                body = json.dumps(nxt if isinstance(nxt, dict) else {"hits": 0, "misses": nxt}).encode() if known else b"{}"
                 self.send_response(200 if known else 404)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -90,7 +92,8 @@ def sandbox(tmp, runner, query_dir, text):
     root = os.path.join(tmp, "aisql-bench", "AGENTBENCH")
     os.makedirs(os.path.join(root, query_dir))
     shutil.copy(os.path.join(HERE, runner), root)
-    shutil.copy(os.path.join(os.path.dirname(HERE), "timing.py"), os.path.dirname(root))  # the runners' shared clock
+    for shared in ("timing.py", "runner_common.py"):      # the runners' shared clock, prices and results-file rule
+        shutil.copy(os.path.join(os.path.dirname(HERE), shared), os.path.dirname(root))
     for q in ("Q1", "Q2"):
         with open(os.path.join(root, query_dir, q + ".sql"), "w") as f:
             f.write(text)
@@ -192,6 +195,28 @@ def test_the_blendsql_runner_records_no_count_without_the_proxys_counter():
     with tempfile.TemporaryDirectory() as tmp:
         recs, _ = blendsql_run(tmp, closed_port())
         assert recs["Q1"]["llm_calls_fresh"] is None and recs["Q1"]["llm_calls"] == 4 and recs["Q1"]["error"] is None, recs
+        assert recs["Q1"]["cost_usd"] is None and recs["Q1"]["cache_write_tokens"] is None, recs  # nor a cost
+
+
+def test_the_blendsql_runner_prices_the_tokens_the_proxy_returned():
+    """A query's cost is the list price of the answers the proxy returned while it ran, by price class (prompt,
+    cached, cache-write and completion tokens); a proxy that reports only its requests gives no cost."""
+    def reading(misses, prompt, cached, written, completion):
+        return {"hits": 0, "misses": misses, "in_flight": 0, "prompt_tokens": prompt, "cached_tokens": cached,
+                "cache_write_tokens": written, "completion_tokens": completion}
+    readings = [reading(10, 5000, 0, 0, 100), reading(13, 5000 + 1047, 0, 1044, 100 + 37),
+                reading(13, 6047, 0, 1044, 137), reading(13, 6047 + 10347, 3840, 1044, 137 + 12)]
+    with tempfile.TemporaryDirectory() as tmp, Proxy(readings) as proxy:
+        recs, out = blendsql_run(tmp, proxy.url)
+        q1, q2 = recs["Q1"], recs["Q2"]
+        assert (q1["prompt_tokens"], q1["cached_tokens"], q1["cache_write_tokens"], q1["completion_tokens"]) == (1047, 0, 1044, 37), q1
+        assert q1["cost_usd"] == 0.00031 and q1["llm_calls_fresh"] == 3, q1   # 3 at 0.20, 1,044 at 0.25, 37 at 1.20 per 1M
+        assert (q2["prompt_tokens"], q2["cached_tokens"], q2["cache_write_tokens"], q2["completion_tokens"]) == (10347, 3840, 0, 12), q2
+        assert q2["cost_usd"] == 0.00139, q2                                  # 6,507 at 0.20, 3,840 at 0.02, 12 at 1.20
+        assert "~$0.0003" in out and "~$0.0014" in out, out
+    with tempfile.TemporaryDirectory() as tmp, Proxy([10, 13, 13, 13]) as proxy:
+        recs, out = blendsql_run(tmp, proxy.url)
+        assert recs["Q1"]["cost_usd"] is None and recs["Q1"]["llm_calls_fresh"] == 3 and "~$n/a" in out, (recs, out)
 
 
 if __name__ == "__main__":

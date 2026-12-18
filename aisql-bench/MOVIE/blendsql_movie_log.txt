@@ -1,13 +1,13 @@
-BlendSQL MOVIE gpt-5.6-luna via http://localhost:4021  concurrency=20  sf2000  serial  queries=['q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'q8', 'q9', 'q10']
-q1   lat=    1.2s calls=    31 fresh=    0 tok=     1439 ~$0.0004  n=5/1487  P=1.0 R=1.0 quality=1.0
-q2   lat=    3.0s calls=    84 fresh=    0 tok=     8879 ~$0.0025  n=5/14  P=0.8 R=0.8 quality=0.8
-q3   lat=    6.0s calls=   119 fresh=    0 tok=    16579 ~$0.0047  n=1/1  value=13.0 rel_err=0.0714 quality=0.929
+BlendSQL MOVIE gpt-5.6-luna via http://localhost:4018  concurrency=20  sf2000  serial  queries=['q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'q8', 'q9', 'q10']
+q1   lat=    2.0s calls=    31 fresh=    0 tok=     1439 ~$0.0015  n=5/1487  P=1.0 R=1.0 quality=1.0
+q2   lat=    3.1s calls=    86 fresh=    0 tok=     9000 ~$0.0032  n=5/14  P=0.8 R=0.8 quality=0.8
+q3   lat=    5.9s calls=   119 fresh=    0 tok=    16579 ~$0.0047  n=1/1  value=13.0 rel_err=0.0714 quality=0.929
 q4   lat=    5.9s calls=   119 fresh=    0 tok=    16579 ~$0.0047  n=1/1  value=0.1083 rel_err=0.0714 quality=0.929
-q5   lat=    1.4s calls=    32 fresh=    0 tok=     3241 ~$0.0011  n=10/32288  P=1.0 R=0.3 quality=0.462
-q6   lat=    2.4s calls=    47 fresh=    0 tok=     7626 ~$0.0027  n=10/32736  P=0.333 R=0.1 quality=0.154
-q7   lat=  838.9s calls= 16256 fresh=    0 tok=  3916607 ~$1.3316  n=32684/32736  P=0.695 R=0.809 quality=0.747
+q5   lat=    1.4s calls=    32 fresh=    0 tok=     3241 ~$0.0035  n=10/32288  P=1.0 R=0.3 quality=0.462
+q6   lat=    2.4s calls=    49 fresh=    0 tok=     8230 ~$0.0048  n=10/32736  P=0.333 R=0.1 quality=0.154
+q7   lat=  835.5s calls= 16256 fresh=    0 tok=  3916607 ~$1.3316  n=32684/32736  P=0.695 R=0.809 quality=0.747
 q8   lat=    4.9s calls=   119 fresh=    0 tok=    19931 ~$0.0049  n=2/2  value=0.0 rel_err=0.0 quality=1.0
 q9   lat=    7.1s calls=   128 fresh=    0 tok=    38139 ~$0.0107  n=256/256  P=0.724 R=0.557 quality=0.724
-q10  lat=   78.4s calls=  1864 fresh=    0 tok=   514991 ~$0.1302  n=105/116  P=0.443 R=0.311 quality=0.443
-TOTAL(10q)  latency=949.2s  calls=18799  ~cost=$1.4936  tokens=4544011  macro-quality=0.719
+q10  lat=   78.1s calls=  1864 fresh=    0 tok=   514991 ~$0.1302  n=105/116  P=0.443 R=0.311 quality=0.443
+TOTAL(10q)  latency=946.3s  calls=18803  ~cost=$1.5  tokens=4544736  macro-quality=0.719
 

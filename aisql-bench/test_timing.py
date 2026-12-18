@@ -231,7 +231,7 @@ def _suite(tmp, suite, files, folders=()):
     """A scratch aisql-bench/<suite> holding `files` of the suite, `folders` of it and the shared modules."""
     root = os.path.join(tmp, "aisql-bench", suite)
     os.makedirs(root)
-    for f in ("timing.py", "sema_common.py", "swanbench_meter.py", "palimpzest_common.py"):
+    for f in ("timing.py", "sema_common.py", "swanbench_meter.py", "palimpzest_common.py", "runner_common.py"):
         shutil.copy(os.path.join(HERE, f), os.path.dirname(root))
     for f in files:
         shutil.copy(os.path.join(HERE, suite, f), root)
@@ -300,6 +300,41 @@ def test_a_plop_query_is_timed_by_the_shell_and_its_rows_are_the_shells():
         with open(os.path.join(root, "plop_movie_raw.json")) as f:
             assert json.load(f)["q1"]["predicted"] == [["r1"], ["r2"]]  # the timer line is no third row
         assert rec["latency_s"] == 2.8 and rec["n_out"] == 2 and rec["error"] is None, rec
+
+
+def test_a_run_under_another_configuration_adds_nothing_to_a_results_file():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _suite(tmp, "MOVIE", ["plop_movie.py", "movie_common.py"], ["plop_queries", "gold"])
+        shell, seen = write(os.path.join(tmp, "plop"), FAKE_SHELL, 0o755), os.path.join(tmp, "scripts")
+        env = clean_env(PLOP_BIN=shell, FAKE_SCRIPTS=seen, FAKE_STDOUT="reviewId\nr1\n" + TIMER)
+
+        def run(query, **other):
+            return subprocess.run([sys.executable, "plop_movie.py", query], cwd=root, capture_output=True, text=True,
+                                  env={**env, **other})
+
+        def state():
+            with open(os.path.join(root, "plop_movie_results.json")) as f:
+                return f.read(), len(_scripts(seen))
+
+        p = run("q1")
+        assert p.returncode == 0, p.stderr
+        before = state()
+        assert json.loads(before[0])["model"] == "gpt-5.6-luna" and before[1] == 1
+        # one more query with other settings, or under a model the file was not written with: nothing is run and
+        # the file stays as it is, so its header never names a configuration its queries were not run under
+        p = run("q2", AI_MAX_CONCURRENCY="4")
+        assert p.returncode != 0 and "another configuration" in p.stderr and "its concurrency is 20" in p.stderr, p.stderr
+        assert state() == before
+        p = run("q2", PLOP_MODE="none")
+        assert p.returncode != 0 and "its mode is costmodel" in p.stderr, p.stderr
+        assert state() == before
+        p = run("q2", AI_MODEL="some-other-model")            # and a model with no listed price is not priced
+        assert p.returncode != 0 and "no token price is listed for the model some-other-model" in p.stderr, p.stderr
+        assert state() == before
+        p = run("q2")                                         # the configuration that wrote the file adds its query
+        assert p.returncode == 0, p.stderr
+        after = json.loads(state()[0])
+        assert sorted(after["per_query"]) == ["q1", "q2"] and after["mode"] == "costmodel" and after["concurrency"] == "20"
 
 
 def test_a_sema_query_is_timed_by_the_shell():

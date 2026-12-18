@@ -7,7 +7,7 @@ and are scored by eval_agentbench.py like every other system's.
 BlendSQL's prompts are sent as it writes them: its LLMMap prompt carries one built-in example.
 Calls are the requests BlendSQL sends, counted where it builds each one (its own counter leaves out a request
 abandoned in flight); tokens are BlendSQL's own accounting of the query (streamed usage); cost is priced from
-those tokens at the SWAN 2.0 meter's gpt-5.6-luna prices (an estimate, like PLOP's). Fresh calls
+those tokens at the model's prices (../runner_common.py; an estimate, like PLOP's). Fresh calls
 (llm_calls_fresh, as every other runner records them) = the requests the proxy had to send on to the provider
 while the query ran, its miss-counter delta: 0 in a replay. Run it with nothing else on the proxy. A query's
 latency is the wall time of BlendSQL's execute, from the engine already built (import, the file's setup
@@ -21,25 +21,17 @@ import json
 import os
 import sys
 import time
-import urllib.request
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
 MODEL = os.environ.get("AI_MODEL", "gpt-5.6-luna")
 CONC = os.environ.get("AI_MAX_CONCURRENCY", "20")
 TAG = os.environ.get("BLENDSQL_TAG", "blendsql")      # results/<tag>/ and results/<tag>_agentbench_results.json
-P_IN, P_OUT = 0.20, 1.20  # $ per 1M tokens, gpt-5.6-luna (SWAN_bench/src/swan_bench/meter.py)
+runner_common.token_prices(MODEL)  # a model without a listed price stops the run here
 os.environ["BLENDSQL_ASYNC_LIMIT"] = CONC
-
-def cache_misses():
-    """The requests the cache proxy has sent on to the provider so far (its /cache/stats), or None when that
-    cannot be read: the endpoint is not the cache proxy, so what was fresh is not known."""
-    try:
-        return int(json.load(urllib.request.urlopen(PROXY + "/cache/stats", timeout=5))["misses"])
-    except Exception:  # noqa: BLE001
-        return None
-
 
 def make_engine(setup):
     import pandas as pd
@@ -72,13 +64,16 @@ def split_file(text):
 def main():
     import pandas as pd
     which = sys.argv[1:] or [f"Q{i}" for i in range(1, 31)]
+    # a results file of another configuration stops the run here, before any query
+    runner_common.saved_queries(os.path.join(HERE, "results", TAG + "_agentbench_results.json"),
+                                {"model": MODEL, "concurrency": CONC})
     os.makedirs(os.path.join(HERE, "results", TAG), exist_ok=True)
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     os.chdir(HERE)  # the setup statements read ./dataset/...
     per_query = {}
     for name in which:
         setup, query = split_file(open(os.path.join(HERE, "blendsql_queries", name + ".sql")).read())
-        m0 = cache_misses()
+        c0 = runner_common.reading(PROXY)
         t0 = time.perf_counter()  # moved forward once the engine is built; if that fails, the time of the attempt
         err, out, meta, llm = None, pd.DataFrame(), None, None
         try:
@@ -90,16 +85,17 @@ def main():
         except Exception as e:  # noqa: BLE001 - a failed query is reported and scores 0
             err = repr(e)[:300]
         dt = time.perf_counter() - t0
-        m1 = cache_misses()
-        fresh = m1 - m0 if m0 is not None and m1 is not None else None
+        c1 = runner_common.reading(PROXY)
+        used = runner_common.tokens_between(c0, c1)  # what is priced
+        fresh = runner_common.calls_between(c0, c1)  # None: the endpoint is not the cache proxy, so it is not known
         calls = max(getattr(meta, "num_generation_calls", 0) or 0, getattr(llm, "sent", 0))
         p_tok, c_tok = getattr(meta, "prompt_tokens", 0) or 0, getattr(meta, "completion_tokens", 0) or 0
-        cost = round(p_tok / 1e6 * P_IN + c_tok / 1e6 * P_OUT, 5)
+        cost = runner_common.cost(MODEL, used)
         rec = {"latency_s": round(dt, 1), "llm_calls": calls, "llm_calls_fresh": fresh, "tokens": p_tok + c_tok,
-               "cost_usd": cost, "cost_is_estimate": True, "rows": len(out), "error": err, "ran_at": stamp}
+               **used, "cost_usd": cost, "cost_is_estimate": True, "rows": len(out), "error": err, "ran_at": stamp}
         per_query[name] = rec
         out.to_csv(os.path.join(HERE, "results", TAG, name + ".csv"), index=False)
-        print(f"{name:>4} lat={dt:7.1f}s calls={calls:>6} fresh={str(fresh):>6} tok={p_tok + c_tok:>8} ~${cost:.4f} "
+        print(f"{name:>4} lat={dt:7.1f}s calls={calls:>6} fresh={str(fresh):>6} tok={p_tok + c_tok:>8} ~${runner_common.usd(cost)} "
               f"rows={len(out)}" + (f"  ERR {err}" if err else ""), flush=True)
         # accumulate after each query so an interrupted run keeps partials
         path = os.path.join(HERE, "results", TAG + "_agentbench_results.json")
@@ -110,7 +106,7 @@ def main():
         old["total"] = {"n_queries": len(tot),
                         "latency_s": round(sum(q["latency_s"] for q in tot.values()), 1),
                         "llm_calls": sum(q["llm_calls"] for q in tot.values()),
-                        "cost_usd": round(sum(q["cost_usd"] for q in tot.values()), 4), "cost_is_estimate": True,
+                        "cost_usd": runner_common.total_cost(tot.values()), "cost_is_estimate": True,
                         "tokens": sum(q["tokens"] for q in tot.values()),
                         "errors": sum(1 for q in tot.values() if q["error"])}
         json.dump(old, open(path, "w"), indent=1)

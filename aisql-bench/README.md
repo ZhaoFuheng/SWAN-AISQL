@@ -47,7 +47,8 @@ each folder's `SOURCE.md` gives the commit; the files are unmodified but ECOMM's
 passed to the model carry their table's name, which BlendSQL 0.1.30 needs), on this repository's copies of the
 data, with the same model, proxy and number of requests in flight as every other system (`blendsql_common.py`).
 Its prompts are sent as it writes them; its `LLMMap` prompt carries one built-in example. An image reaches
-BlendSQL as the image file's path in a column its `LLMMap` reads. On agent_bench,
+BlendSQL as the image file's path in a column its `LLMMap` reads. Its cost is the list price of the tokens of the
+answers the proxy returned while a query ran, so run it with nothing else on the proxy. On agent_bench,
 `AGENTBENCH/blendsql_queries/QN.sql` is the mechanical translation of the SWAN queries
 (`translate_to_blendsql.py`).
 
@@ -67,7 +68,7 @@ current release); Palimpzest's sample-based cost estimation runs only with a val
 which the suites do not supply, so its default cost model decides and no sampling calls are made.
 Palimpzest's prompts are sent as it writes them; each of its system prompts ends with a built-in worked example.
 Calls and tokens are the proxy's counter deltas while a query runs (one suite at a time, nothing else on the
-proxy); cost is computed from those tokens at list price.
+proxy); cost is those tokens at the model's list prices (input, cached input, cache writes, output).
 
 On agent_bench Palimpzest runs `AGENTBENCH/lotus_queries/QN.py` unchanged through `palimpzest_hybrid_exec.py`, which backs the
 programs' `sem_filter` / `sem_map` with Palimpzest programs (the prompt's labelled fields become
@@ -181,8 +182,8 @@ Palimpzest (PyPI `palimpzest` 1.5.3, MIT DSG's semantic-operator system) on SemB
 Palimpzest settings (MaxQuality, parallel execution, 20 workers) with its Abacus optimizer's pareto plan search,
 which SemBench had off; Palimpzest's sample-based cost estimation runs only with a validator or training set,
 which the suites do not supply, so the default cost model decides. Its calls and tokens are the proxy's counter
-deltas while a query runs, so run it with nothing else using the proxy; cost is computed from those tokens at
-list price. It runs in its own Python environment:
+deltas while a query runs, so run it with nothing else using the proxy; cost is those tokens at the model's
+list prices. It runs in its own Python environment:
 
 ```sh
 ../setup_palimpzest.sh                      # once: aisql-bench/.venv-palimpzest with palimpzest 1.5.3 (or set PALIMPZEST_PYTHON)

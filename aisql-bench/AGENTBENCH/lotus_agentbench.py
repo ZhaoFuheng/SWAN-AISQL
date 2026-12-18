@@ -37,6 +37,7 @@ from lotus.models import LM
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import timing  # noqa: E402 -- aisql-bench/timing.py: where the latency clock sits
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 DATA = os.path.join(HERE, "dataset")
 PROXY = os.environ.get("AI_PROXY_URL", "http://localhost:4001")
 MODEL = os.environ.get("AI_MODEL", "gpt-5.6-luna")
@@ -81,6 +82,9 @@ def cache_misses():
 
 def main():
     which = sys.argv[1:] or [f"Q{i}" for i in range(1, 31)]
+    # a results file of another configuration stops the run here, before any query
+    runner_common.saved_queries(os.path.join(HERE, "results", TAG + "_agentbench_results.json"),
+                                {"model": MODEL, "concurrency": CONC})
     lm = LM(model=MODEL, api_base=PROXY + "/v1", api_key="sk-test", max_batch_size=CONC)
     lotus.settings.configure(lm=lm, enable_cache=LOTUS_CACHE)
     os.makedirs(os.path.join(HERE, "results", TAG), exist_ok=True)

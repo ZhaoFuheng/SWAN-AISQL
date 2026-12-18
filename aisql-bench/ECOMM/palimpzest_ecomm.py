@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import palimpzest_common as P  # noqa: E402
+import runner_common  # noqa: E402 -- one price per model, one configuration per results file
 from ecomm_common import ARI_QUERIES, gt, score  # noqa: E402
 
 TAG = os.environ.get("SWAN_TAG", "")
@@ -55,7 +56,7 @@ def run_one(name, stamp):
     pz_time = res.get("stats", {}).get("total_execution_time")
     rec = {"latency_s": round(res["seconds"], 1), "pz_execution_s": None if pz_time is None else round(pz_time, 1),
            "wall_s": round(dt, 1), "llm_calls_fresh": res["llm_calls_fresh"], "llm_calls": res["llm_calls"], "cache_hits": None,
-           "tokens": res["tokens"], "reasoning_tokens": None, "cost_usd": res["cost_usd"], "cost_is_estimate": True,
+           "tokens": res["tokens"], **res["priced_tokens"], "reasoning_tokens": None, "cost_usd": res["cost_usd"], "cost_is_estimate": True,
            "optimizer": P.OPTIMIZER, "policy": P.POLICY, "pz_stats": res.get("stats", {}),
            "n_out": len(out), "n_gold": len(gold), "precision": Pq, "recall": R,
            "metric": "ari" if name in ARI_QUERIES else "f1", "quality": M, "error": err, "ran_at": stamp}
@@ -76,7 +77,8 @@ def main():
             return json.load(open(p))
         except Exception:
             return {}
-    per_query = _load(RES).get("per_query", {})
+    config = {"model": P.MODEL, "optimizer": P.OPTIMIZER, "policy": P.POLICY, "concurrency": P.DOP}
+    per_query = runner_common.saved_queries(RES, config)  # a file of another configuration stops the run here
     raw = _load(RAW)
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     header = f"Palimpzest ECOMM {P.MODEL} via {P.PROXY}  optimizer={P.OPTIMIZER}  policy={P.POLICY}  workers={P.DOP}  sf500  serial  queries={which}"
@@ -90,14 +92,14 @@ def main():
     allq = per_query
     tot = {"n_queries": len(allq),
            "latency_s": round(sum(r["latency_s"] for r in allq.values()), 1),
-           "cost_usd": round(sum(r["cost_usd"] for r in allq.values()), 4), "cost_is_estimate": True,
+           "cost_usd": runner_common.total_cost(allq.values()), "cost_is_estimate": True,
            "tokens": sum(r.get("tokens") or 0 for r in allq.values()),
            "llm_calls": sum(r.get("llm_calls") or 0 for r in allq.values()),
            "macro_quality": round(sum(r["quality"] for r in allq.values()) / len(allq), 3)}
     tline = (f"TOTAL({len(allq)}q)  latency={tot['latency_s']}s  calls={tot['llm_calls']}  ~cost=${tot['cost_usd']}  "
              f"tokens={tot['tokens']}  macro-quality={tot['macro_quality']}")
     print("\n" + tline)
-    json.dump({"model": P.MODEL, "optimizer": P.OPTIMIZER, "policy": P.POLICY, "concurrency": P.DOP, "updated": stamp,
+    json.dump({**config, "updated": stamp,
                "per_query": per_query, "total": tot}, open(RES, "w"), indent=1)
     json.dump(raw, open(RAW, "w"), indent=1)
     with open(LOG, "a") as f:

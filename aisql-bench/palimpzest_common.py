@@ -9,13 +9,15 @@ cost estimation needs a validator or training set, which the suites do not suppl
 other settings (MaxQuality, parallel execution, 20 workers). The benchmark model goes in as a self-hosted
 model through the cache proxy, which Palimpzest prices at zero, so calls and tokens are the proxy's counter
 deltas during the query (run the suites one at a time through a proxy nothing else is using) and cost is
-estimated from those tokens at the gpt-5.6 list price, as for PLOP and BlendSQL.
+estimated from those tokens at the model's prices (runner_common.py), as for PLOP and BlendSQL.
 """
 import json
 import os
 import subprocess
 import time
 import urllib.request
+
+import runner_common
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXEC = os.path.join(HERE, "palimpzest_exec.py")
@@ -24,7 +26,7 @@ MODEL = os.environ.get("AI_MODEL", "gpt-5.6-luna")
 DOP = int(os.environ.get("AI_MAX_CONCURRENCY", "20"))
 POLICY = os.environ.get("PALIMPZEST_POLICY", "MaxQuality")
 OPTIMIZER = os.environ.get("PALIMPZEST_OPTIMIZER", "pareto")  # Abacus's plan search; "none" = SemBench's setting
-P_IN, P_OUT = 0.25, 2.00  # gpt-5.6 list price per 1M tokens (input / output); estimate only
+runner_common.token_prices(MODEL)  # a model without a listed price stops the run here
 
 
 def python() -> str:
@@ -54,10 +56,11 @@ def proxy_counters():
 def run_query(module_path: str, function: str, data_dir: str, timeout: int = 7200, execution: str | None = None) -> dict:
     """One Palimpzest execution; returns the exec script's JSON (its `seconds` is the query's latency: the wall
     time of the program inside the interpreter, with palimpzest imported, the program loaded and its tables in
-    memory, to its rows; see timing.py) plus `error`, `llm_calls`, `llm_calls_fresh`, `tokens` and `cost_usd`
-    (proxy deltas; estimate). `execution` names a Palimpzest execution strategy other than the parallel one every
+    memory, to its rows; see timing.py) plus `error`, `llm_calls`, `llm_calls_fresh`, `tokens`, `priced_tokens` (the
+    tokens by price class) and `cost_usd` (proxy deltas; the cost is None when the proxy's counts cannot be read). `execution` names a Palimpzest execution strategy other than the parallel one every
     query runs under by default."""
     r0, m0, p0, c0 = proxy_counters()
+    s0 = runner_common.reading(PROXY)
     cmd = [python(), EXEC, module_path, function, data_dir, MODEL, PROXY, str(DOP), "--policy", POLICY, "--optimizer", OPTIMIZER]
     if execution:
         cmd += ["--execution", execution]
@@ -68,6 +71,7 @@ def run_query(module_path: str, function: str, data_dir: str, timeout: int = 720
         p = None
     elapsed = time.perf_counter() - t0
     r1, m1, p1, c1 = proxy_counters()
+    used = runner_common.tokens_between(s0, runner_common.reading(PROXY))
     # A query that timed out or whose interpreter failed reports no time of its own: its `seconds` are the wall time
     # of the subprocess measured here, start-up included, which is what the hybrid-bench runner records for it too.
     if p is None:
@@ -81,7 +85,8 @@ def run_query(module_path: str, function: str, data_dir: str, timeout: int = 720
     out["llm_calls"] = r1 - r0
     out["llm_calls_fresh"] = m1 - m0
     out["tokens"] = (p1 - p0) + (c1 - c0)
-    out["cost_usd"] = round((p1 - p0) / 1e6 * P_IN + (c1 - c0) / 1e6 * P_OUT, 5)
+    out["priced_tokens"] = used
+    out["cost_usd"] = runner_common.cost(MODEL, used)
     return out
 
 
