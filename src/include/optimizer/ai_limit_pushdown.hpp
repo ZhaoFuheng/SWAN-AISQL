@@ -8,9 +8,9 @@
 // needed), so it stops making LLM calls once k rows pass instead of evaluating the whole scan. Sound
 // because the LIMIT keeps only k rows, so the still-unevaluated rows can stay false -- but ONLY when the
 // node decides the whole filter: a predicate left above the node would filter below k, so the push is
-// skipped unless the node is the sole filter predicate. NOT applied to ORDER BY ... LIMIT (top-K needs
-// every row scored; that is a LogicalTopN / Order, not a plain LogicalLimit over a filter). Opt-in via
-// DUCKDB_AI_LIMIT.
+// skipped unless the node is the sole filter predicate. An ORDER BY ... LIMIT (a LogicalTopN) whose keys read
+// no model answer is served too, by sorting the rows before they are asked about (TryOrderedLimit); one whose
+// keys read a model answer needs every row scored and is left alone. Gated by ai_limit.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -19,6 +19,16 @@
 #include "duckdb/planner/logical_operator.hpp"
 
 namespace duckdb {
+class LogicalAIRegion;
+class LogicalProjection;
+
+//! The filter an `ORDER BY keys LIMIT k` (a TOP_N) keeps the first rows of: the operator below the top-N through
+//! row-preserving projections, when that is a FILTER. `keys` are then its sort keys, rewritten through those
+//! projections (collected in `projections`, top down) to read the filter's input. Null when
+//! AILimitPushdown::TryOrderedLimit has no use for the top-N: there is no such filter, a key reads a model answer
+//! or draws a value, or ai_leaf_lookahead = 0.
+optional_ptr<LogicalOperator> AIOrderedLimitFilter(LogicalOperator &top_n_op, vector<unique_ptr<Expression>> &keys,
+                                                   vector<reference<LogicalProjection>> *projections = nullptr);
 
 class AILimitPushdown {
 public:
@@ -56,6 +66,13 @@ private:
 	//! compress/decompress wrappers). Sound because any k distinct passers are a valid answer to an unordered
 	//! DISTINCT ... LIMIT k, exactly as any k passers are for a plain LIMIT k.
 	bool TryPushThroughDistinct(LogicalOperator &distinct_op, int64_t k);
+	//! ORDER BY <plain keys> LIMIT k (a TOP_N) over the filter of a region's result: sort the region's input by
+	//! the keys and give the region LIMIT k + offset in input order, so it asks about the rows in key order and
+	//! stops at the last one the top-N needs. Returns true if applied.
+	bool TryOrderedLimit(LogicalOperator &top_n_op);
+	//! One node for the whole of `predicate`, an expression around the result of `region`'s call (NOT #r,
+	//! #r = 'red'): what the region must evaluate before it can count passing rows. Null when it cannot be built.
+	unique_ptr<Expression> WholePredicateNode(const Expression &predicate, const LogicalAIRegion &region);
 	//! Flag every region below a LIMIT that has no limit of its own (LogicalAIRegion::under_limit).
 	static void MarkUnderLimit(LogicalOperator &op);
 	//! Bind an ai_function_with_embed(tree_str, prompts.., preds.., inputs..) call. Null on bind failure.

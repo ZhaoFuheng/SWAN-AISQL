@@ -21,6 +21,15 @@
 #include "duckdb/planner/logical_operator.hpp"
 
 namespace duckdb {
+class LogicalProjection;
+
+//! Does the expression call an AI function (an embedding included)?
+bool AIExpressionHasAICall(const Expression &expr);
+
+//! Rewrite `expr`, which reads the output of `proj`, to read the projection's input: each reference to one of its
+//! columns becomes that column's expression. False when `expr` reads a column that holds an AI call or a volatile
+//! expression (computed a second time it need not give the same value), or one that is not the projection's.
+bool AISubstituteProjection(unique_ptr<Expression> &expr, const LogicalProjection &proj);
 
 class AITopNPushdown {
 public:

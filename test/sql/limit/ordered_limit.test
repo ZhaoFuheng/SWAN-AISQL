@@ -1,0 +1,870 @@
+# name: test/sql/limit/ordered_limit.test
+# description: ORDER BY <plain keys> LIMIT k over an AI filter sorts the rows first and asks about them in key order, up to the last row the LIMIT needs; the rows returned are those of the plan as written
+# group: [limit]
+
+#              (As DuckDB plans `SELECT .. WHERE ai_filter(..) ORDER BY day LIMIT 5`, the predicate is asked about
+#              every row and a top-N keeps five of the passers: 300 calls here for five rows. The sort key reads no
+#              model answer, so the planner sorts the region's input by it and gives the region the LIMIT, to be
+#              served by row in that order: the five rows are the first five passers of the sorted input, and the
+#              rows after the fifth are never asked about. Unlike a plain LIMIT, which any k passers answer, an
+#              ordered one has a single answer, so every statement below is compared with the first k rows of the
+#              full answer, computed by plain SQL from a table that holds every row's verdicts.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+# `day` and `n` (where not NULL) are unique, `g` has 11 values, every ninth `n` is NULL
+statement ok
+CREATE TABLE t AS SELECT i AS id, 'row ' || lpad(i::VARCHAR, 4, '0') AS x, (i * 37) % 301 AS day, i % 11 AS g,
+       CASE WHEN i % 9 = 4 THEN NULL ELSE (i * 53) % 307 END AS n
+FROM range(300) r(i);
+
+# every text five times
+statement ok
+CREATE TABLE td AS SELECT i AS id, 'row ' || lpad((i % 60)::VARCHAR, 4, '0') AS x, (i * 37) % 301 AS day
+FROM range(300) r(i);
+
+# every fifth text is NULL
+statement ok
+CREATE TABLE tn AS SELECT i AS id, CASE WHEN i % 5 = 0 THEN NULL ELSE 'row ' || lpad(i::VARCHAR, 4, '0') END AS x,
+       (i * 37) % 301 AS day
+FROM range(300) r(i);
+
+# the verdicts of every row, each predicate asked about the whole table
+statement ok
+CREATE TABLE ref AS SELECT *, ai_filter('[p=30] ok? ' || x) AS ok, ai_filter('[p=8] rare? ' || x) AS rare,
+       ai_filter('[p=60] fine? ' || x) AS fine, ai_filter('[p=0] none? ' || x) AS none,
+       ai_filter('[p=100] all? ' || x) AS every_row,
+       ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] slow? ' || x) AS slow
+FROM t;
+
+statement ok
+CREATE TABLE ref_d AS SELECT *, ai_filter('[p=30] ok? ' || x) AS ok FROM td;
+
+statement ok
+CREATE TABLE ref_n AS SELECT *, coalesce(ai_filter('[p=30] ok? ' || x), true) AS ok FROM tn;
+
+query III
+SELECT count(*) FILTER (WHERE ok) BETWEEN 60 AND 120, count(*) FILTER (WHERE rare) BETWEEN 10 AND 40,
+       count(*) FILTER (WHERE none) = 0 AND count(*) FILTER (WHERE every_row) = 300
+FROM ref;
+----
+true	true	true
+
+# ---------------------------------------------------------------------------------------------------------
+# the plan: the region takes the LIMIT (with the OFFSET) in sort order, over a sort of its input
+# ---------------------------------------------------------------------------------------------------------
+query II
+EXPLAIN SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Top N.*Ai Region.*Limit: 5.*Limit Served: by row, in sort order.*Order By.*day ASC.*
+
+query II
+EXPLAIN SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day DESC LIMIT 5 OFFSET 3;
+----
+physical_plan	<REGEX>:(?s).*Top N.*Offset: 3.*Ai Region.*Limit: 8.*Limit Served: by row, in sort order.*Order By.*day DESC.*
+
+# several predicates and a plain one: the plain one stays below the sort
+query II
+EXPLAIN SELECT x FROM t WHERE id % 3 <> 0 AND ai_filter('[p=30] ok? ' || x) AND ai_filter('[p=60] fine? ' || x)
+ORDER BY g, day LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Limit Served: by row, in sort order.*Order By.*Filter.*
+
+# a key the SELECT list computes from plain columns
+query II
+EXPLAIN SELECT x, day * 2 + 1 AS d2 FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY d2 LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 5.*Limit Served: by row, in sort order.*Order By.*
+
+# a key that reads a model answer needs every row scored: left as it was
+query II
+EXPLAIN SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY ai_score('[p=50] S ' || x) LIMIT 5;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+query II
+EXPLAIN SELECT x, ai_score('[p=50] S ' || x) AS s FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY s DESC, day LIMIT 5;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+# so is a key that is drawn anew each time it is computed
+query II
+EXPLAIN SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY random() LIMIT 5;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+# the two switches: ai_limit = false leaves LIMITs alone, ai_leaf_lookahead = 0 keeps the waves, which cannot
+# say which k passers they stop at
+statement ok
+SET ai_limit = false;
+
+query II
+EXPLAIN SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT 5;
+----
+physical_plan	<!REGEX>:(?s).*(Limit Served|Limit: 5).*
+
+statement ok
+RESET ai_limit;
+
+statement ok
+SET ai_leaf_lookahead = 0;
+
+query II
+EXPLAIN SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT 5;
+----
+physical_plan	<!REGEX>:(?s).*(Limit Served|Limit: 5).*
+
+statement ok
+RESET ai_leaf_lookahead;
+
+# ---------------------------------------------------------------------------------------------------------
+# one slot: the rows of the plan as written, for the calls of the rows up to the last one the LIMIT needs
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SET ai_concurrency = 1;
+
+foreach k 1 5 20
+
+# ascending
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort asc
+SELECT x FROM ref WHERE ok ORDER BY day LIMIT {k};
+----
+
+query I nosort asc
+SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT {k};
+----
+
+reset label asc
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY day) AS pos, ok FROM ref)
+                              WHERE ok ORDER BY pos LIMIT {k}));
+----
+true
+
+# descending
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort desc
+SELECT x FROM ref WHERE ok ORDER BY day DESC LIMIT {k};
+----
+
+query I nosort desc
+SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day DESC LIMIT {k};
+----
+
+reset label desc
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY day DESC) AS pos, ok FROM ref)
+                              WHERE ok ORDER BY pos LIMIT {k}));
+----
+true
+
+# two keys, the first with ties, one of them descending
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query II nosort two
+SELECT g, x FROM ref WHERE ok ORDER BY g DESC, day LIMIT {k};
+----
+
+query II nosort two
+SELECT g, x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY g DESC, day LIMIT {k};
+----
+
+reset label two
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY g DESC, day) AS pos, ok FROM ref)
+                              WHERE ok ORDER BY pos LIMIT {k}));
+----
+true
+
+# a key with NULLs, placed first and placed last
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort nulls_first
+SELECT x FROM ref WHERE ok ORDER BY n NULLS FIRST, id LIMIT {k};
+----
+
+query I nosort nulls_first
+SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY n NULLS FIRST, id LIMIT {k};
+----
+
+reset label nulls_first
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY n NULLS FIRST, id) AS pos, ok FROM ref)
+                              WHERE ok ORDER BY pos LIMIT {k}));
+----
+true
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort nulls_last
+SELECT x FROM ref WHERE ok ORDER BY n DESC NULLS LAST, id LIMIT {k};
+----
+
+query I nosort nulls_last
+SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY n DESC NULLS LAST, id LIMIT {k};
+----
+
+reset label nulls_last
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY n DESC NULLS LAST, id) AS pos, ok FROM ref)
+                              WHERE ok ORDER BY pos LIMIT {k}));
+----
+true
+
+# an OFFSET: the region finds the first 3 + k passers, the top-N skips three of them
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort offset
+SELECT x FROM ref WHERE ok ORDER BY day LIMIT {k} OFFSET 3;
+----
+
+query I nosort offset
+SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT {k} OFFSET 3;
+----
+
+reset label offset
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY day) AS pos, ok FROM ref)
+                              WHERE ok ORDER BY pos LIMIT {k} + 3));
+----
+true
+
+# a key computed from plain columns, in the SELECT list and in the ORDER BY
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query II nosort computed
+SELECT x, 1000 - day * 2 AS d2 FROM ref WHERE ok ORDER BY d2, substr(x, 5) LIMIT {k};
+----
+
+query II nosort computed
+SELECT x, 1000 - day * 2 AS d2 FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY d2, substr(x, 5) LIMIT {k};
+----
+
+reset label computed
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY day DESC) AS pos, ok FROM ref)
+                              WHERE ok ORDER BY pos LIMIT {k}));
+----
+true
+
+# texts that repeat are asked once: the distinct texts of the rows up to the k-th passing row
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort dups
+SELECT id FROM ref_d WHERE ok ORDER BY day LIMIT {k};
+----
+
+query I nosort dups
+SELECT id FROM td WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT {k};
+----
+
+reset label dups
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT count(DISTINCT x) FROM (SELECT row_number() OVER (ORDER BY day) AS pos, x, ok FROM ref_d)
+        WHERE pos <= (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY day) AS pos, ok FROM ref_d)
+                                            WHERE ok ORDER BY pos LIMIT {k})));
+----
+true
+
+# a NULL text passes without a call, wherever it stands in the order
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort null_texts
+SELECT id FROM ref_n WHERE ok ORDER BY day LIMIT {k};
+----
+
+query I nosort null_texts
+SELECT id FROM tn WHERE coalesce(ai_filter('[p=30] ok? ' || x), true) ORDER BY day LIMIT {k};
+----
+
+reset label null_texts
+
+query I
+SELECT (SELECT coalesce(sum(llm_calls), 0) FROM ai_usage()) =
+       (SELECT count(x) FROM (SELECT row_number() OVER (ORDER BY day) AS pos, x, ok FROM ref_n)
+        WHERE pos <= (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY day) AS pos, ok FROM ref_n)
+                                            WHERE ok ORDER BY pos LIMIT {k})));
+----
+true
+
+# a negated predicate
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort negated
+SELECT x FROM ref WHERE NOT fine ORDER BY day LIMIT {k};
+----
+
+query I nosort negated
+SELECT x FROM t WHERE NOT ai_filter('[p=60] fine? ' || x) ORDER BY day LIMIT {k};
+----
+
+reset label negated
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY day) AS pos, fine FROM ref)
+                              WHERE NOT fine ORDER BY pos LIMIT {k}));
+----
+true
+
+endloop
+
+# every row passes: k calls. No row passes, or fewer than k do: every row is asked, as in the plan as written
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort all_pass
+SELECT x FROM ref ORDER BY day LIMIT 7;
+----
+
+query I nosort all_pass
+SELECT x FROM t WHERE ai_filter('[p=100] all? ' || x) ORDER BY day LIMIT 7;
+----
+
+reset label all_pass
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+7
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I
+SELECT count(*) FROM (SELECT x FROM t WHERE ai_filter('[p=0] none? ' || x) ORDER BY day LIMIT 7);
+----
+0
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+300
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort short
+SELECT x FROM ref WHERE rare ORDER BY day LIMIT 250;
+----
+
+query I nosort short
+SELECT x FROM t WHERE ai_filter('[p=8] rare? ' || x) ORDER BY day LIMIT 250;
+----
+
+reset label short
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+300
+
+# an AI call in the SELECT list as well: the top-N runs before it, so it is asked for the k rows only
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query IT nosort select_list
+SELECT x, fine FROM ref WHERE ok ORDER BY day LIMIT 5;
+----
+
+query IT nosort select_list
+SELECT x, ai_filter('[p=60] fine? ' || x) FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT 5;
+----
+
+reset label select_list
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) = 5 +
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY day) AS pos, ok FROM ref)
+                              WHERE ok ORDER BY pos LIMIT 5));
+----
+true
+
+# a plain predicate beside the model's: only the rows it keeps are sorted and asked about
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort beside_plain
+SELECT x FROM ref WHERE id % 3 <> 0 AND ok ORDER BY day LIMIT 5;
+----
+
+query I nosort beside_plain
+SELECT x FROM t WHERE id % 3 <> 0 AND ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT 5;
+----
+
+reset label beside_plain
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY day) AS pos, ok FROM ref WHERE id % 3 <> 0)
+                              WHERE ok ORDER BY pos LIMIT 5));
+----
+true
+
+statement ok
+RESET ai_concurrency;
+
+# ---------------------------------------------------------------------------------------------------------
+# twenty slots, answers that land out of order: the same rows, and far fewer calls than rows
+# ---------------------------------------------------------------------------------------------------------
+foreach k 1 5 20
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort scrambled
+SELECT x FROM ref WHERE slow ORDER BY day LIMIT {k};
+----
+
+query I nosort scrambled
+SELECT x FROM t WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] slow? ' || x) ORDER BY day LIMIT {k};
+----
+
+reset label scrambled
+
+query I
+SELECT sum(llm_calls) BETWEEN
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY day) AS pos, slow FROM ref)
+                              WHERE slow ORDER BY pos LIMIT {k})) AND 200
+FROM ai_usage();
+----
+true
+
+endloop
+
+# several predicates: the rows of the plan as written
+foreach k 1 5 20
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort several
+SELECT x FROM ref WHERE id % 3 <> 0 AND ok AND fine ORDER BY g, day DESC LIMIT {k};
+----
+
+query I nosort several
+SELECT x FROM t WHERE id % 3 <> 0 AND ai_filter('[p=30] ok? ' || x) AND ai_filter('[p=60] fine? ' || x)
+ORDER BY g, day DESC LIMIT {k};
+----
+
+reset label several
+
+query I nosort either
+SELECT x FROM ref WHERE rare OR (ok AND NOT fine) ORDER BY day LIMIT {k};
+----
+
+query I nosort either
+SELECT x FROM t WHERE ai_filter('[p=8] rare? ' || x) OR (ai_filter('[p=30] ok? ' || x) AND NOT ai_filter('[p=60] fine? ' || x))
+ORDER BY day LIMIT {k};
+----
+
+reset label either
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------
+# keys that tie: any of the tied rows may be returned, but the same ones on every run and on any number of slots
+# ---------------------------------------------------------------------------------------------------------
+query II
+SELECT count(*), bool_and(x IN (SELECT x FROM ref WHERE ok)) FROM (SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY g LIMIT 12);
+----
+12	true
+
+# the keys of the rows returned are the keys of the plan as written
+query I nosort tie_keys
+SELECT g FROM ref WHERE ok ORDER BY g LIMIT 12;
+----
+
+query I nosort tie_keys
+SELECT g FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY g LIMIT 12;
+----
+
+reset label tie_keys
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I nosort tie_rows
+SELECT id FROM (SELECT id, g FROM t WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] slow? ' || x) ORDER BY g LIMIT 12) ORDER BY id;
+----
+
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I nosort tie_rows
+SELECT id FROM (SELECT id, g FROM t WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] slow? ' || x) ORDER BY g LIMIT 12) ORDER BY id;
+----
+
+statement ok
+RESET ai_concurrency;
+
+statement ok
+SET threads = 1;
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I nosort tie_rows
+SELECT id FROM (SELECT id, g FROM t WHERE ai_filter('[sleep=' || (hash(x) % 6)::VARCHAR || '] [p=30] slow? ' || x) ORDER BY g LIMIT 12) ORDER BY id;
+----
+
+reset label tie_rows
+
+statement ok
+RESET threads;
+
+# ---------------------------------------------------------------------------------------------------------
+# what stands around the ordered LIMIT
+# ---------------------------------------------------------------------------------------------------------
+# read twice: both readers see the same rows
+query II
+WITH top AS (SELECT id, x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT 9)
+SELECT count(*), (SELECT count(*) FROM (SELECT id FROM top EXCEPT SELECT id FROM (SELECT id FROM ref WHERE ok ORDER BY day LIMIT 9)))
+FROM top a JOIN top b ON a.id = b.id;
+----
+9	0
+
+# inside a subquery that a join reads
+query I nosort joined_above
+SELECT r.id FROM (SELECT id FROM ref WHERE ok ORDER BY day LIMIT 9) r JOIN t ON t.id = r.id ORDER BY r.id;
+----
+
+query I nosort joined_above
+SELECT r.id FROM (SELECT id FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT 9) r JOIN t ON t.id = r.id ORDER BY r.id;
+----
+
+reset label joined_above
+
+# the filter above an aggregate: its groups are sorted and asked about in order
+statement ok
+CREATE TABLE ref_g AS SELECT g, c, ai_filter('[p=50] group? ' || x0) AS ok
+FROM (SELECT g, count(*) AS c, min(x) AS x0 FROM t GROUP BY g);
+
+statement ok
+SET ai_concurrency = 1;
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query II nosort groups
+SELECT g, c FROM ref_g WHERE ok ORDER BY c DESC, g LIMIT 2;
+----
+
+query II nosort groups
+SELECT g, c FROM (SELECT g, count(*) AS c, min(x) AS x0 FROM t GROUP BY g) WHERE ai_filter('[p=50] group? ' || x0)
+ORDER BY c DESC, g LIMIT 2;
+----
+
+reset label groups
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY c DESC, g) AS pos, ok FROM ref_g)
+                              WHERE ok ORDER BY pos LIMIT 2));
+----
+true
+
+statement ok
+RESET ai_concurrency;
+
+# the two halves of a UNION ALL
+query I nosort union_below
+SELECT x FROM ref WHERE ok ORDER BY day LIMIT 9;
+----
+
+query I nosort union_below
+SELECT x FROM (SELECT * FROM t WHERE id < 140 UNION ALL SELECT * FROM t WHERE id >= 140)
+WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT 9;
+----
+
+reset label union_below
+
+# a DISTINCT or a window between the top-N and the filter, a join below it: left as they were, the same rows
+query I nosort distinct_between
+SELECT DISTINCT g FROM ref WHERE ok ORDER BY g DESC LIMIT 4;
+----
+
+query I nosort distinct_between
+SELECT DISTINCT g FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY g DESC LIMIT 4;
+----
+
+reset label distinct_between
+
+query II nosort window_between
+SELECT x, rn FROM (SELECT x, day, row_number() OVER (ORDER BY id) AS rn FROM ref WHERE ok) ORDER BY day LIMIT 6;
+----
+
+query II nosort window_between
+SELECT x, rn FROM (SELECT x, day, row_number() OVER (ORDER BY id) AS rn FROM t WHERE ai_filter('[p=30] ok? ' || x)) ORDER BY day LIMIT 6;
+----
+
+reset label window_between
+
+statement ok
+CREATE TABLE groups AS SELECT i AS g, 'group ' || i AS name FROM range(8) r(i);
+
+query II nosort join_below
+SELECT r.x, s.name FROM ref r JOIN groups s ON s.g = r.g WHERE r.ok ORDER BY r.day LIMIT 6;
+----
+
+query II nosort join_below
+SELECT t.x, s.name FROM t JOIN groups s ON s.g = t.g WHERE ai_filter('[p=30] ok? ' || t.x) ORDER BY t.day LIMIT 6;
+----
+
+reset label join_below
+
+# planned once, run after the setting that keeps the waves was switched: still the first k rows in key order
+statement ok
+PREPARE ordered AS SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT ?;
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I nosort prepared
+SELECT x FROM ref WHERE ok ORDER BY day LIMIT 6;
+----
+
+query I nosort prepared
+EXECUTE ordered(6);
+----
+
+statement ok
+SET ai_leaf_lookahead = 0;
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I nosort prepared
+EXECUTE ordered(6);
+----
+
+reset label prepared
+
+statement ok
+RESET ai_leaf_lookahead;
+
+# the switches change the calls, never the rows
+foreach setting ai_limit=false ai_leaf_lookahead=0 ai_reorder=false
+
+statement ok
+SET {setting};
+
+statement ok
+SELECT ai_local_cache_clear();
+
+query I nosort switched
+SELECT x FROM ref WHERE ok AND NOT fine ORDER BY day DESC LIMIT 6 OFFSET 2;
+----
+
+query I nosort switched
+SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) AND NOT ai_filter('[p=60] fine? ' || x) ORDER BY day DESC LIMIT 6 OFFSET 2;
+----
+
+reset label switched
+
+statement ok
+RESET ai_limit;
+
+statement ok
+RESET ai_leaf_lookahead;
+
+statement ok
+RESET ai_reorder;
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------
+# predicates on two columns, where a row decided again comes to wait on a call a later row asked for: the call
+# moves up to that row's place (limit_first_rows.test has the plain LIMIT). Left behind, it was never made, and
+# the query returned the fourth row in key order where the first one passes
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE pair_rows AS SELECT row_number() OVER (ORDER BY a.y, b.k) - 1 AS id, b.x, a.y
+FROM (VALUES (0, 'b 0'), (1, NULL), (3, NULL), (4, 'b 4'), (5, 'b 2')) b(k, x), (SELECT 'a ' || i AS y FROM range(14) r(i)) a;
+
+statement ok
+CREATE TABLE ref_pair AS SELECT id, ai_filter('[p=100] o1 b? ' || x) AS o1, ai_filter('[p=30] o2 a? ' || y) AS o2
+FROM pair_rows;
+
+foreach slots 1 20
+
+statement ok
+SET ai_concurrency = {slots};
+
+foreach k 1 2 3 6 20
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query I nosort pair_rows
+SELECT id FROM ref_pair WHERE o1 OR o2 ORDER BY id LIMIT {k};
+----
+
+query I nosort pair_rows
+SELECT id FROM pair_rows WHERE ai_filter('[p=100] o1 b? ' || x) OR ai_filter('[p=30] o2 a? ' || y) ORDER BY id LIMIT {k};
+----
+
+reset label pair_rows
+
+endloop
+
+endloop
+
+statement ok
+RESET ai_concurrency;
+
+# ---------------------------------------------------------------------------------------------------------
+# above a join. With ai_join_factorize = 'pushdown' a predicate on the pair stays in a region over the cross
+# product (by default it goes to a factor graph, which is left as it is). ONE predicate there is served like one
+# on a table: the join's rows are sorted, and it asks about a prefix of the pairs. A node of SEVERAL predicates
+# is left as planned: by row, the predicate on one table, whose answer serves many pairs, is not always asked
+# before the pair's, and where the LIMIT cannot be met that made more calls than the plan as written
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE a AS SELECT i AS k, 'item ' || i AS x FROM range(12) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT i AS h, i % 12 AS k, 'note ' || i AS y FROM range(30) r(i);
+
+statement ok
+CREATE TABLE ref_ac AS SELECT a.k, c.h, ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AS m, ai_filter('[p=50] left? ' || a.x) AS l FROM a, c;
+
+query II
+EXPLAIN SELECT a.k, c.h FROM a, c WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) ORDER BY a.k DESC, c.h LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+statement ok
+SET ai_join_factorize = 'pushdown';
+
+query II
+EXPLAIN SELECT a.k, c.h FROM a, c WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) ORDER BY a.k DESC, c.h LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 3.*Limit Served: by row, in sort order.*Order By.*Cross Product.*
+
+query II
+EXPLAIN SELECT a.k, c.h FROM a, c WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] left? ' || a.x) ORDER BY a.k DESC, c.h LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+statement ok
+SET ai_concurrency = 1;
+
+foreach k 1 3 10
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query II nosort pair
+SELECT k, h FROM ref_ac WHERE m ORDER BY k DESC, h LIMIT {k};
+----
+
+query II nosort pair
+SELECT a.k, c.h FROM a, c WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) ORDER BY a.k DESC, c.h LIMIT {k};
+----
+
+reset label pair
+
+query I
+SELECT (SELECT sum(llm_calls) FROM ai_usage()) =
+       (SELECT max(pos) FROM (SELECT pos FROM (SELECT row_number() OVER (ORDER BY k DESC, h) AS pos, m FROM ref_ac)
+                              WHERE m ORDER BY pos LIMIT {k}));
+----
+true
+
+query II nosort pair_and_left
+SELECT k, h FROM ref_ac WHERE m AND l ORDER BY k DESC, h LIMIT {k};
+----
+
+query II nosort pair_and_left
+SELECT a.k, c.h FROM a, c WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] left? ' || a.x) ORDER BY a.k DESC, c.h LIMIT {k};
+----
+
+reset label pair_and_left
+
+endloop
+
+statement ok
+RESET ai_join_factorize;
+
+# the factor graph's plan returns the same rows
+query II nosort pair_graph
+SELECT k, h FROM ref_ac WHERE m AND l ORDER BY k DESC, h LIMIT 10;
+----
+
+query II nosort pair_graph
+SELECT a.k, c.h FROM a, c WHERE ai_filter('[p=30] m? ' || a.x || ' / ' || c.y) AND ai_filter('[p=50] left? ' || a.x) ORDER BY a.k DESC, c.h LIMIT 10;
+----
+
+reset label pair_graph
+
+statement ok
+RESET ai_concurrency;
+
+# ---------------------------------------------------------------------------------------------------------
+# a table of many row groups, read and sorted by several threads: the first passers in key order, however far
+# apart they lie. Every other row shares one prompt, so the table costs five calls.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE big AS SELECT i AS id, (i * 7919) % 400009 AS day,
+       CASE WHEN (i * 7919) % 400009 IN (17, 90001, 180002, 390003) THEN 'chosen ' || i ELSE 'other' END AS x
+FROM range(400000) r(i);
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I
+SELECT day FROM big WHERE ai_filter(CASE WHEN x = 'other' THEN '[p=0] no ' ELSE '[p=100] yes ' END || x) ORDER BY day LIMIT 3;
+----
+17
+90001
+180002
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+4
+
+query I
+SELECT day FROM big WHERE ai_filter(CASE WHEN x = 'other' THEN '[p=0] no ' ELSE '[p=100] yes ' END || x) ORDER BY day DESC LIMIT 2 OFFSET 1;
+----
+180002
+90001
+
+statement ok
+CALL ai_mock_stop();

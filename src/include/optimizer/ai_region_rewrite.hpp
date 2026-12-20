@@ -16,6 +16,8 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
+#include <unordered_set>
+
 namespace duckdb {
 
 class AIRegionRewrite {
@@ -37,6 +39,9 @@ private:
 	//! pushed into a hoisted ai_function_with_embed node's LogicalAIRegion for a count-weighted early-stop
 	//! (scalar AI calls under a limit are left in place to stream). -1 = no enclosing limit.
 	void Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k);
+	//! The filters an ORDER BY <plain keys> LIMIT k reads (AIOrderedLimitFilter): the LIMIT pass serves that
+	//! LIMIT from a region that evaluates the filter's whole predicate, so their plain conjuncts move below.
+	std::unordered_set<const LogicalOperator *> ordered_limit_filters;
 	//! Recursively hoist every dedupable AI scalar call in `expr` (top-level OR nested, e.g. the
 	//! ai_classify(x) inside ai_classify(x)='a') into a LogicalAIRegion stacked onto `child_slot`, replacing
 	//! each call with a colref to its deduplicated result column. `limit_k` per Rewrite. `lazy_guard` (the

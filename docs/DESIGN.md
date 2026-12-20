@@ -155,7 +155,9 @@ semantic decision**, and semantic placement happens before physical factorisatio
                        to return them to a second reader)
   6  limit / exists    push a LIMIT k or an EXISTS into the region or graph: stop once k survivors are known
                        (through a plain DISTINCT too: then k *distinct* survivors over the DISTINCT's columns;
-                       a DISTINCT, min or max that reads one side of a join is an EXISTS on that side)
+                       a DISTINCT, min or max that reads one side of a join is an EXISTS on that side;
+                       under ORDER BY plain keys LIMIT k the region's input is sorted by the keys first, and
+                       the region stops at the k-th row that passes in that order)
 ```
 
 **Why this order.** 1 and 2 decide *how many distinct inputs exist*; 3 decides *which predicates
@@ -168,6 +170,23 @@ result feeds nothing but the LIMIT. Reversing any adjacent pair loses that shape
 SELECT list, AI calls included, for every row and then keeps k. Stage 0 keeps the k rows first and calls the
 LLM for those only (one SWAN 2.0 question: 745 calls -> 5). The answer is unchanged because the SELECT list
 is computed row by row. It is skipped when the sort reads an AI result.
+
+**Ordered LIMIT (stage 6).** For `SELECT ... WHERE ai_filter(...) ORDER BY <plain column> LIMIT k`, DuckDB asks the
+predicate about every row and a top-N keeps k of the rows that pass. The keys read no model answer, so stage 6 sorts
+the region's input by them and gives the region `LIMIT k + offset` in input order (EXPLAIN: `Limit Served: by row, in
+sort order` over an `Order By`). The region then asks about the rows in key order and stops at the last one the top-N
+needs: 400 rows at a 50 % pass rate under `LIMIT 5` take 10 calls on one slot and 20 on twenty, where the plan as
+written makes 400. The top-N stays in the plan: it skips the OFFSET and returns the rows in the order asked for. The
+answer is the plan as written's, because a region that serves a LIMIT by row hands on the first k passers of its input
+(§4, *Which rows*); and the sort lists the input's other columns after the keys, so that rows which tie on the keys
+are asked about in the same order on every run. A filter's plain conjuncts go below the sort, and a single predicate
+that is more than a call (`NOT ai_filter(x)`, `ai_classify(x, ...) = 'red'`) is evaluated whole by the region, as
+under a plain LIMIT. Left as planned: a key that reads a model answer (`ORDER BY ai_score(...)`: every row has to be
+scored) or draws a value; a top-N over anything but the filter of a region's result (a DISTINCT, an aggregate, a
+window or a factor graph in between, a predicate DuckDB evaluates itself); several predicates in a region above a join
+(by row, where the LIMIT cannot be met, they made more calls than the plan as written); `ai_leaf_lookahead = 0`, which
+keeps the waves, and `ai_limit = false`. `test/sql/limit/ordered_limit.test` compares every shape with the first k
+rows of the full answer and pins the calls on one slot.
 
 **Every spelling of a predicate is the same leaf.** Because a leaf is *any* boolean expression around
 one AI call, a predicate written as `lower(ai_complete(x)) IN ('yes', 'true')` is lifted, folded,
@@ -439,6 +458,8 @@ waited until max(k, `ai_concurrency`) such rows had piled up, while the first pr
 `rare AND common LIMIT 50` (one row in ten, four in five) made 1,200 calls where going through the rows in order
 makes 663, on one slot as on twenty. By row, a free slot goes to the earliest waiting row whichever predicate it
 needs, so on one slot the region makes exactly the calls of a row-by-row evaluation in the order the model finds.
+A call's place in that queue is the earliest row waiting on it: a call that an earlier row comes to wait on, after
+a later row has asked for it, moves up to the earlier row's place.
 
 *Which rows.* The region stops when the decided prefix of its input holds k passers, and hands on those: the first
 k rows that pass in input order. These are the rows one slot returns and the rows DuckDB's LIMIT takes from the plan

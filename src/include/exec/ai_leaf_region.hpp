@@ -58,6 +58,10 @@ public:
 	bool under_limit = false;
 	//! The rows are a join's rows (LogicalAIRegion::above_join), see LimitByRow.
 	bool above_join = false;
+	//! The LIMIT is an ORDER BY ... LIMIT's and the input arrives sorted by its keys: only the first k passers in
+	//! input order answer it, so the LIMIT is served by row in every shape (LimitByRow), never in waves, which
+	//! stop at whichever k passers they find first.
+	bool limit_in_order = false;
 
 	//! Fold a child chunk in slices of ai_leaf_slice_rows rows (default 20): each slice is deduped, its new
 	//! reps get texts + predictions (one batched embed per leaf), and each new row picks its first leaf.
@@ -145,6 +149,7 @@ private:
 		bool async_inflight = false; //! submitted to the async dispatcher and not yet landed
 		double expect = 0.0;     //! LIMIT by row: the passers expected of the rows that waited when it was submitted
 		uint32_t first_row = 0;  //! LIMIT by row: the earliest of those rows
+		uint32_t queue_row = 0;  //! row order: the row its latest row_queue entry names (the earliest, by row)
 		bool late_spent = false; //! LIMIT by row: it has counted as a passer for as long as a slow call may
 		uint32_t redecided = 0;  //! the DispatchBounded call that last re-decided its waiters
 		uint32_t kept = 0;       //! row order: the DispatchBounded call that last kept it in its pending list

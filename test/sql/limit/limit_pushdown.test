@@ -48,7 +48,7 @@ SELECT count(*) FROM (SELECT d FROM docs WHERE ai_filter('is '||d||' fine?') LIM
 statement ok
 SET ai_limit = true;
 
-# ORDER BY ... LIMIT is NOT limit-pushed (top-K needs every row scored): full count preserved
+# ORDER BY <plain key> ... LIMIT: served in key order (ordered_limit.test), and the count is the LIMIT's
 query I
 SELECT count(*) FROM (
   SELECT d FROM docs WHERE ai_filter('is '||d||' fine?') ORDER BY d LIMIT 5);

@@ -1,6 +1,7 @@
 #include "optimizer/ai_region_rewrite.hpp"
 #include "optimizer/semi_join_reducer.hpp"
 #include "optimizer/ai_positional_maps.hpp"
+#include "optimizer/ai_limit_pushdown.hpp" // AIOrderedLimitFilter
 #include <unordered_set>
 #include "duckdb/planner/operator/logical_order.hpp"
 
@@ -422,7 +423,8 @@ static void SplitPlainConjunctsBelow(LogicalOperator &filter) {
 
 // A plain constant `LIMIT k` with offset 0 -> returns k; -1 otherwise. An ORDER BY ... LIMIT is a TOP_N (not
 // a LOGICAL_LIMIT) and an ORDER_BY between the limit and the node breaks the projection-only descent, so this
-// naturally never fires for ordered limits -- exactly the "ignore ORDER BY ... LIMIT" rule we want.
+// never fires for ordered limits: any k passers answer a plain LIMIT, an ordered one wants the first k in key
+// order, and AILimitPushdown::TryOrderedLimit serves it where it can.
 static int64_t GetConstantLimit(const LogicalOperator &op) {
 	if (op.type != LogicalOperatorType::LOGICAL_LIMIT) {
 		return -1;
@@ -447,9 +449,17 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 	} else if (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
 		children_limit = limit_k;
 	}
+	if (op->type == LogicalOperatorType::LOGICAL_TOP_N && AIBoolSetting(optimizer.context, "ai_limit", true)) {
+		vector<unique_ptr<Expression>> keys;
+		if (auto filter = AIOrderedLimitFilter(*op, keys)) {
+			ordered_limit_filters.insert(filter.get());
+		}
+	}
 	for (auto &child : op->children) {
 		Rewrite(child, children_limit);
 	}
+	// taken out of the set here, so that the address can never match another operator later in the pass
+	const bool under_ordered_limit = ordered_limit_filters.erase(op.get()) > 0;
 	// A Filter or Projection whose single child is a join cluster: hoist every AI scalar call it contains --
 	// top-level (ai_function_with_embed in a Filter; ai_classify/ai_score/ai_complete in a Projection) OR
 	// nested inside a predicate (the ai_classify(x) inside `ai_classify(x)='a'`) -- into LogicalAIRegion ops
@@ -487,6 +497,12 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 		}
 		if (SubtreeHasDynamicFilterScan(*op->children[0])) {
 			return; // a runtime join filter will prune this input at execution; folding it eagerly wastes calls
+		}
+		if (is_filter && under_ordered_limit) {
+			// under ORDER BY <plain keys> LIMIT k the rows are worth sorting before they are asked about, which
+			// takes a region for the AI predicates (AILimitPushdown::TryOrderedLimit); the plain conjuncts go into
+			// a filter of their own below it, as above a join, so that rule (a) no longer keeps the filter native
+			SplitPlainConjunctsBelow(*op);
 		}
 		if (is_filter) {
 			for (auto &expr : op->expressions) {

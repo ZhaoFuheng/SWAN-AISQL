@@ -48,7 +48,9 @@ InsertionOrderPreservingMap<string> PhysicalAIRegion::ParamsToString() const {
 			result["Distinct On"] = cols;
 		}
 		auto &fn = eval_call->Cast<BoundFunctionExpression>();
-		if (AIDedupIsFilterNode(fn) && AILeafRegionState::ServesLimitByRow(fn, above_join)) {
+		if (AIDedupIsFilterNode(fn) && limit_in_order) {
+			result["Limit Served"] = "by row, in sort order";
+		} else if (AIDedupIsFilterNode(fn) && AILeafRegionState::ServesLimitByRow(fn, above_join)) {
 			result["Limit Served"] = "by row";
 		}
 	} else if (under_limit) {
@@ -127,6 +129,7 @@ public:
 			stream.leaf = make_uniq<AILeafRegionState>(context, fn, child_types, op.limit, op.limit_distinct_cols);
 			stream.leaf->under_limit = op.under_limit;
 			stream.leaf->above_join = op.above_join;
+			stream.leaf->limit_in_order = op.limit_in_order;
 		} else {
 			stream.map = make_uniq<AISQLMapChunk>(context, child_types, AIDedupKeyCols(fn));
 		}

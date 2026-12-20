@@ -53,6 +53,8 @@ public:
 	bool under_limit = false;
 	//! The region's rows are a join's rows (see LogicalAIRegion::above_join).
 	bool above_join = false;
+	//! The LIMIT wants the first k passers of the sorted input (see LogicalAIRegion::limit_in_order).
+	bool limit_in_order = false;
 
 public:
 	string GetName() const override {

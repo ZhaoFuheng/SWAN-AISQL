@@ -23,7 +23,12 @@
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
+#include "ai_client.hpp" // AIConfig
+#include "optimizer/ai_topn_pushdown.hpp"
+#include "optimizer/semi_join_reducer.hpp" // AIExpressionHasVolatileNonAI
 
 #include "duckdb/planner/expression_iterator.hpp"
 
@@ -448,9 +453,266 @@ bool AILimitPushdown::TryPushBelowCrossProduct(LogicalOperator &cross_op, int64_
 	return pushed;
 }
 
+//! Does the expression read only these columns (and constants)?
+static bool ReadsOnlyColumns(const Expression &expr, const vector<ColumnBinding> &columns) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &ref = expr.Cast<BoundColumnRefExpression>();
+		return ref.Depth() == 0 && std::find(columns.begin(), columns.end(), ref.Binding()) != columns.end();
+	}
+	bool ok = true;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (ok && !ReadsOnlyColumns(child, columns)) {
+			ok = false;
+		}
+	});
+	return ok;
+}
+
+//! A column whose values DuckDB's sort orders for certain: the scalar types. A nested or extension type is left
+//! out of the tie-break below (the sort would have to take it apart, and not every such type can be).
+static bool SortsPlainly(const LogicalType &type) {
+	if (type.IsNumeric() || type.IsTemporal()) {
+		return true;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
+	case LogicalTypeId::UUID:
+	case LogicalTypeId::ENUM:
+	case LogicalTypeId::INTERVAL:
+		return true;
+	default:
+		return false;
+	}
+}
+
+optional_ptr<LogicalOperator> AIOrderedLimitFilter(LogicalOperator &top_n_op, vector<unique_ptr<Expression>> &keys,
+                                                   vector<reference<LogicalProjection>> *projections) {
+	if (top_n_op.type != LogicalOperatorType::LOGICAL_TOP_N || top_n_op.children.size() != 1) {
+		return nullptr;
+	}
+	auto &top_n = top_n_op.Cast<LogicalTopN>();
+	// ai_leaf_lookahead = 0 keeps the waves, which stop at whichever k passers they find first
+	if (top_n.limit == 0 || AIConfig::Get().leaf_lookahead == 0) {
+		return nullptr;
+	}
+	const idx_t most = NumericCast<idx_t>(NumericLimits<int64_t>::Maximum());
+	if (top_n.limit > most || top_n.offset > most - top_n.limit) {
+		return nullptr;
+	}
+	keys.clear();
+	for (auto &order : top_n.orders) {
+		keys.push_back(order.expression->Copy());
+	}
+	reference<LogicalOperator> cur = *top_n.children[0];
+	while (cur.get().type == LogicalOperatorType::LOGICAL_PROJECTION && cur.get().children.size() == 1) {
+		auto &projection = cur.get().Cast<LogicalProjection>();
+		for (auto &key : keys) {
+			if (!AISubstituteProjection(key, projection)) {
+				return nullptr;
+			}
+		}
+		if (projections) {
+			projections->push_back(projection);
+		}
+		cur = *cur.get().children[0];
+	}
+	if (cur.get().type != LogicalOperatorType::LOGICAL_FILTER || cur.get().children.size() != 1) {
+		return nullptr;
+	}
+	// every key is a plain, repeatable expression over the rows the predicate is asked about: the input of the
+	// filter, or of the region below it, whose own column is a model answer. A key that calls an AI function
+	// itself is none (an embedding too: sorted first, it would be computed for the rows the predicate rejects)
+	auto &input = *cur.get().children[0];
+	const auto *region = LogicalAIRegion::TryCast(input);
+	const auto columns =
+	    region && region->children.size() == 1 ? region->children[0]->GetColumnBindings() : input.GetColumnBindings();
+	for (auto &key : keys) {
+		if (key->IsVolatile() || AIExpressionHasAICall(*key) || !ReadsOnlyColumns(*key, columns)) {
+			return nullptr;
+		}
+	}
+	return &cur.get();
+}
+
+//! Does the expression read this column?
+static bool ReadsColumn(const Expression &expr, const ColumnBinding &column) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		return expr.Cast<BoundColumnRefExpression>().Binding() == column;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!found && ReadsColumn(child, column)) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+static void ReplaceColumn(unique_ptr<Expression> &expr, const ColumnBinding &column, const Expression &by) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		if (expr->Cast<BoundColumnRefExpression>().Binding() == column) {
+			expr = by.Copy();
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](unique_ptr<Expression> &child) { ReplaceColumn(child, column, by); });
+}
+
+// Without a LIMIT above, a filter's only predicate of ONE call that is more than the call (`NOT ai_filter(x)`,
+// `ai_classify(x, ..) = 'red'`, `COALESCE(ai_filter(x), true)`) is planned as the bare call in the region and the
+// rest of the predicate in the filter over it: the region cannot count passing rows, it does not know which pass.
+// Under a plain LIMIT the region pass builds a node of one leaf that evaluates the whole predicate
+// (AIRegionRewrite::HoistAICalls); this builds the same node afterwards, from the predicate with the call put
+// back in, for a region that is about to take an ordered LIMIT. Declined (the plan is untouched) when the node
+// cannot be built or the predicate draws a value (random()).
+unique_ptr<Expression> AILimitPushdown::WholePredicateNode(const Expression &predicate, const LogicalAIRegion &region) {
+	const ColumnBinding result(region.region_index, ProjectionIndex(0));
+	auto whole = predicate.Copy();
+	ReplaceColumn(whole, result, *region.expressions[0]);
+	if (AIExpressionHasVolatileNonAI(*whole)) {
+		return nullptr;
+	}
+	AIMixedLeaf leaf;
+	if (AIDetectMixedLeaf(*whole, leaf)) {
+		vector<AIMixedLeaf> leaves {leaf};
+		return AIBuildMixedNode(optimizer.context, *AIFilterTreeNode::Leaf(0), leaves);
+	}
+	if (AIIsMixedBoolean(*whole) && AICountMixedLeaves(*whole) > 0) {
+		vector<AIMixedLeaf> leaves;
+		const auto tree = AIBuildMixedTree(*whole, leaves);
+		return AIBuildMixedNode(optimizer.context, *tree, leaves);
+	}
+	return nullptr;
+}
+
+// ORDER BY <plain keys> LIMIT k over a filter whose predicate a region evaluates:
+//
+//   TOP_N(keys, k, offset)              TOP_N(keys, k, offset)       unchanged: orders the k + offset rows it gets
+//     PROJECTION*                         PROJECTION*
+//       FILTER(#result)          =>         FILTER(#result)
+//         REGION[call]                        REGION[node, LIMIT k + offset, in order]
+//           input                               ORDER BY keys, the input's other columns
+//                                                 input
+//
+// As DuckDB plans it the region asks about every row and the top-N keeps k of those that pass. The keys read no
+// model answer, so the rows can be put in key order BEFORE they are asked about: the k + offset passers the top-N
+// would keep are then the first k + offset passers of the sorted input, and a region that serves a LIMIT by row
+// returns exactly those (the decided prefix, AILeafRegionState::AdvanceLimitFrontier), having asked about the
+// rows before the last of them and no others. The top-N stays where it is: it skips the offset and hands the rows
+// on in the order asked for.
+//
+// Unlike a plain LIMIT, which any k passers answer, this one has a single answer, so the region is told
+// (limit_in_order) and serves it by row in every shape; with ai_leaf_lookahead = 0, which keeps the waves, the plan
+// is left as it was. The sort lists the input's other columns after the keys, so that rows which tie on the keys
+// arrive in one order however the scan's threads delivered them, and two runs ask about the same rows.
+//
+// The filter's predicate is the region's result column, or one expression around it (see WholePredicateNode);
+// in the second form the region's column changes from the call's answer to the predicate's, so nothing but the
+// filter may read it.
+//
+// Left alone: a key that reads a model answer or a volatile expression (every row has to be scored, or sorted
+// once); a top-N over anything but the filter of a region's result, through projections (a join, a DISTINCT, an
+// aggregate, a factor graph or a predicate DuckDB evaluates itself in between); a node of several predicates
+// above a join (see below).
+bool AILimitPushdown::TryOrderedLimit(LogicalOperator &top_n_op) {
+	vector<unique_ptr<Expression>> keys;
+	vector<reference<LogicalProjection>> projections;
+	auto filter_op = AIOrderedLimitFilter(top_n_op, keys, &projections);
+	if (!filter_op || filter_op->expressions.size() != 1) {
+		return false;
+	}
+	auto &top_n = top_n_op.Cast<LogicalTopN>();
+	const int64_t k = NumericCast<int64_t>(top_n.limit + top_n.offset);
+	auto &filter = filter_op->Cast<LogicalFilter>();
+	auto *region = LogicalAIRegion::TryCast(*filter.children[0]);
+	if (!region || region->children.size() != 1 || region->limit >= 0 || region->expressions.empty()) {
+		return false;
+	}
+	const ColumnBinding result(region->region_index, ProjectionIndex(0));
+	if (!ReadsColumn(*filter.expressions[0], result)) {
+		return false;
+	}
+	// Above a join a node of several predicates stays as planned. By row, a predicate whose answer serves many of
+	// the join's rows (one on a single table) is not always asked before the predicate of the pair, as it is when
+	// the region sees all its rows at once, and where the LIMIT cannot be met the row order then makes more calls
+	// than the plan as written (a pair predicate that never passes beside one on its left table: 120 calls for
+	// 94). One predicate above a join asks about a prefix of the same distinct inputs, never more.
+	if (region->above_join && IsAIFilterWithEmbed(*region->expressions[0]) &&
+	    AILeafCount(region->expressions[0]->Cast<BoundFunctionExpression>()) > 1) {
+		return false;
+	}
+	const auto columns = region->children[0]->GetColumnBindings();
+	unique_ptr<Expression> whole;
+	if (filter.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		// a predicate around the region's result: the region has to evaluate all of it, and its column then holds
+		// another value, which no operator above the filter may be reading
+		const auto emitted = filter.GetColumnBindings();
+		if (projections.empty() && std::find(emitted.begin(), emitted.end(), result) != emitted.end()) {
+			return false; // the column reaches the top-N's own readers
+		}
+		for (auto &projection : projections) {
+			for (auto &expr : projection.get().expressions) {
+				if (ReadsColumn(*expr, result)) {
+					return false;
+				}
+			}
+		}
+		whole = WholePredicateNode(*filter.expressions[0], *region);
+		if (!whole) {
+			return false;
+		}
+	}
+	if (whole) {
+		region->expressions[0] = std::move(whole);
+		filter.expressions[0] = make_uniq<BoundColumnRefExpression>(LogicalType::BOOLEAN, result);
+	}
+	// the filter now tests the region's result and nothing else, and the region's call is (or becomes) a node,
+	// the form that can stop early
+	if (!ApplyLimitToRegion(filter, k)) {
+		return false;
+	}
+	auto &input = region->children[0];
+	input->ResolveOperatorTypes();
+	vector<BoundOrderByNode> orders;
+	for (idx_t i = 0; i < keys.size(); i++) {
+		orders.emplace_back(top_n.orders[i].type, top_n.orders[i].null_order, std::move(keys[i]));
+	}
+	const idx_t key_count = orders.size();
+	for (idx_t c = 0; c < columns.size() && c < input->types.size(); c++) {
+		bool is_key = false;
+		for (idx_t i = 0; i < key_count && !is_key; i++) {
+			auto &key = *orders[i].expression;
+			is_key = key.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			         key.Cast<BoundColumnRefExpression>().Binding() == columns[c];
+		}
+		if (!is_key && SortsPlainly(input->types[c])) {
+			orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+			                    make_uniq<BoundColumnRefExpression>(input->types[c], columns[c]));
+		}
+	}
+	auto order = make_uniq<LogicalOrder>(std::move(orders));
+	if (input->has_estimated_cardinality) {
+		order->SetEstimatedCardinality(input->estimated_cardinality);
+	}
+	order->children.push_back(std::move(input));
+	order->ResolveOperatorTypes();
+	region->children[0] = std::move(order);
+	region->limit_in_order = true;
+	region->ResolveOperatorTypes(); // its column may hold another type now, and its input is a new operator
+	filter.ResolveOperatorTypes();
+	return true;
+}
+
 void AILimitPushdown::Visit(unique_ptr<LogicalOperator> &op) {
 	for (auto &child : op->children) {
 		Visit(child);
+	}
+	if (op->type == LogicalOperatorType::LOGICAL_TOP_N) {
+		TryOrderedLimit(*op);
+		return;
 	}
 	if (op->type != LogicalOperatorType::LOGICAL_LIMIT || op->children.size() != 1) {
 		return;
