@@ -188,6 +188,14 @@ window or a factor graph in between, a predicate DuckDB evaluates itself); sever
 keeps the waves, and `ai_limit = false`. `test/sql/limit/ordered_limit.test` compares every shape with the first k
 rows of the full answer and pins the calls on one slot.
 
+Sorting first moves two things: the keys are computed for the rows the predicate rejects too, and what stands above
+the filter sees k rows where it saw every row that passes. So the plan is also left as it was where either can be
+told from outside. A key that can raise an error (`ORDER BY CAST(txt AS INTEGER)`), or a plain condition beside the
+predicate that can, would fail the query on a row it never had to read; `TRY_CAST` keeps both served. A SELECT-list
+expression that draws a value (`nextval`, `random()`) would draw fewer, and hand other ones to the rows returned.
+What remains is what a plain LIMIT does as well: an expression is spared the rows the early stop never reaches, so a
+SELECT-list cast that would fail on a passing row far down the order is not computed for it.
+
 **Every spelling of a predicate is the same leaf.** Because a leaf is *any* boolean expression around
 one AI call, a predicate written as `lower(ai_complete(x)) IN ('yes', 'true')` is lifted, folded,
 factorised and pushed exactly like a bare `ai_filter(p)`; the wrapper travels with the leaf and is

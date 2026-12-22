@@ -508,6 +508,14 @@ optional_ptr<LogicalOperator> AIOrderedLimitFilter(LogicalOperator &top_n_op, ve
 	reference<LogicalOperator> cur = *top_n.children[0];
 	while (cur.get().type == LogicalOperatorType::LOGICAL_PROJECTION && cur.get().children.size() == 1) {
 		auto &projection = cur.get().Cast<LogicalProjection>();
+		// a SELECT-list expression that draws a value (nextval, random()) is evaluated once for every row that
+		// passes, in the order the rows arrive: over a region that stops early, in another order, it would draw
+		// fewer values and hand other ones to the rows returned
+		for (auto &expr : projection.expressions) {
+			if (AIExpressionHasVolatileNonAI(*expr)) {
+				return nullptr;
+			}
+		}
 		for (auto &key : keys) {
 			if (!AISubstituteProjection(key, projection)) {
 				return nullptr;
@@ -523,13 +531,17 @@ optional_ptr<LogicalOperator> AIOrderedLimitFilter(LogicalOperator &top_n_op, ve
 	}
 	// every key is a plain, repeatable expression over the rows the predicate is asked about: the input of the
 	// filter, or of the region below it, whose own column is a model answer. A key that calls an AI function
-	// itself is none (an embedding too: sorted first, it would be computed for the rows the predicate rejects)
+	// itself is none (an embedding too: sorted first, it would be computed for the rows the predicate rejects).
+	// Nor is a key that can raise an error (CAST(txt AS INTEGER)): the plan as written computes it for the rows
+	// that pass, the sort below would compute it for the rows the predicate rejects too, and a query that returns
+	// rows would fail on a value it never had to read
 	auto &input = *cur.get().children[0];
 	const auto *region = LogicalAIRegion::TryCast(input);
 	const auto columns =
 	    region && region->children.size() == 1 ? region->children[0]->GetColumnBindings() : input.GetColumnBindings();
 	for (auto &key : keys) {
-		if (key->IsVolatile() || AIExpressionHasAICall(*key) || !ReadsOnlyColumns(*key, columns)) {
+		if (key->IsVolatile() || AIExpressionHasAICall(*key) || AIExpressionCanThrowNonAI(*key, true) ||
+		    !ReadsOnlyColumns(*key, columns)) {
 			return nullptr;
 		}
 	}
@@ -614,9 +626,11 @@ unique_ptr<Expression> AILimitPushdown::WholePredicateNode(const Expression &pre
 // filter may read it.
 //
 // Left alone: a key that reads a model answer or a volatile expression (every row has to be scored, or sorted
-// once); a top-N over anything but the filter of a region's result, through projections (a join, a DISTINCT, an
-// aggregate, a factor graph or a predicate DuckDB evaluates itself in between); a node of several predicates
-// above a join (see below).
+// once); a key that can raise an error, and a SELECT-list expression that draws a value (AIOrderedLimitFilter:
+// the sort would evaluate the first on rows the predicate rejects, the early stop would evaluate the second on
+// fewer rows); a top-N over anything but the filter of a region's result, through projections (a join, a
+// DISTINCT, an aggregate, a factor graph or a predicate DuckDB evaluates itself in between); a node of several
+// predicates above a join (see below).
 bool AILimitPushdown::TryOrderedLimit(LogicalOperator &top_n_op) {
 	vector<unique_ptr<Expression>> keys;
 	vector<reference<LogicalProjection>> projections;

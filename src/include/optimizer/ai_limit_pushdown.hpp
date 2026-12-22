@@ -25,8 +25,8 @@ class LogicalProjection;
 //! The filter an `ORDER BY keys LIMIT k` (a TOP_N) keeps the first rows of: the operator below the top-N through
 //! row-preserving projections, when that is a FILTER. `keys` are then its sort keys, rewritten through those
 //! projections (collected in `projections`, top down) to read the filter's input. Null when
-//! AILimitPushdown::TryOrderedLimit has no use for the top-N: there is no such filter, a key reads a model answer
-//! or draws a value, or ai_leaf_lookahead = 0.
+//! AILimitPushdown::TryOrderedLimit has no use for the top-N: there is no such filter, a key reads a model answer,
+//! draws a value or can raise an error, one of the projections draws a value, or ai_leaf_lookahead = 0.
 optional_ptr<LogicalOperator> AIOrderedLimitFilter(LogicalOperator &top_n_op, vector<unique_ptr<Expression>> &keys,
                                                    vector<reference<LogicalProjection>> *projections = nullptr);
 

@@ -121,6 +121,281 @@ statement ok
 RESET ai_leaf_lookahead;
 
 # ---------------------------------------------------------------------------------------------------------
+# expressions that can fail, and expressions that draw a value: none is evaluated on a row the plan as
+# written spares it, and none draws another value
+# ---------------------------------------------------------------------------------------------------------
+# `s` is a number written as text, except on the rows the predicate `q` rejects: as written, the query never
+# reads those as numbers. `any` passes every row.
+statement ok
+CREATE TABLE tf AS SELECT i AS id, (i * 37) % 101 AS day, i % 5 AS g,
+       CASE WHEN i % 4 = 1 THEN 'bad ' || i ELSE ((i * 53) % 89)::VARCHAR END AS s,
+       CASE WHEN i % 4 = 1 THEN '[p=0] ' ELSE '[p=60] ' END || 'a number? ' || i AS q,
+       '[p=100] any? ' || i AS any_q
+FROM range(100) r(i);
+
+# the rows that pass, with their verdicts: none of them holds a text that is no number
+statement ok
+CREATE TABLE ref_f AS SELECT * FROM (SELECT *, ai_filter(q) AS ok FROM tf) WHERE ok;
+
+query II
+SELECT count(*) BETWEEN 30 AND 60, count(*) FILTER (WHERE s LIKE 'bad%') FROM ref_f;
+----
+true	0
+
+# a sort key that can fail (a cast that parses text). Sorted before the rows are asked about, it would be
+# computed for the rows the predicate rejects, and the query would fail on a text it never had to read: the
+# plan is left as it was, and the answer is the plan as written's
+query II
+EXPLAIN SELECT id FROM tf WHERE ai_filter(q) ORDER BY CAST(s AS INTEGER), id LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+query I nosort fallible_key
+SELECT id FROM ref_f ORDER BY CAST(s AS INTEGER), id LIMIT 3;
+----
+
+query I nosort fallible_key
+SELECT id FROM tf WHERE ai_filter(q) ORDER BY CAST(s AS INTEGER), id LIMIT 3;
+----
+
+reset label fallible_key
+
+# the same key named in the SELECT list, as the second key, under an OFFSET
+query II
+EXPLAIN SELECT id, CAST(s AS INTEGER) AS c FROM tf WHERE ai_filter(q) ORDER BY g, c DESC, id LIMIT 4 OFFSET 1;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+query II nosort fallible_alias
+SELECT id, CAST(s AS INTEGER) AS c FROM ref_f ORDER BY g, c DESC, id LIMIT 4 OFFSET 1;
+----
+
+query II nosort fallible_alias
+SELECT id, CAST(s AS INTEGER) AS c FROM tf WHERE ai_filter(q) ORDER BY g, c DESC, id LIMIT 4 OFFSET 1;
+----
+
+reset label fallible_alias
+
+# a key that cannot fail is served: TRY_CAST answers NULL for the text that is no number
+query II
+EXPLAIN SELECT id FROM tf WHERE ai_filter(q) ORDER BY TRY_CAST(s AS INTEGER), id LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 3.*Limit Served: by row, in sort order.*Order By.*
+
+statement ok
+SELECT ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort try_key
+SELECT id FROM ref_f ORDER BY TRY_CAST(s AS INTEGER), id LIMIT 3;
+----
+
+query I nosort try_key
+SELECT id FROM tf WHERE ai_filter(q) ORDER BY TRY_CAST(s AS INTEGER), id LIMIT 3;
+----
+
+reset label try_key
+
+query I
+SELECT sum(llm_calls) < 60 FROM ai_usage();
+----
+true
+
+# a plain condition beside the predicate that can fail: moved below the sort it would be tested on the rows the
+# predicate rejects. The filter stays as written, and so does the plan
+query II
+EXPLAIN SELECT id FROM tf WHERE ai_filter(q) AND CAST(s AS INTEGER) > 20 ORDER BY day LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+query I nosort fallible_conjunct
+SELECT id FROM ref_f WHERE CAST(s AS INTEGER) > 20 ORDER BY day LIMIT 3;
+----
+
+query I nosort fallible_conjunct
+SELECT id FROM tf WHERE ai_filter(q) AND CAST(s AS INTEGER) > 20 ORDER BY day LIMIT 3;
+----
+
+reset label fallible_conjunct
+
+# one that cannot fail goes below the sort, and the LIMIT is served
+query II
+EXPLAIN SELECT id FROM tf WHERE ai_filter(q) AND TRY_CAST(s AS INTEGER) > 20 ORDER BY day LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 3.*Limit Served: by row, in sort order.*Order By.*Filter.*
+
+query I nosort try_conjunct
+SELECT id FROM ref_f WHERE CAST(s AS INTEGER) > 20 ORDER BY day LIMIT 3;
+----
+
+query I nosort try_conjunct
+SELECT id FROM tf WHERE ai_filter(q) AND TRY_CAST(s AS INTEGER) > 20 ORDER BY day LIMIT 3;
+----
+
+reset label try_conjunct
+
+# a key that divides. By a column, a zero there fails the query (an integer division by zero is an error), and
+# the rows with a zero are the ones this predicate rejects: left as planned. By a constant other than 0 and -1
+# no row can fail, and the LIMIT is served
+statement ok
+CREATE TABLE ref_div AS SELECT * FROM
+    (SELECT *, ai_filter(CASE WHEN g = 0 THEN '[p=0] ' ELSE '[p=60] ' END || 'divides? ' || id) AS ok FROM tf)
+WHERE ok;
+
+query II
+SELECT count(*) BETWEEN 30 AND 65, count(*) FILTER (WHERE g = 0) FROM ref_div;
+----
+true	0
+
+query II
+EXPLAIN SELECT id FROM tf WHERE ai_filter(CASE WHEN g = 0 THEN '[p=0] ' ELSE '[p=60] ' END || 'divides? ' || id)
+ORDER BY day % g, id LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+query I nosort by_column
+SELECT id FROM ref_div ORDER BY day % g, id LIMIT 3;
+----
+
+query I nosort by_column
+SELECT id FROM tf WHERE ai_filter(CASE WHEN g = 0 THEN '[p=0] ' ELSE '[p=60] ' END || 'divides? ' || id)
+ORDER BY day % g, id LIMIT 3;
+----
+
+reset label by_column
+
+query II
+EXPLAIN SELECT id FROM tf WHERE ai_filter(CASE WHEN g = 0 THEN '[p=0] ' ELSE '[p=60] ' END || 'divides? ' || id)
+ORDER BY day % -1, id LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+query II
+EXPLAIN SELECT id FROM tf WHERE ai_filter(CASE WHEN g = 0 THEN '[p=0] ' ELSE '[p=60] ' END || 'divides? ' || id)
+ORDER BY day % 7, day // 3, id LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 3.*Limit Served: by row, in sort order.*Order By.*
+
+query I nosort by_constant
+SELECT id FROM ref_div ORDER BY day % 7, day // 3, id LIMIT 3;
+----
+
+query I nosort by_constant
+SELECT id FROM tf WHERE ai_filter(CASE WHEN g = 0 THEN '[p=0] ' ELSE '[p=60] ' END || 'divides? ' || id)
+ORDER BY day % 7, day // 3, id LIMIT 3;
+----
+
+reset label by_constant
+
+# a SELECT-list expression that draws a value: as written every row that passes draws one, in the order the rows
+# arrive, and the top-N keeps k of them. A region that stops early would let k rows draw, and the rows returned
+# would carry other values: the plan is left as it was
+statement ok
+CREATE SEQUENCE seq_written;
+
+statement ok
+CREATE SEQUENCE seq_default;
+
+statement ok
+CREATE SEQUENCE seq_wrapped;
+
+query II
+EXPLAIN SELECT id, nextval('seq_default') AS n FROM tf WHERE ai_filter(q) ORDER BY day LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+statement ok
+SET ai_limit = false;
+
+query II nosort drawn
+SELECT id, nextval('seq_written') AS n FROM tf WHERE ai_filter(q) ORDER BY day LIMIT 3;
+----
+
+statement ok
+RESET ai_limit;
+
+query II nosort drawn
+SELECT id, nextval('seq_default') AS n FROM tf WHERE ai_filter(q) ORDER BY day LIMIT 3;
+----
+
+# a predicate that is more than the call, the form the region would evaluate whole
+query II nosort drawn
+SELECT id, nextval('seq_wrapped') AS n FROM tf WHERE coalesce(ai_filter(q), false) ORDER BY day LIMIT 3;
+----
+
+reset label drawn
+
+# every row that passes drew a value, in all three
+query III
+SELECT currval('seq_written') = (SELECT count(*) FROM ref_f), currval('seq_default') = (SELECT count(*) FROM ref_f),
+       currval('seq_wrapped') = (SELECT count(*) FROM ref_f);
+----
+true	true	true
+
+query II
+EXPLAIN SELECT id, random() AS r FROM tf WHERE ai_filter(q) ORDER BY day LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+# a condition that draws, beside the predicate: where it runs decides how often it draws
+query II
+EXPLAIN SELECT id FROM tf WHERE ai_filter(q) AND random() < 2 ORDER BY day LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+# a value drawn inside the predicate itself, in the prompt or in what stands around the call: no region asks such
+# a call, so none takes the LIMIT, and every row draws once, in the order the rows arrive
+statement ok
+CREATE SEQUENCE seq_prompt_written;
+
+statement ok
+CREATE SEQUENCE seq_prompt_default;
+
+query II
+EXPLAIN SELECT id FROM tf WHERE ai_filter(q || ' no ' || nextval('seq_prompt_default')::VARCHAR) ORDER BY day LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+query II
+EXPLAIN SELECT id FROM tf WHERE coalesce(ai_filter(q), random() < 2) ORDER BY day LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Limit Served.*
+
+statement ok
+SET ai_limit = false;
+
+query I nosort drawn_prompt
+SELECT id FROM tf WHERE ai_filter(q || ' no ' || nextval('seq_prompt_written')::VARCHAR) ORDER BY day LIMIT 3;
+----
+
+statement ok
+RESET ai_limit;
+
+query I nosort drawn_prompt
+SELECT id FROM tf WHERE ai_filter(q || ' no ' || nextval('seq_prompt_default')::VARCHAR) ORDER BY day LIMIT 3;
+----
+
+reset label drawn_prompt
+
+query II
+SELECT currval('seq_prompt_written'), currval('seq_prompt_default');
+----
+100	100
+
+# a model call in the SELECT list draws nothing: it is asked for the rows that are returned
+query II
+EXPLAIN SELECT id, ai_classify('[p=100] kind ' || s, ['u', 'w']) AS kind FROM tf WHERE ai_filter(q) ORDER BY day LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Ai Region.*Limit: 3.*Limit Served: by row, in sort order.*Order By.*
+
+# What an early stop may do is spare a row an expression altogether. The SELECT list is computed for the rows
+# the region hands on, so a cast there that would fail on a passing row far down the order is never asked for
+# it, as under a plain LIMIT, which stops before such a row too: the row of the smallest `day` is returned
+query II
+SELECT id, CAST(s AS INTEGER) AS c FROM tf WHERE ai_filter(any_q) ORDER BY length(s), day LIMIT 1;
+----
+0	0
+
+# ---------------------------------------------------------------------------------------------------------
 # one slot: the rows of the plan as written, for the calls of the rows up to the last one the LIMIT needs
 # ---------------------------------------------------------------------------------------------------------
 statement ok

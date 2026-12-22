@@ -384,12 +384,15 @@ static bool HoldsCallInConjunction(const Expression &expr) {
 //! about a pair a free predicate rejects (the row-by-row plan would not ask either: DuckDB runs the cheap
 //! conjunct first). Only where a region is about to be built: a filter that holds no call a region folds (a
 //! speculative copy beside a plain predicate) keeps its shape. The filter keeps its positional map; the new one
-//! passes its input's columns on.
-static void SplitPlainConjunctsBelow(LogicalOperator &filter) {
+//! passes its input's columns on. With `unless_fallible` the filter also stays as written when a plain conjunct
+//! can raise an error (`CAST(txt AS INTEGER) > 3`): below, it would be evaluated for the rows the AI predicates
+//! reject, which the filter as written may never show it.
+static void SplitPlainConjunctsBelow(LogicalOperator &filter, bool unless_fallible = false) {
 	// Decide on the conjuncts as they are, an AND taken apart: a filter that keeps them all keeps its shape too.
 	bool has_plain = false;
 	bool has_ai = false;
 	bool has_draw = false;
+	bool has_fallible = false;
 	std::function<void(const Expression &)> scan = [&](const Expression &expr) {
 		if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 			ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { scan(child); });
@@ -398,12 +401,13 @@ static void SplitPlainConjunctsBelow(LogicalOperator &filter) {
 		} else if (!ContainsAnyAICall(expr)) {
 			has_plain = true;
 			has_draw = has_draw || expr.IsVolatile();
+			has_fallible = has_fallible || AIExpressionCanThrowNonAI(expr, true);
 		}
 	};
 	for (auto &expr : filter.expressions) {
 		scan(*expr);
 	}
-	if (!has_plain || !has_ai || has_draw) {
+	if (!has_plain || !has_ai || has_draw || (unless_fallible && has_fallible)) {
 		return; // has_draw: where a draw runs decides how often it draws, so the filter stays as written
 	}
 	LogicalFilter::SplitPredicates(filter.expressions);
@@ -501,8 +505,9 @@ void AIRegionRewrite::Rewrite(unique_ptr<LogicalOperator> &op, int64_t limit_k) 
 		if (is_filter && under_ordered_limit) {
 			// under ORDER BY <plain keys> LIMIT k the rows are worth sorting before they are asked about, which
 			// takes a region for the AI predicates (AILimitPushdown::TryOrderedLimit); the plain conjuncts go into
-			// a filter of their own below it, as above a join, so that rule (a) no longer keeps the filter native
-			SplitPlainConjunctsBelow(*op);
+			// a filter of their own below it, as above a join, so that rule (a) no longer keeps the filter native.
+			// Not one that can raise an error: the filter then stays as written, and so does the plan
+			SplitPlainConjunctsBelow(*op, true);
 		}
 		if (is_filter) {
 			for (auto &expr : op->expressions) {
