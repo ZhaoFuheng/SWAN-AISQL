@@ -754,10 +754,15 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 				} catch (...) {
 					return false;
 				}
+				if (v.IsNull()) {
+					// `answer NOT IN ('a', NULL)` is NULL, not true, for every answer but 'a': a leaf knows the
+					// members by their text and would keep those rows. DuckDB evaluates the comparison as written.
+					return false;
+				}
 				if (k) {
 					val += ",";
 				}
-				val += escape(v.IsNull() ? string() : StringValue::Get(v));
+				val += escape(StringValue::Get(v));
 			}
 		} else {
 			Value cst_val;
@@ -766,8 +771,10 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 			} catch (...) {
 				return false;
 			}
-			val =
-			    leaf.kind == 'S' ? cst_val.ToString() : escape(cst_val.IsNull() ? string() : StringValue::Get(cst_val));
+			if (cst_val.IsNull()) {
+				return false; // a comparison with NULL holds for no answer
+			}
+			val = leaf.kind == 'S' ? cst_val.ToString() : escape(StringValue::Get(cst_val));
 		}
 		metas[j] = string(1, leaf.kind) + ":" + (wrapped ? "wrap" : AIOpName(leaf.op)) + ":" + val;
 
@@ -788,6 +795,9 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 			// zero rows.
 			string cats, head, tail;
 			const bool struct_form = children[1]->GetReturnType().id() == LogicalTypeId::STRUCT;
+			if (cats_val.IsNull()) {
+				return false; // the scalar answers NULL for every row and asks nothing
+			}
 			if (struct_form) {
 				auto &child_types = StructType::GetChildTypes(children[1]->GetReturnType());
 				auto &descriptions = StructValue::GetChildren(cats_val);
@@ -806,11 +816,24 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 				head = "Categories (name: description):\n" + block + "\nInput:\n";
 				tail = "\n\nSelect exactly one category by its name.";
 			} else {
+				// The list is read as the scalar reads it (AIClassifyFunction): a NULL member is not a category,
+				// and a list that names none (empty, or NULL members only) asks the model nothing, the answer is
+				// NULL for every row. A leaf always asks, so no leaf is built over such a list and the caller
+				// leaves the plan as it is: `ai_classify(x, []) IS NULL` keeps every row, where a leaf asked about
+				// "Categories: " and kept the rows the model happened not to answer.
+				bool have_category = false;
 				for (auto &c : ListValue::GetChildren(cats_val)) {
-					if (!cats.empty()) {
+					if (c.IsNull()) {
+						continue;
+					}
+					if (have_category) {
 						cats += ", ";
 					}
 					cats += StringValue::Get(c);
+					have_category = true;
+				}
+				if (!have_category) {
+					return false;
 				}
 				head = "Categories: " + cats + "\n\nInput:\n";
 				tail = "\n\nRespond with exactly one of the listed categories, verbatim.";
