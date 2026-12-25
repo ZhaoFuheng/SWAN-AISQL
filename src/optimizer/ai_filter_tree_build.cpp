@@ -24,7 +24,7 @@
 
 namespace duckdb {
 
-// Format a score bound for the prompt/meta: integers without decimals, doubles with trailing zeros stripped.
+// Format a score bound for the prompt: integers without decimals, doubles with trailing zeros stripped.
 // Kept BYTE-IDENTICAL with AIFormatBound in ai_functions.cpp so the reorder bakes ai_score's exact prompt.
 static string AIFormatBound(double v, bool is_int) {
 	if (is_int) {
@@ -505,6 +505,65 @@ unique_ptr<Expression> AIDeserializeExpression(ClientContext &context, const str
 	return expr;
 }
 
+// A frame is a run of length-prefixed fields (`<bytes>:<text>`, so a field may hold any byte): the form, the two
+// sizes, then a label and a description per category.
+static void AIAppendFrameField(string &out, const string &field) {
+	out += std::to_string(field.size()) + ":" + field;
+}
+
+string AIEncodeClassifyFrame(const AIClassifyFrame &frame) {
+	string fields;
+	AIAppendFrameField(fields, frame.by_name ? "name" : "list");
+	AIAppendFrameField(fields, std::to_string(frame.head_size));
+	AIAppendFrameField(fields, std::to_string(frame.tail_size));
+	for (auto &option : frame.options) {
+		AIAppendFrameField(fields, option.first);
+		AIAppendFrameField(fields, option.second);
+	}
+	return Blob::ToBase64(string_t(fields));
+}
+
+static bool AIReadFrameNumber(const string &text, idx_t &out) {
+	if (text.empty() || text.size() > 18 || text.find_first_not_of("0123456789") != string::npos) {
+		return false;
+	}
+	out = 0;
+	for (const char digit : text) {
+		out = out * 10 + static_cast<idx_t>(digit - '0');
+	}
+	return true;
+}
+
+bool AIDecodeClassifyFrame(const string &base64, AIClassifyFrame &frame) {
+	string bytes;
+	try {
+		bytes = Blob::FromBase64(string_t(base64));
+	} catch (...) {
+		return false;
+	}
+	vector<string> fields;
+	for (idx_t at = 0; at < bytes.size();) {
+		const auto colon = bytes.find(':', at);
+		idx_t size = 0;
+		if (colon == string::npos || !AIReadFrameNumber(bytes.substr(at, colon - at), size) ||
+		    size > bytes.size() - colon - 1) {
+			return false;
+		}
+		fields.push_back(bytes.substr(colon + 1, size));
+		at = colon + 1 + size;
+	}
+	if (fields.size() < 3 || (fields.size() - 3) % 2 != 0 || (fields[0] != "name" && fields[0] != "list") ||
+	    !AIReadFrameNumber(fields[1], frame.head_size) || !AIReadFrameNumber(fields[2], frame.tail_size)) {
+		return false;
+	}
+	frame.by_name = fields[0] == "name";
+	frame.options.clear();
+	for (idx_t f = 3; f < fields.size(); f += 2) {
+		frame.options.emplace_back(fields[f], fields[f + 1]);
+	}
+	return true;
+}
+
 bool AIDetectMixedLeaf(const Expression &expr, AIMixedLeaf &out) {
 	if (AIIsFilterLeaf(expr)) {
 		out = AIMixedLeaf {'F', 0, &expr, nullptr, {}, nullptr};
@@ -688,6 +747,11 @@ unique_ptr<AIFilterTreeNode> AIBuildMixedTree(const Expression &expr, vector<AIM
 	return NormalizeSubtree(BuildMixedTreeRec(expr, leaves));
 }
 
+//! A double as the text that reads back to the same double (DuckDB's shortest such form).
+static string AIExactDouble(double value) {
+	return Value::DOUBLE(value).ToString();
+}
+
 bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &leaves,
                           vector<unique_ptr<Expression>> &call_prompts, vector<unique_ptr<Expression>> &feat_pred,
                           vector<unique_ptr<Expression>> &feat_input, string &meta_str) {
@@ -794,6 +858,7 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 			// description, the comparison against the label never held, and every such predicate kept
 			// zero rows.
 			string cats, head, tail;
+			AIClassifyFrame frame;
 			const bool struct_form = children[1]->GetReturnType().id() == LogicalTypeId::STRUCT;
 			if (cats_val.IsNull()) {
 				return false; // the scalar answers NULL for every row and asks nothing
@@ -812,7 +877,9 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 					}
 					block += "\n";
 					cats += (f ? ", " : "") + label;
+					frame.options.emplace_back(label, desc == label ? string() : desc);
 				}
+				frame.by_name = true;
 				head = "Categories (name: description):\n" + block + "\nInput:\n";
 				tail = "\n\nSelect exactly one category by its name.";
 			} else {
@@ -830,6 +897,7 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 						cats += ", ";
 					}
 					cats += StringValue::Get(c);
+					frame.options.emplace_back(StringValue::Get(c), string());
 					have_category = true;
 				}
 				if (!have_category) {
@@ -838,6 +906,12 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 				head = "Categories: " + cats + "\n\nInput:\n";
 				tail = "\n\nRespond with exactly one of the listed categories, verbatim.";
 			}
+			// The leaf sends the scalar's request: the same prompt, and for the typed backend the same list of
+			// options around the same input. It reads both from the frame, never back out of the prompt, where
+			// `['', 'b']` and `['b']`, or `['a, b']` and `['a', 'b']`, are one text.
+			frame.head_size = head.size();
+			frame.tail_size = tail.size();
+			metas[j].insert(1, "~" + AIEncodeClassifyFrame(frame));
 			vector<unique_ptr<Expression>> parts;
 			parts.push_back(make_uniq<BoundConstantExpression>(Value(head)));
 			parts.push_back(input->Copy());
@@ -858,7 +932,10 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 				} catch (...) {
 					return false;
 				}
-				crit = crit_val.IsNull() ? string() : StringValue::Get(crit_val);
+				if (crit_val.IsNull()) {
+					return false; // the scalar answers NULL for every row and asks nothing
+				}
+				crit = StringValue::Get(crit_val);
 			}
 			// Ranged ai_score(input, criteria, lo, hi): bake the range into the prompt + carry lo,hi,type in
 			// the meta (@lo,hi,i|d) so the node clamps/rounds identically before comparing. Matches the scalar.
@@ -879,7 +956,9 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 			if (has_range) {
 				prefix = "Provide a score from " + AIFormatBound(lo, is_int) + " to " + AIFormatBound(hi, is_int) +
 				         (is_int ? " as an integer." : ".") + "\n\nScoring criteria: " + crit + "\n\nInput:\n";
-			} else if (!crit.empty()) {
+			} else if (key_start >= 2) {
+				// the scalar frames its input whenever the call names criteria, an empty text included
+				// (AIScoreUserPrompt): without the frame the leaf asked about the bare input, another question
 				prefix = "Scoring criteria: " + crit + "\n\nInput:\n";
 			}
 			if (prefix.empty()) {
@@ -891,8 +970,12 @@ bool AIBuildMixedLeafArgs(ClientContext &context, const vector<AIMixedLeaf> &lea
 				call_prompts[j] = GuardNullInput(input->Copy(), BuildConcat(context, std::move(parts)));
 			}
 			if (has_range) {
-				metas[j] +=
-				    "@" + AIFormatBound(lo, is_int) + "," + AIFormatBound(hi, is_int) + "," + (is_int ? "i" : "d");
+				// The leaf clamps to the scalar's own bounds, so they travel exact: the prompt names them with six
+				// decimals (0.12345678 reads "0.123457"), and a leaf clamping to that text placed a score above a
+				// bound the scalar never exceeds. The size of the criteria tells the leaf where the scored input
+				// starts, whatever the criteria hold.
+				metas[j] += "@" + AIExactDouble(lo) + "," + AIExactDouble(hi) + "," + (is_int ? "i" : "d") + "," +
+				            std::to_string(crit.size());
 			}
 			feat_pred[j] = make_uniq<BoundConstantExpression>(
 			    Value((wrapped ? "Does the score satisfy " + wrapper_text

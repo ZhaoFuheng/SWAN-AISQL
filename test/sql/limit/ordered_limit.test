@@ -1112,6 +1112,97 @@ statement ok
 RESET ai_concurrency;
 
 # ---------------------------------------------------------------------------------------------------------
+# the typed backend: the rows of the plan as written, for a filter, a classification and a score
+# ---------------------------------------------------------------------------------------------------------
+# On the typed backend a call is a question with its own parts (the options of a classification, the levels and
+# the criteria of a score). The node's leaf sends the parts the scalar sends, so the first k rows are those of
+# the scalar's answers: also over a label that is empty or holds ", ", and criteria of several lines.
+statement ok
+SET ai_typesafe = 'filter,classify,score';
+
+statement ok
+CREATE TABLE ref_typed AS SELECT *, ai_filter('[p=30] ok? ' || x) AS ok, ai_classify(x, ['', 'b, c', 'b']) AS c,
+       ai_classify(x, {'a: x': E'first:\n- kind', 'b': 'second kind'}) AS named,
+       ai_score(x, E'how good?\n\nInput:\n1: bad\n5: great', 1, 5) AS s
+FROM t;
+
+query III
+SELECT count(DISTINCT c), count(DISTINCT named), count(DISTINCT s) > 1 FROM ref_typed;
+----
+3	2	true
+
+foreach k 1 5 20
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_usage_reset(), ai_local_cache_clear();
+
+query I nosort typed_filter
+SELECT x FROM ref_typed WHERE ok ORDER BY day LIMIT {k};
+----
+
+query I nosort typed_filter
+SELECT x FROM t WHERE ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT {k};
+----
+
+reset label typed_filter
+
+query I nosort typed_classify
+SELECT x FROM ref_typed WHERE c = 'b, c' ORDER BY g, day DESC LIMIT {k};
+----
+
+query I nosort typed_classify
+SELECT x FROM t WHERE ai_classify(x, ['', 'b, c', 'b']) = 'b, c' ORDER BY g, day DESC LIMIT {k};
+----
+
+reset label typed_classify
+
+query I nosort typed_empty
+SELECT x FROM ref_typed WHERE c IN ('', 'b') AND ok ORDER BY day LIMIT {k} OFFSET 2;
+----
+
+query I nosort typed_empty
+SELECT x FROM t WHERE ai_classify(x, ['', 'b, c', 'b']) IN ('', 'b') AND ai_filter('[p=30] ok? ' || x) ORDER BY day LIMIT {k} OFFSET 2;
+----
+
+reset label typed_empty
+
+query I nosort typed_named
+SELECT x FROM ref_typed WHERE named = 'a: x' ORDER BY day DESC LIMIT {k};
+----
+
+query I nosort typed_named
+SELECT x FROM t WHERE ai_classify(x, {'a: x': E'first:\n- kind', 'b': 'second kind'}) = 'a: x' ORDER BY day DESC LIMIT {k};
+----
+
+reset label typed_named
+
+query I nosort typed_score
+SELECT x FROM ref_typed WHERE s >= 3 ORDER BY day LIMIT {k};
+----
+
+query I nosort typed_score
+SELECT x FROM t WHERE ai_score(x, E'how good?\n\nInput:\n1: bad\n5: great', 1, 5) >= 3 ORDER BY day LIMIT {k};
+----
+
+reset label typed_score
+
+query I nosort typed_three
+SELECT x FROM ref_typed WHERE (s < 4 OR c = '') AND NOT ok ORDER BY g DESC, day LIMIT {k};
+----
+
+query I nosort typed_three
+SELECT x FROM t WHERE (ai_score(x, E'how good?\n\nInput:\n1: bad\n5: great', 1, 5) < 4 OR ai_classify(x, ['', 'b, c', 'b']) = '')
+  AND NOT ai_filter('[p=30] ok? ' || x) ORDER BY g DESC, day LIMIT {k};
+----
+
+reset label typed_three
+
+endloop
+
+statement ok
+RESET ai_typesafe;
+
+# ---------------------------------------------------------------------------------------------------------
 # a table of many row groups, read and sorted by several threads: the first passers in key order, however far
 # apart they lie. Every other row shares one prompt, so the table costs five calls.
 # ---------------------------------------------------------------------------------------------------------

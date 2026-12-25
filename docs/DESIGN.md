@@ -749,7 +749,9 @@ reliable.
 takes the rubric's levels, low to high, and answers the probability-weighted level, mapped back onto
 the function's scale). The function only annotates its request; the client decides the route per
 request, re-encodes the typed answer as the chat envelope, and keys the cache with a distinct
-marker, so parsers, the folded node and the selectivity model are untouched.
+marker, so parsers, the folded node and the selectivity model are untouched. A folded node carries a
+classification's categories, a score's exact range and the size of its criteria beside the baked prompt, so its
+leaf annotates the request as the scalar does and reads nothing back out of the prompt text.
 
 **Accounting rule:** report chat calls only (embeddings are latency, not the metric under study),
 count true requests for any system being compared, and keep caches query-scoped so one query's

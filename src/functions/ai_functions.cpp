@@ -955,8 +955,14 @@ struct AIScoreBindData : public AIKeyBindData {
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		auto &o = other_p.Cast<AIScoreBindData>();
-		return key_start == o.key_start && key_count == o.key_count && has_range == o.has_range && lo == o.lo &&
-		       hi == o.hi && is_int == o.is_int;
+		// A bound that is NaN is the same bound in a copy of the call (NaN == NaN is false): a call that did not
+		// equal itself was not found inside the expression around it, and a node over `ai_score(x, c, 'nan', 5)
+		// IS NULL` stopped the query with an internal error.
+		auto same = [](double a, double b) {
+			return a == b || (std::isnan(a) && std::isnan(b));
+		};
+		return key_start == o.key_start && key_count == o.key_count && has_range == o.has_range && same(lo, o.lo) &&
+		       same(hi, o.hi) && is_int == o.is_int;
 	}
 };
 
@@ -1753,6 +1759,40 @@ static vector<shared_ptr<Expression>> AILeafWrappers(ClientContext &context, con
 	return out;
 }
 
+//! On the typed backend an ai_filter question quotes the fixed part of its prompt, when the prompt has one; the
+//! scalar decides that where it is bound (AIBindPredText). A node decides it the same way, from the same
+//! expression, for each of its ai_filter leaves, and marks a leaf whose prompt has no fixed part (a prompt held
+//! whole in a column, a prompt a function computes) by the token `F-`. The node's feature text for such a leaf is
+//! its whole prompt, and the leaf quoted that: another question than the scalar's, so a node did not find the
+//! scalar's answers and the typed model was asked differently. Every builder of a node passes through here.
+static string AIMarkPromptsWithoutFixedPart(ClientContext &context, const vector<unique_ptr<Expression>> &arguments,
+                                            idx_t leaf_count, const string &meta) {
+	vector<string> tokens = AIMetaTokens(meta);
+	tokens.resize(leaf_count, "F");
+	bool any = false;
+	for (idx_t l = 0; l < leaf_count && 1 + l < arguments.size(); l++) {
+		string &tok = tokens[l];
+		if (tok.empty()) {
+			tok = "F";
+		}
+		if (tok[0] != 'F' || (tok.size() > 1 && tok[1] != ':') || !arguments[1 + l]) {
+			continue; // another function's leaf
+		}
+		if (AIBindPredText(context, *arguments[1 + l]).empty()) {
+			tok.insert(1, "-");
+			any = true;
+		}
+	}
+	if (!any) {
+		return meta;
+	}
+	string marked;
+	for (idx_t l = 0; l < tokens.size(); l++) {
+		marked += (l ? ";" : "") + tokens[l];
+	}
+	return marked;
+}
+
 static unique_ptr<FunctionData> AIFilterWithEmbedBindImpl(BindScalarFunctionInput &input, bool speculative) {
 	auto &arguments = input.GetArguments();
 	// DuckDB folds the constant arguments of a call only on the path it takes for a function with the default
@@ -1799,6 +1839,7 @@ static unique_ptr<FunctionData> AIFilterWithEmbedBindImpl(BindScalarFunctionInpu
 		throw BinderException("ai_function_with_embed: expected 1 tree + 3*" + std::to_string(leaf_count) +
 		                      " texts (+ optional meta_str), got " + std::to_string(arguments.size()) + " args");
 	}
+	meta = AIMarkPromptsWithoutFixedPart(input.GetClientContext(), arguments, leaf_count, meta);
 	// Speculative node: a row whose estimated P(pass) reaches the gate passes through unevaluated.
 	const double threshold = AI_SPECULATIVE_THRESHOLD;
 	shared_ptr<AIFilterTreeNode> tree = std::move(parsed);
@@ -2067,6 +2108,13 @@ struct AILeafMeta {
 	double lo = 0;
 	double hi = 1;
 	bool is_int = false;
+	idx_t criteria_size = 0; //! ranged ai_score: bytes of the criteria in the baked prompt
+	//! ai_filter (kind F) on the typed backend: the question quotes the fixed part of the prompt. False for a
+	//! prompt that has none (token `F-`, set where the node is bound).
+	bool quotes_fixed_part = true;
+	//! ai_classify (kind C): the categories and the place of the input, as the node carries them
+	bool has_frame = false;
+	AIClassifyFrame frame;
 	//! Wrapped leaf (op 'w'): the boolean expression over the answer (column 0 of `wrapper_type`), owned by
 	//! the node's bind data.
 	const Expression *wrapper = nullptr;
@@ -2108,8 +2156,19 @@ static vector<AILeafMeta> AIParseLeafMeta(const string &meta, idx_t n, const vec
 		const size_t c1 = tok.find(':');
 		const size_t c2 = (c1 == string::npos) ? string::npos : tok.find(':', c1 + 1);
 		out[leaf].kind = tok[0];
+		if (tok[0] == 'F' && tok.size() > 1 && tok[1] == '-') {
+			out[leaf].quotes_fixed_part = false; // `F-`: AIMarkPromptsWithoutFixedPart
+		}
 		if (c1 == string::npos || c2 == string::npos) {
 			continue;
+		}
+		if (out[leaf].kind == 'C' && c1 > 1) {
+			// `C~<frame>:<op>:<value>`: the categories ride in the kind field (AIBuildMixedLeafArgs)
+			if (tok[1] != '~' || !AIDecodeClassifyFrame(tok.substr(2, c1 - 2), out[leaf].frame)) {
+				throw InternalException("ai_function_with_embed: leaf " + std::to_string(leaf) +
+				                        " carries no readable category frame");
+			}
+			out[leaf].has_frame = true;
 		}
 		const string op = tok.substr(c1 + 1, c2 - c1 - 1);
 		const string raw = tok.substr(c2 + 1);
@@ -2124,8 +2183,9 @@ static vector<AILeafMeta> AIParseLeafMeta(const string &meta, idx_t n, const vec
 		                              : 'e';
 		string body = raw;
 		if (out[leaf].kind == 'S') {
-			// Numeric: never escaped. Ranged ai_score encodes "<cmpval|b64>@lo,hi,i|d" whatever the operator;
-			// split off the range for clamp/round.
+			// Numeric: never escaped. Ranged ai_score encodes "<cmpval|b64>@lo,hi,i|d,<criteria bytes>" whatever
+			// the operator; split off the range for clamp/round. The bounds are the scalar's own doubles, written
+			// so that they read back exact.
 			const size_t at = raw.find('@');
 			if (at != string::npos) {
 				const string range = raw.substr(at + 1);
@@ -2137,6 +2197,11 @@ static vector<AILeafMeta> AIParseLeafMeta(const string &meta, idx_t n, const vec
 					out[leaf].hi = std::atof(range.substr(k1 + 1, k2 - k1 - 1).c_str());
 					out[leaf].is_int = range[k2 + 1] == 'i';
 					out[leaf].has_range = true;
+					const size_t k3 = range.find(',', k2 + 1);
+					if (k3 != string::npos) {
+						out[leaf].criteria_size =
+						    static_cast<idx_t>(std::strtoull(range.c_str() + k3 + 1, nullptr, 10));
+					}
 				}
 			}
 		}
@@ -2169,73 +2234,50 @@ static AIRequest AILeafRequest(const AILeafMeta &m, const string &prompt, const 
 		req.system_prompt = AIFilterSystemPrompt();
 		req.json_schema = AIFilterSchema();
 		req.schema_name = "ai_filter";
-		AIMarkFilterQuestion(req, pred_text ? *pred_text : string());
+		// The typed question quotes the prompt's fixed part, as the scalar's does, and only where the prompt has
+		// one: for a prompt with none the feature text is the whole prompt, which is no part to quote.
+		AIMarkFilterQuestion(req, m.quotes_fixed_part && pred_text ? *pred_text : string());
 	} else if (m.kind == 'C') {
 		req.system_prompt = AI_CLASSIFY_SYSTEM_PROMPT;
 		req.json_schema = STRING_RESULT_SCHEMA;
 		req.schema_name = "ai_classify";
-		// The rewrite bakes the scalar's exact "Categories: a, b\n\nInput:\n<input>\n\n..." prompt
-		// (ai_filter_tree_build); recover the option list and input from that fixed frame so the
-		// leaf asks the same Choice the scalar would.
-		static const string kCats = "Categories: ";
-		static const string kInput = "\n\nInput:\n";
-		static const string kTail = "\n\nRespond with exactly one of the listed categories, verbatim.";
-		// the struct form's frame (AIClassifyStructFunction): "- label[: description]" lines, an
-		// enum-constrained schema over the labels
-		static const string kCatsStruct = "Categories (name: description):\n";
-		static const string kInputStruct = "\nInput:\n";
-		static const string kTailStruct = "\n\nSelect exactly one category by its name.";
-		auto ends_with = [&](const string &tail) {
-			return prompt.size() >= tail.size() && prompt.compare(prompt.size() - tail.size(), tail.size(), tail) == 0;
-		};
-		const auto input_at = prompt.find(kInput);
-		const auto struct_input_at = prompt.find(kInputStruct);
-		if (prompt.compare(0, kCats.size(), kCats) == 0 && input_at != string::npos && ends_with(kTail)) {
-			vector<std::pair<string, string>> options;
-			for (auto &cat : StringUtil::Split(prompt.substr(kCats.size(), input_at - kCats.size()), ", ")) {
-				options.emplace_back(cat, string());
-			}
-			const idx_t in_begin = input_at + kInput.size();
-			AIMarkClassifyQuestion(req, prompt.substr(in_begin, prompt.size() - kTail.size() - in_begin),
-			                       std::move(options), string());
-		} else if (prompt.compare(0, kCatsStruct.size(), kCatsStruct) == 0 && struct_input_at != string::npos &&
-		           ends_with(kTailStruct)) {
-			vector<std::pair<string, string>> options;
-			string enum_json = "[";
-			for (auto &line :
-			     StringUtil::Split(prompt.substr(kCatsStruct.size(), struct_input_at - kCatsStruct.size()), "\n")) {
-				if (line.compare(0, 2, "- ") != 0) {
-					continue;
+		// The node baked the scalar's prompt around the input and carries the categories beside it. The leaf
+		// takes both from there and sends the scalar's request: the same schema (for the {label: description}
+		// form it lists the labels), and for the typed backend the same options over the same input. Nothing is
+		// read back out of the prompt: a label may be empty or hold ", " (the list form joins with it), ": " or
+		// a line break (the other form's layout), or the very text that introduces the input.
+		if (m.has_frame && prompt.size() >= m.frame.head_size + m.frame.tail_size) {
+			if (m.frame.by_name && !m.frame.options.empty()) {
+				string enum_json = "[";
+				for (auto &option : m.frame.options) {
+					enum_json += (enum_json.size() > 1 ? ",\"" : "\"") + AIJsonEscape(option.first) + "\"";
 				}
-				const auto sep = line.find(": ");
-				const string label = line.substr(2, sep == string::npos ? string::npos : sep - 2);
-				const string desc = sep == string::npos ? string() : line.substr(sep + 2);
-				enum_json += (options.empty() ? "\"" : ",\"") + AIJsonEscape(label) + "\"";
-				options.emplace_back(label, desc);
-			}
-			enum_json += "]";
-			if (!options.empty()) {
+				enum_json += "]";
 				req.json_schema =
 				    "{\"type\":\"object\",\"properties\":{\"result\":{\"type\":\"string\",\"enum\":" + enum_json +
 				    "}},\"required\":[\"result\"],\"additionalProperties\":false}";
 			}
-			const idx_t in_begin = struct_input_at + kInputStruct.size();
-			AIMarkClassifyQuestion(req, prompt.substr(in_begin, prompt.size() - kTailStruct.size() - in_begin),
-			                       std::move(options), string());
+			AIMarkClassifyQuestion(
+			    req, prompt.substr(m.frame.head_size, prompt.size() - m.frame.tail_size - m.frame.head_size),
+			    m.frame.options, string());
 		}
 	} else if (m.kind == 'S') {
 		req.system_prompt = AI_SCORE_SYSTEM_PROMPT;
 		req.json_schema = NUMBER_RESULT_SCHEMA;
 		req.schema_name = "ai_score";
 		// The baked ranged prompt is "Provide a score ...\n\nScoring criteria: <criteria>\n\nInput:\n<input>"
-		// (AIScoreUserPrompt); split it back so a Score can take the input as its state.
+		// (AIScoreUserPrompt); a Score takes the criteria as its instructions and the input as its state. The
+		// criteria start after the first "Scoring criteria: " (only the two bounds come before it) and run for
+		// the bytes the node counted, so criteria that themselves hold "Input:" do not move the split.
 		static const string kCrit = "\n\nScoring criteria: ", kIn = "\n\nInput:\n";
 		const auto crit_at = prompt.find(kCrit);
-		const auto in_at = crit_at == string::npos ? string::npos : prompt.find(kIn, crit_at + kCrit.size());
-		if (m.has_range && in_at != string::npos) {
-			AIMarkScoreQuestion(req, prompt.substr(in_at + kIn.size()),
-			                    prompt.substr(crit_at + kCrit.size(), in_at - crit_at - kCrit.size()), m.lo, m.hi,
-			                    m.is_int);
+		if (m.has_range && crit_at != string::npos) {
+			const idx_t crit_begin = crit_at + kCrit.size();
+			const idx_t in_begin = crit_begin + m.criteria_size + kIn.size();
+			if (in_begin <= prompt.size()) {
+				AIMarkScoreQuestion(req, prompt.substr(in_begin), prompt.substr(crit_begin, m.criteria_size), m.lo,
+				                    m.hi, m.is_int);
+			}
 		}
 	} else { // 'M' -> ai_complete: raw completion, no forced schema
 		req.system_prompt = AI_COMPLETE_SYSTEM_PROMPT;
@@ -2305,20 +2347,33 @@ static bool AILeafOutcome(ClientContext &context, const AILeafMeta &m, const str
 		if (!ok) {
 			return false;
 		}
-		const double v = std::atof(m.val.c_str());
+		// The comparison as DuckDB makes it over the scalar's result. An integer range answers BIGINT, compared
+		// with a BIGINT: as two doubles, integers beyond 2^53 round to a neighbour. Every other score is a
+		// DOUBLE, where DuckDB orders NaN above every number and equal to itself (`score < 'nan'` holds for
+		// every score; as a C++ comparison it held for none).
+		int c;
+		if (m.is_int) {
+			const int64_t answer = std::llround(d);
+			const int64_t constant = std::strtoll(m.val.c_str(), nullptr, 10);
+			c = answer < constant ? -1 : (answer > constant ? 1 : 0);
+		} else {
+			const double v = std::atof(m.val.c_str());
+			const bool d_nan = std::isnan(d), v_nan = std::isnan(v);
+			c = (d_nan || v_nan) ? (d_nan == v_nan ? 0 : (d_nan ? 1 : -1)) : (d < v ? -1 : (d > v ? 1 : 0));
+		}
 		switch (m.op) {
 		case 'g':
-			return d > v;
+			return c > 0;
 		case 'l':
-			return d < v;
+			return c < 0;
 		case 'G':
-			return d >= v;
+			return c >= 0;
 		case 'L':
-			return d <= v;
+			return c <= 0;
 		case 'n':
-			return d != v;
+			return c != 0;
 		default:
-			return d == v;
+			return c == 0;
 		}
 	}
 	// C (classify) or M (complete): compare the string result.

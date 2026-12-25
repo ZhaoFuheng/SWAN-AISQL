@@ -11,7 +11,8 @@
 #              `ai_classify(x, []) IS NULL LIMIT 5` returned no row where the same query without the LIMIT returns
 #              every row. And an empty text among the members lost its separator, another prompt than the
 #              scalar's. Now the leaf reads the list as the scalar does, and no leaf is built over a list that
-#              names nothing: that plan stays as written and asks nothing.)
+#              names nothing: that plan stays as written and asks nothing. On the typed backend the list is the
+#              set of options, so the loop below runs on both: there an empty label is an option like any other.)
 
 require aisql
 
@@ -31,7 +32,13 @@ CREATE TABLE u AS SELECT i::INTEGER AS id, (i % 4)::INTEGER AS g FROM range(8) r
 # every list, every consumer: the rows are those of the scalar's own answers
 # ---------------------------------------------------------------------------------------------------------
 # `ref` holds what the scalar answers for each row (a call in a SELECT list is never a leaf); each query below
-# is then written twice, over `ref` in plain SQL and over the call.
+# is then written twice, over `ref` in plain SQL and over the call. Once on the chat model ('none' names no
+# function for the typed backend) and once with ai_classify on the typed backend.
+foreach backend none classify
+
+statement ok
+SET ai_typesafe = '{backend}';
+
 foreach cats ['a',NULL] [NULL,'a','b'] ['a',NULL,'b'] ['a','b',NULL] ['','a'] ['a',''] ['',NULL,'a'] ['a','b'] []::VARCHAR[] [NULL]::VARCHAR[] [NULL,NULL]::VARCHAR[]
 
 statement ok
@@ -159,6 +166,11 @@ statement ok
 RESET ai_pullup;
 
 endloop
+
+endloop
+
+statement ok
+RESET ai_typesafe;
 
 # ---------------------------------------------------------------------------------------------------------
 # a list that names no category: every row is NULL, in every plan, and the model is asked nothing
