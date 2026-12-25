@@ -269,6 +269,52 @@ endloop
 
 endloop
 
+# ---- a call that an EARLIER row comes to wait on after a later row has asked for it
+# Predicates on two columns, five x texts for every y text, two of them NULL. The first row asks about its y text
+# first (the shorter prompt); rows further down ask about 'b 0' first; and when the first row is decided again,
+# 'b 0' is pending and costs it nothing, so it waits on that call too. The call has to move up to the first row's
+# place in the queue. Left where the later row had queued it, it stood behind the calls of rows 3 and 4, and once
+# row 3 had passed, every call from there on was held: row 0 was never asked about, the decided prefix never
+# reached it, and the region handed on row 3 where row 0 passes as well.
+statement ok
+CREATE TABLE pair_rows AS SELECT row_number() OVER (ORDER BY a.y, b.k) - 1 AS id, b.x, a.y
+FROM (VALUES (0, 'b 0'), (1, NULL), (3, NULL), (4, 'b 4'), (5, 'b 2')) b(k, x), (SELECT 'a ' || i AS y FROM range(14) r(i)) a
+ORDER BY a.y, b.k;
+
+statement ok
+CREATE TABLE ref_pair AS SELECT id, ai_filter('[p=100] o1 b? ' || x) AS o1, ai_filter('[p=30] o2 a? ' || y) AS o2
+FROM pair_rows;
+
+# the first row passes on its x text alone, and its y text fails: the case above
+query II
+SELECT o1, o2 FROM ref_pair WHERE id = 0;
+----
+true	false
+
+foreach slots 1 20
+
+statement ok
+SET ai_concurrency = {slots};
+
+foreach k 1 2 3 6 20
+
+statement ok
+SELECT ai_selectivity_reset(), ai_training_reset(), ai_local_cache_clear();
+
+query I nosort pair_rows
+SELECT id FROM ref_pair WHERE o1 OR o2 ORDER BY id LIMIT {k};
+----
+
+query I nosort pair_rows
+SELECT id FROM pair_rows WHERE ai_filter('[p=100] o1 b? ' || x) OR ai_filter('[p=30] o2 a? ' || y) LIMIT {k};
+----
+
+reset label pair_rows
+
+endloop
+
+endloop
+
 statement ok
 RESET ai_concurrency;
 

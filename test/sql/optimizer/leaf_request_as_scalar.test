@@ -1,0 +1,665 @@
+# name: test/sql/optimizer/leaf_request_as_scalar.test
+# description: A leaf of a node sends the request of the scalar call and decides as the scalar does: its categories, its score range, its criteria
+# group: [optimizer]
+
+#              (Where the planner turns an ai_classify or ai_score call into a leaf of a node (a predicate lifted or
+#              folded with another, a LIMIT, an ORDER BY .. LIMIT), the node bakes the scalar's prompt and the leaf
+#              builds the rest of the request and applies the comparison. It used to read that rest back out of the
+#              baked prompt. The list of categories was cut at ", ", so an empty label was lost and a label that
+#              holds ", " became two: on the typed backend the leaf offered other options than the scalar, and
+#              `ai_classify(d, ['', 'b']) = 'b' ORDER BY i LIMIT 3` returned other rows than the same query without
+#              the LIMIT. The {label: description} form was read line by line, so a label with ": " or a
+#              description of several lines changed the labels the response schema allows, on the chat model too.
+#              A score range was read from the six decimals the prompt prints, so a leaf clamped to 0.123457 where
+#              the scalar clamps to 0.12345678, and a threshold between the two kept every row. Criteria that
+#              are an empty text lost the scalar's frame around the input. Now the node carries the categories, the
+#              exact range and the size of the criteria beside the prompt, and the leaf reads nothing back. And
+#              where a typed ai_filter prompt has no fixed part, the leaf quotes none, as the scalar does. Every
+#              statement below is compared with the scalar's own answers.)
+
+require aisql
+
+statement ok
+CALL ai_mock_start();
+
+statement ok
+SET threads=2;
+
+statement ok
+CREATE TABLE docs AS SELECT range AS i, 'doc ' || range::VARCHAR AS d FROM range(10);
+
+statement ok
+CREATE TABLE t AS SELECT i::INTEGER AS id, (i % 4)::INTEGER AS g, 'item ' || lpad(i::VARCHAR, 3, '0') AS v FROM range(40) r(i);
+
+statement ok
+CREATE TABLE u AS SELECT i::INTEGER AS id, (i % 4)::INTEGER AS g FROM range(8) r(i);
+
+# ---------------------------------------------------------------------------------------------------------
+# the typed backend, an empty label and a label that holds ", ": the rows of the scalar's answers
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+SET ai_typesafe = 'classify';
+
+query IT
+SELECT i, ai_classify(d, ['', 'b']) FROM docs ORDER BY i;
+----
+0	(empty)
+1	b
+2	b
+3	(empty)
+4	(empty)
+5	b
+6	b
+7	b
+8	(empty)
+9	b
+
+query I
+SELECT i FROM docs WHERE ai_classify(d, ['', 'b']) = 'b' ORDER BY i LIMIT 3;
+----
+1
+2
+5
+
+query I
+SELECT i FROM docs WHERE ai_classify(d, ['', 'b']) = '' ORDER BY i LIMIT 3;
+----
+0
+3
+4
+
+query I
+SELECT i FROM docs WHERE ai_classify(d, ['', 'b']) = 'b' AND ai_filter('is ' || d || ' good?') ORDER BY i;
+----
+1
+2
+5
+9
+
+query I
+SELECT count(*) FROM (SELECT i FROM docs WHERE ai_classify(d, ['', 'b']) = '' LIMIT 4);
+----
+4
+
+query IT
+SELECT i, ai_classify(d, ['New York, NY', 'b']) FROM docs WHERE i < 4 ORDER BY i;
+----
+0	New York, NY
+1	b
+2	b
+3	New York, NY
+
+query I
+SELECT i FROM docs WHERE ai_classify(d, ['New York, NY', 'b']) = 'New York, NY' ORDER BY i LIMIT 3;
+----
+0
+3
+4
+
+query I
+SELECT i FROM docs WHERE ai_classify(d, ['New York, NY', 'b']) IN ('New York, NY', 'NY') ORDER BY i DESC LIMIT 2;
+----
+8
+4
+
+statement ok
+RESET ai_typesafe;
+
+# ---------------------------------------------------------------------------------------------------------
+# every form, both backends, every consumer
+# ---------------------------------------------------------------------------------------------------------
+# The categories are constants behind macros, so that one loop names them all. In the list form a label is
+# empty, holds the separator, or is the separator; in the {label: description} form a label holds ": " or a
+# description runs over several lines, some of which look like categories; and both hold the text that
+# introduces the input.
+statement ok
+CREATE MACRO empty_first() AS ['', 'b'];
+
+statement ok
+CREATE MACRO empty_last() AS ['b', ''];
+
+statement ok
+CREATE MACRO comma_label() AS ['a, b', 'a', 'b'];
+
+statement ok
+CREATE MACRO city_label() AS ['New York, NY', 'b'];
+
+statement ok
+CREATE MACRO separator_label() AS ['b', ', '];
+
+statement ok
+CREATE MACRO marker_label() AS [E'x\n\nInput:\ny', 'b'];
+
+statement ok
+CREATE MACRO plain_names() AS {'a': 'first kind', 'b': 'second kind'};
+
+statement ok
+CREATE MACRO colon_name() AS {'a: x': 'first kind', 'b': 'second kind'};
+
+statement ok
+CREATE MACRO listed_description() AS {'a': E'first:\n- happy\n- glad', 'b': 'second kind'};
+
+statement ok
+CREATE MACRO marker_description() AS {'a': E'x\nInput:\ny', 'b': 'second kind'};
+
+statement ok
+CREATE MACRO name_as_description() AS {'a': 'a', 'b': NULL};
+
+# 'none' names no function: every call goes to the chat model
+foreach backend none classify
+
+statement ok
+SET ai_typesafe = '{backend}';
+
+foreach cats empty_first empty_last comma_label city_label separator_label marker_label plain_names colon_name listed_description marker_description name_as_description
+
+# `ref` holds what the scalar answers for each row (a call in a SELECT list is never a leaf)
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT id, g, ai_classify(v, {cats}()) AS c, ai_filter('[p=60] keep? ' || v) AS f FROM t;
+
+foreach pullup true false
+
+statement ok
+SET ai_pullup = {pullup};
+
+query I nosort all_b
+SELECT id FROM ref WHERE c = 'b' ORDER BY id;
+----
+
+query I nosort all_b
+SELECT id FROM t WHERE ai_classify(v, {cats}()) = 'b' ORDER BY id;
+----
+
+reset label all_b
+
+query I nosort all_set
+SELECT id FROM ref WHERE c IN ('', 'a, b', 'New York, NY', 'a: x', ', ', 'happy') ORDER BY id;
+----
+
+query I nosort all_set
+SELECT id FROM t WHERE ai_classify(v, {cats}()) IN ('', 'a, b', 'New York, NY', 'a: x', ', ', 'happy') ORDER BY id;
+----
+
+reset label all_set
+
+query I nosort all_two
+SELECT id FROM ref WHERE c <> 'b' AND f ORDER BY id;
+----
+
+query I nosort all_two
+SELECT id FROM t WHERE ai_classify(v, {cats}()) <> 'b' AND ai_filter('[p=60] keep? ' || v) ORDER BY id;
+----
+
+reset label all_two
+
+query I nosort all_wrapped
+SELECT id FROM ref WHERE coalesce(c, 'none') <> 'b' ORDER BY id;
+----
+
+query I nosort all_wrapped
+SELECT id FROM t WHERE coalesce(ai_classify(v, {cats}()), 'none') <> 'b' ORDER BY id;
+----
+
+reset label all_wrapped
+
+query I nosort ord_b
+SELECT id FROM ref WHERE c = 'b' ORDER BY id LIMIT 5;
+----
+
+query I nosort ord_b
+SELECT id FROM t WHERE ai_classify(v, {cats}()) = 'b' ORDER BY id LIMIT 5;
+----
+
+reset label ord_b
+
+query I nosort ord_other
+SELECT id FROM ref WHERE c <> 'b' ORDER BY g, id DESC LIMIT 3 OFFSET 2;
+----
+
+query I nosort ord_other
+SELECT id FROM t WHERE ai_classify(v, {cats}()) <> 'b' ORDER BY g, id DESC LIMIT 3 OFFSET 2;
+----
+
+reset label ord_other
+
+query I nosort ord_two
+SELECT id FROM ref WHERE c = 'b' AND f ORDER BY id LIMIT 5;
+----
+
+query I nosort ord_two
+SELECT id FROM t WHERE ai_classify(v, {cats}()) = 'b' AND ai_filter('[p=60] keep? ' || v) ORDER BY id LIMIT 5;
+----
+
+reset label ord_two
+
+query II nosort ord_join
+SELECT ref.id, u.id FROM ref JOIN u ON ref.g = u.g WHERE c <> 'b' ORDER BY ref.id, u.id LIMIT 5;
+----
+
+query II nosort ord_join
+SELECT t.id, u.id FROM t JOIN u ON t.g = u.g WHERE ai_classify(t.v, {cats}()) <> 'b' ORDER BY t.id, u.id LIMIT 5;
+----
+
+reset label ord_join
+
+# a plain LIMIT: as many rows as the scalar's answers give, and none they do not hold
+query II
+SELECT count(*) = (SELECT least(count(*), 5) FROM ref WHERE c = 'b'), count(*) FILTER (WHERE id NOT IN (SELECT id FROM ref WHERE c = 'b'))
+FROM (SELECT id FROM t WHERE ai_classify(v, {cats}()) = 'b' LIMIT 5);
+----
+true	0
+
+query II
+SELECT count(*) = (SELECT least(count(*), 5) FROM ref WHERE c <> 'b' AND f), count(*) FILTER (WHERE id NOT IN (SELECT id FROM ref WHERE c <> 'b' AND f))
+FROM (SELECT id FROM t WHERE ai_classify(v, {cats}()) <> 'b' AND ai_filter('[p=60] keep? ' || v) LIMIT 5);
+----
+true	0
+
+endloop
+
+statement ok
+RESET ai_pullup;
+
+endloop
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------
+# the leaf's request is the scalar's, byte for byte: it finds the scalar's answers
+# ---------------------------------------------------------------------------------------------------------
+# The scalar has asked about every row. With answers kept from one query to the next, a node over the same call
+# asks nothing new, which it can only do by sending the same request: the same schema on the chat model, the
+# same options on the typed backend.
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+foreach backend none classify
+
+statement ok
+SET ai_typesafe = '{backend}';
+
+statement ok
+SELECT ai_usage_reset(), ai_local_cache_clear();
+
+query I
+SELECT count(ai_classify(v, comma_label())) + count(ai_classify(v, empty_first())) + count(ai_classify(v, colon_name())) + count(ai_classify(v, listed_description())) + count(ai_classify(v, name_as_description())) FROM t;
+----
+200
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+200
+
+statement ok
+SELECT id FROM t WHERE ai_classify(v, comma_label()) = 'a, b';
+
+statement ok
+SELECT id FROM t WHERE ai_classify(v, empty_first()) = '' ORDER BY id LIMIT 5;
+
+statement ok
+SELECT id FROM t WHERE ai_classify(v, colon_name()) = 'a: x';
+
+statement ok
+SELECT id FROM t WHERE ai_classify(v, colon_name()) <> 'b' ORDER BY id LIMIT 5;
+
+statement ok
+SELECT id FROM t WHERE ai_classify(v, listed_description()) = 'a' LIMIT 5;
+
+statement ok
+SELECT id FROM t WHERE ai_classify(v, listed_description()) IN ('happy', 'glad');
+
+# a description that repeats its label, and one that is NULL: no description for either, as the scalar has it
+statement ok
+SELECT id FROM t WHERE ai_classify(v, name_as_description()) = 'a' ORDER BY id DESC LIMIT 5;
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+200
+
+endloop
+
+statement ok
+RESET ai_typesafe;
+
+# ---------------------------------------------------------------------------------------------------------
+# the typed backend's filter: a prompt with no fixed part
+# ---------------------------------------------------------------------------------------------------------
+# A typed ai_filter question quotes the fixed part of its prompt ('[p=60] is ' .. ' good?'). A prompt held whole
+# in a column, or computed by a function, has none, and the scalar quotes nothing. A node quoted the whole
+# prompt of each row: another question, so it found none of the scalar's answers. The mock answers a typed
+# filter by its prompt alone, so the rows cannot tell; the calls do.
+statement ok
+CREATE TABLE whole AS SELECT id, g, v, '[p=60] is ' || v || ' good?' AS prompt FROM t;
+
+statement ok
+SET ai_typesafe = 'filter';
+
+statement ok
+SELECT ai_usage_reset(), ai_local_cache_clear();
+
+query I
+SELECT count(ai_filter(prompt)) + count(ai_filter(upper(prompt))) + count(ai_filter('[p=60] is ' || v || ' good?')) FROM whole;
+----
+120
+
+# the same text asked with and without a quoted part is two requests
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+120
+
+statement ok
+SELECT id FROM whole WHERE ai_filter(prompt) ORDER BY id LIMIT 5;
+
+statement ok
+SELECT id FROM whole WHERE NOT ai_filter(upper(prompt)) ORDER BY g, id DESC LIMIT 5;
+
+statement ok
+SELECT id FROM whole WHERE ai_filter(prompt) AND ai_filter(upper(prompt));
+
+statement ok
+SELECT id FROM whole WHERE ai_filter(prompt) OR ai_filter('[p=60] is ' || v || ' good?');
+
+statement ok
+SELECT id FROM whole WHERE coalesce(ai_filter(prompt), false) AND ai_filter('[p=60] is ' || v || ' good?') LIMIT 5;
+
+statement ok
+SELECT whole.id FROM whole JOIN u ON whole.g = u.g WHERE ai_filter(upper(prompt)) ORDER BY whole.id, u.id LIMIT 5;
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+120
+
+query I nosort whole_rows
+SELECT id FROM (SELECT id, ai_filter(prompt) AS f FROM whole) WHERE f ORDER BY id LIMIT 5;
+----
+
+query I nosort whole_rows
+SELECT id FROM whole WHERE ai_filter(prompt) ORDER BY id LIMIT 5;
+----
+
+reset label whole_rows
+
+statement ok
+RESET ai_typesafe;
+
+# ---------------------------------------------------------------------------------------------------------
+# a score range the prompt's six decimals do not hold
+# ---------------------------------------------------------------------------------------------------------
+# The mock answers 0..99 whatever the range, so a narrow range clamps every answer to a bound, and a threshold
+# next to the bound tells a leaf that clamps to the scalar's bound from one that clamps to its printed form.
+statement ok
+SELECT ai_usage_reset(), ai_local_cache_clear();
+
+query RI
+SELECT max(s), count(*) FILTER (WHERE s > 0.1234568) FROM (SELECT ai_score(v, 'rate', 0.0::DOUBLE, 0.12345678::DOUBLE) AS s FROM t);
+----
+0.12345678	0
+
+query I
+SELECT count(*) FROM (SELECT id FROM t WHERE ai_score(v, 'rate', 0.0::DOUBLE, 0.12345678::DOUBLE) > 0.1234568 ORDER BY id LIMIT 5);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT id FROM t WHERE ai_score(v, 'rate', 0.0::DOUBLE, 0.12345678::DOUBLE) > 0.1234568 LIMIT 5);
+----
+0
+
+query I
+SELECT count(*) FROM t WHERE ai_score(v, 'rate', 0.0::DOUBLE, 0.12345678::DOUBLE) > 0.1234568 AND ai_filter('[p=100] keep? ' || v);
+----
+0
+
+query I
+SELECT count(*) FROM t JOIN u ON t.g = u.g WHERE ai_score(t.v, 'rate', 0.0::DOUBLE, 0.12345678::DOUBLE) > 0.1234568;
+----
+0
+
+# the bound itself still passes
+query I
+SELECT count(*) FROM (SELECT id FROM t WHERE ai_score(v, 'rate', 0.0::DOUBLE, 0.12345678::DOUBLE) >= 0.12345678 ORDER BY id LIMIT 5);
+----
+5
+
+# ranges, thresholds and comparisons: folded with a filter, and under an ordered LIMIT. An integer range answers
+# BIGINT, so a decimal threshold there is a comparison the node evaluates by DuckDB's own expression.
+foreach range 0.0::DOUBLE,0.12345678::DOUBLE 0.0,50.123456789 0.0,0.0000001 30.1234567891,60.9876543219 0.1::FLOAT,0.7::FLOAT 20,80 30.5,'inf'::DOUBLE '-inf'::DOUBLE,60.25 'nan'::DOUBLE,60.25
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT id, g, ai_score(v, 'rate', {range}) AS s, ai_filter('[p=60] keep? ' || v) AS f FROM t;
+
+foreach threshold 0.1234568 0.12345678 50.1234567 50.12345679 0.00000005 30.123457 60.987654 0.7 50
+
+foreach op > >= < <= = <>
+
+query I nosort fold
+SELECT id FROM ref WHERE s {op} {threshold} AND f ORDER BY id;
+----
+
+query I nosort fold
+SELECT id FROM t WHERE ai_score(v, 'rate', {range}) {op} {threshold} AND ai_filter('[p=60] keep? ' || v) ORDER BY id;
+----
+
+reset label fold
+
+query I nosort ord
+SELECT id FROM ref WHERE s {op} {threshold} ORDER BY g, id DESC LIMIT 5;
+----
+
+query I nosort ord
+SELECT id FROM t WHERE ai_score(v, 'rate', {range}) {op} {threshold} ORDER BY g, id DESC LIMIT 5;
+----
+
+reset label ord
+
+endloop
+
+endloop
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------
+# the leaf compares as DuckDB does: a NaN threshold, an integer beyond 2^53, a bound that is NaN
+# ---------------------------------------------------------------------------------------------------------
+# DuckDB orders NaN above every number, so `score < 'nan'` holds for every row; compared as two doubles in the
+# leaf it held for none.
+query I
+SELECT count(*) FROM t WHERE ai_score(v, 'rate') < 'nan'::DOUBLE AND ai_filter('[p=100] keep? ' || v);
+----
+40
+
+query I
+SELECT count(*) FROM (SELECT id FROM t WHERE ai_score(v, 'rate') <= 'nan'::DOUBLE ORDER BY id LIMIT 5);
+----
+5
+
+query I
+SELECT count(*) FROM (SELECT id FROM t WHERE ai_score(v, 'rate') < 'nan'::DOUBLE LIMIT 5);
+----
+5
+
+query I
+SELECT count(*) FROM (SELECT id FROM t WHERE ai_score(v, 'rate') >= 'nan'::DOUBLE ORDER BY id LIMIT 5);
+----
+0
+
+# an integer beyond 2^53 is not a double: every answer clamps to 9007199254740992, which is below the threshold
+query I
+SELECT count(*) FROM t WHERE ai_score(v, 'rate', 9007199254740993, 9007199254740995) >= 9007199254740993 AND ai_filter('[p=100] keep? ' || v);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT id FROM t WHERE ai_score(v, 'rate', 9007199254740993, 9007199254740995) >= 9007199254740993 ORDER BY id LIMIT 5);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT id FROM t WHERE ai_score(v, 'rate', 9007199254740993, 9007199254740995) >= 9007199254740992 ORDER BY id LIMIT 5);
+----
+5
+
+# these comparisons are leaves of a node like any other: the planner still takes the LIMIT
+query II
+EXPLAIN SELECT id FROM t WHERE ai_score(v, 'rate') < 'nan'::DOUBLE ORDER BY id LIMIT 5;
+----
+physical_plan	<REGEX>:(?s).*Limit Served: by row, in sort order.*
+
+# a bound that is NaN clamps nothing on its side; the call still equals itself, so the expression around it
+# finds it (this stopped with an internal error)
+query I
+SELECT count(*) FROM (SELECT id FROM t WHERE ai_score(v, 'rate', 'nan'::DOUBLE, 60.25) IS NULL LIMIT 5);
+----
+0
+
+query I nosort nan_bound
+SELECT id FROM (SELECT id, g, ai_score(v, 'rate', 'nan'::DOUBLE, 60.25) AS s FROM t) WHERE coalesce(s, 0) < 60.25 ORDER BY g, id DESC LIMIT 5;
+----
+
+query I nosort nan_bound
+SELECT id FROM t WHERE coalesce(ai_score(v, 'rate', 'nan'::DOUBLE, 60.25), 0) < 60.25 ORDER BY g, id DESC LIMIT 5;
+----
+
+reset label nan_bound
+
+# ---------------------------------------------------------------------------------------------------------
+# criteria that are an empty text: the scalar still frames its input, and so does the leaf
+# ---------------------------------------------------------------------------------------------------------
+# `ai_score(v, '')` asks about "Scoring criteria: " over the input, another question than `ai_score(v)` asks.
+# The leaf asked the second one.
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT id, g, ai_score(v, '') AS s, ai_score(v) AS bare FROM t;
+
+query I
+SELECT count(*) > 0 FROM ref WHERE s <> bare;
+----
+true
+
+query I nosort empty_criteria
+SELECT id FROM ref WHERE s >= 50 ORDER BY id;
+----
+
+query I nosort empty_criteria
+SELECT id FROM t WHERE ai_score(v, '') >= 50 AND ai_filter('[p=100] keep? ' || v) ORDER BY id;
+----
+
+reset label empty_criteria
+
+query I nosort empty_criteria_ord
+SELECT id FROM ref WHERE s < 50 ORDER BY g, id DESC LIMIT 5;
+----
+
+query I nosort empty_criteria_ord
+SELECT id FROM t WHERE ai_score(v, '') < 50 ORDER BY g, id DESC LIMIT 5;
+----
+
+reset label empty_criteria_ord
+
+# the criteria as a prepared statement's parameter; NULL criteria answer NULL for every row
+statement ok
+PREPARE by_criteria AS SELECT id FROM t WHERE ai_score(v, $1::VARCHAR) >= 50 ORDER BY id LIMIT 5;
+
+query I nosort prepared_criteria
+SELECT id FROM ref WHERE s >= 50 ORDER BY id LIMIT 5;
+----
+
+query I nosort prepared_criteria
+EXECUTE by_criteria('');
+----
+
+reset label prepared_criteria
+
+query I
+EXECUTE by_criteria(NULL);
+----
+
+# ---------------------------------------------------------------------------------------------------------
+# the typed backend's score: criteria that hold the text that introduces the input
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE MACRO plain_criteria() AS 'how good is it?';
+
+statement ok
+CREATE MACRO marker_criteria() AS E'rate\n\nInput:\nfoo';
+
+statement ok
+CREATE MACRO rubric_criteria() AS E'how good?\n1: bad\n5: great';
+
+statement ok
+CREATE MACRO two_marker_criteria() AS E'rate\n\nScoring criteria: other\n\nInput:\nbar';
+
+statement ok
+SET ai_typesafe = 'score';
+
+foreach criteria plain_criteria marker_criteria rubric_criteria two_marker_criteria
+
+# every query asks for itself: a leaf that scored another text than the scalar's input gets other answers
+statement ok
+RESET ai_local_cache_scope;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT id, g, ai_score(v, {criteria}(), 1, 5) AS s FROM t;
+
+query I nosort typed_all
+SELECT id FROM ref WHERE s >= 3 ORDER BY id;
+----
+
+query I nosort typed_all
+SELECT id FROM t WHERE ai_score(v, {criteria}(), 1, 5) >= 3 ORDER BY id;
+----
+
+reset label typed_all
+
+query I nosort typed_ord
+SELECT id FROM ref WHERE s < 4 ORDER BY g, id DESC LIMIT 5;
+----
+
+query I nosort typed_ord
+SELECT id FROM t WHERE ai_score(v, {criteria}(), 1, 5) < 4 ORDER BY g, id DESC LIMIT 5;
+----
+
+reset label typed_ord
+
+query II
+SELECT count(*) = (SELECT least(count(*), 5) FROM ref WHERE s <> 5), count(*) FILTER (WHERE id NOT IN (SELECT id FROM ref WHERE s <> 5))
+FROM (SELECT id FROM t WHERE ai_score(v, {criteria}(), 1, 5) <> 5 LIMIT 5);
+----
+true	0
+
+# with answers kept from one query to the next, the leaf finds the scalar's: it sent the same criteria and levels
+statement ok
+SET ai_local_cache_scope='cross_query';
+
+statement ok
+SELECT ai_usage_reset(), ai_local_cache_clear();
+
+query I
+SELECT count(ai_score(v, {criteria}(), 1, 5)) FROM t;
+----
+40
+
+statement ok
+SELECT id FROM t WHERE ai_score(v, {criteria}(), 1, 5) >= 3;
+
+statement ok
+SELECT id FROM t WHERE ai_score(v, {criteria}(), 1, 5) < 4 ORDER BY id LIMIT 5;
+
+query I
+SELECT sum(llm_calls) FROM ai_usage();
+----
+40
+
+endloop
+
+statement ok
+RESET ai_typesafe;
+
+statement ok
+RESET ai_local_cache_scope;
+
+statement ok
+CALL ai_mock_stop();

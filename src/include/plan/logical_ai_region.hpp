@@ -22,9 +22,13 @@ public:
 
 	//! Table index of the single appended result column, bound as (region_index, 0).
 	TableIndex region_index;
-	//! LIMIT k pushed down from a plain LIMIT above (never ORDER BY ... LIMIT): stop evaluating
-	//! distinct inputs once the fan-out counts of PASSING ones sum to >= k. -1 = no limit.
+	//! LIMIT k pushed down from a LIMIT above: stop evaluating distinct inputs once the fan-out counts of
+	//! PASSING ones sum to >= k. -1 = no limit.
 	int64_t limit = -1;
+	//! The LIMIT comes from an ORDER BY ... LIMIT above and the region's input is sorted by its keys
+	//! (AILimitPushdown::TryOrderedLimit): the k rows must be the FIRST k passers of the input, in its order,
+	//! and no other k. The region then serves the LIMIT by row whatever its shape (AILeafRegionState::LimitByRow).
+	bool limit_in_order = false;
 	//! When the LIMIT reached the region through a plain DISTINCT, the child columns the DISTINCT keys on
 	//! (positions in the region's child output): the early stop then counts DISTINCT passing tuples over
 	//! these columns, not passing rows. Empty = count rows.

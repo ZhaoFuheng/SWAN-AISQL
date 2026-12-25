@@ -435,7 +435,18 @@ void AILeafRegionState::DecideRow(uint32_t row) {
 		leaf.pending.push_back(rep_id);
 		if (ServeByRow()) {
 			row_queue.emplace(row, NumericCast<uint32_t>(next), rep_id);
+			rep.queue_row = row;
 		}
+	} else if (rep.state == 1 && row < rep.queue_row && LimitByRow()) {
+		// A pending rep that an EARLIER row now waits on (a row re-decided away from the leaf it had chosen):
+		// the queue serves the rows in order by the row each entry names, so the rep gets an entry at this row's
+		// place; the one it had is passed over when its turn comes. Left where a later row queued it, the rep
+		// stood behind the calls of later rows, and once k of THOSE rows had passed the dispatch held everything
+		// from there on: the earlier row was never asked, the decided prefix never reached it, and the region
+		// handed on passers from behind it (WHERE p(a) OR p(b) LIMIT 1 returned the fourth row, which passes,
+		// where the first one passes too).
+		row_queue.emplace(row, NumericCast<uint32_t>(next), rep_id);
+		rep.queue_row = row;
 	}
 }
 
@@ -763,7 +774,9 @@ bool AILeafRegionState::LimitByRow() const {
 		return false;
 	}
 	if (limit_by_row < 0) {
-		limit_by_row = ServesLimitByRow(call, above_join) ? 1 : 0;
+		// an ordered LIMIT has one answer, the first k passers in input order: by row, whatever the shape and
+		// whatever ai_leaf_lookahead says now (the planner asks for it only while that setting is on)
+		limit_by_row = limit_in_order || ServesLimitByRow(call, above_join) ? 1 : 0;
 	}
 	return limit_by_row == 1;
 }
@@ -973,6 +986,18 @@ void AILeafRegionState::DispatchBounded(idx_t cap) {
 				}
 				if (by_limit && LimitMet()) {
 					break;
+				}
+			}
+			if (by_limit) {
+				// An entry names the row that queued its rep, and the tests below hold every later entry with the
+				// one they hold. The rep's earliest waiter can be a later row by now (the row that queued it was
+				// decided, or moved to another leaf): the rep then takes that row's place in the queue, and the
+				// queue's next entry, which may be an earlier row's, is looked at first.
+				const uint32_t earliest = *std::min_element(rep.waiters.begin(), rep.waiters.end());
+				if (earliest > std::get<0>(top)) {
+					row_queue.emplace(earliest, NumericCast<uint32_t>(l), rep_id);
+					rep.queue_row = earliest;
+					continue;
 				}
 			}
 			if (by_limit) {

@@ -63,6 +63,21 @@ bool AIDetectMixedLeaf(const Expression &expr, AIMixedLeaf &out);
 //! a plan copy re-binds it from the arguments alone) and back; deserializing re-binds its functions.
 string AISerializeExpression(const Expression &expr);
 unique_ptr<Expression> AIDeserializeExpression(ClientContext &context, const string &base64);
+
+//! What a classify leaf needs beside its baked prompt to send the scalar's own request: the categories as the
+//! scalar lists them, and where the input sits in the prompt. The prompt alone does not say: a label may be
+//! empty, or hold ", ", ": ", a line break or the text that introduces the input, so the frame cannot be taken
+//! apart again. The node carries this in the leaf's meta token, in its kind field (`C~<base64>:<op>:<value>`).
+struct AIClassifyFrame {
+	bool by_name = false;                      //!< the {label: description} form: the response schema lists the labels
+	idx_t head_size = 0;                       //!< bytes of the baked prompt before the input
+	idx_t tail_size = 0;                       //!< bytes after it
+	vector<std::pair<string, string>> options; //!< (label, description), the scalar's own list
+};
+//! The frame as base64 (no ':', ';', ',' or '@': the token still splits like the others), and back; false when
+//! the text is not a frame.
+string AIEncodeClassifyFrame(const AIClassifyFrame &frame);
+bool AIDecodeClassifyFrame(const string &base64, AIClassifyFrame &frame);
 //! Is `expr` a boolean tree (AND/OR/NOT) whose leaves are all AI leaves?
 bool AIIsMixedBoolean(const Expression &expr);
 //! Number of AI leaves in a mixed boolean tree.

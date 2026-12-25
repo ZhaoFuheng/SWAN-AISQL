@@ -325,8 +325,14 @@ void HandlePost(const aisql_http::Request &req, aisql_http::Response &res) {
 			}
 			MockHash h(seed + "result");
 			const string &pick = keys[h.Mod(keys.size())];
-			body = "{\"model\":\"mock\",\"answers\":{\"q\":{\"type\":\"choice\",\"choice\":\"" + pick +
-			       "\",\"confidence\":1.0}},\"usage\":{\"input_tokens\":8,\"output_tokens\":2}}";
+			// written as a JSON string: a key may hold a quote, a backslash or a line break
+			yyjson_mut_doc *pick_doc = yyjson_mut_doc_new(nullptr);
+			char *pick_json = yyjson_mut_val_write(yyjson_mut_strncpy(pick_doc, pick.c_str(), pick.size()), 0, nullptr);
+			body = string("{\"model\":\"mock\",\"answers\":{\"q\":{\"type\":\"choice\",\"choice\":") +
+			       (pick_json ? pick_json : "\"\"") +
+			       ",\"confidence\":1.0}},\"usage\":{\"input_tokens\":8,\"output_tokens\":2}}";
+			free(pick_json);
+			yyjson_mut_doc_free(pick_doc);
 		} else {
 			res.status = 422;
 			res.set_content("{\"error\":{\"message\":\"mock: malformed systemone question\"}}", "application/json");

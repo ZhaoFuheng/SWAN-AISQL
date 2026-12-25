@@ -49,6 +49,16 @@ static void SubstituteProjection(unique_ptr<Expression> &e, const LogicalProject
 	    *e, [&](unique_ptr<Expression> &child) { SubstituteProjection(child, proj, ok); });
 }
 
+bool AIExpressionHasAICall(const Expression &expr) {
+	return ExprHasAICall(expr);
+}
+
+bool AISubstituteProjection(unique_ptr<Expression> &expr, const LogicalProjection &proj) {
+	bool ok = true;
+	SubstituteProjection(expr, proj, ok);
+	return ok;
+}
+
 void AITopNPushdown::Visit(unique_ptr<LogicalOperator> &op) {
 	for (auto &child : op->children) {
 		Visit(child);

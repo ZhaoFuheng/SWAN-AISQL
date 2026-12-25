@@ -62,8 +62,10 @@ bool AIOperatorHasVolatileNonAI(const LogicalOperator &op);
 //! True iff `expr` holds a non-AI expression that can throw at runtime (a cast that can fail, a fallible function,
 //! a subquery); the AI functions' own failures are excluded, as for volatility. A rewrite that evaluates such an
 //! expression on rows the query would not have evaluated it on (rows a filter rejects) changes a result into an
-//! error.
-bool AIExpressionCanThrowNonAI(const Expression &expr);
+//! error. With `constant_divisor_is_safe`, a division or modulo by a constant other than 0 and -1 does not count:
+//! it can neither divide by zero nor overflow, on any row. (An exact rule; the rewrites that do not ask for it
+//! keep the one their plans were measured with.)
+bool AIExpressionCanThrowNonAI(const Expression &expr, bool constant_divisor_is_safe = false);
 //! The same over every expression an operator holds.
 bool AIOperatorCanThrowNonAI(const LogicalOperator &op);
 //! Make a SEMI-join key safe to evaluate on any row: every cast that can throw becomes a TRY cast (the same value

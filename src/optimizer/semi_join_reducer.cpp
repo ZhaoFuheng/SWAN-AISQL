@@ -600,7 +600,23 @@ static bool IsConstantPatternRegex(const BoundFunctionExpression &fn) {
 	return true;
 }
 
-bool AIExpressionCanThrowNonAI(const Expression &expr) {
+// A division or a modulo fails on a zero divisor (error_on_division_by_zero) and on the one overflow, MIN / -1.
+// By a constant that is neither it fails on no row, whatever the dividend.
+static bool IsDivisionByPlainConstant(const BoundFunctionExpression &fn) {
+	const string &name = fn.Function().GetName().GetIdentifierName();
+	if ((name != "/" && name != "//" && name != "%" && name != "mod" && name != "divide") ||
+	    fn.GetChildren().size() != 2 || fn.GetChildren()[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &divisor = fn.GetChildren()[1]->Cast<BoundConstantExpression>().GetValue();
+	if (divisor.IsNull() || !divisor.type().IsNumeric()) {
+		return false;
+	}
+	const auto value = divisor.GetValue<double>();
+	return value != 0 && value != -1;
+}
+
+bool AIExpressionCanThrowNonAI(const Expression &expr, bool constant_divisor_is_safe) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_FUNCTION: {
 		auto &fn = expr.Cast<BoundFunctionExpression>();
@@ -616,12 +632,13 @@ bool AIExpressionCanThrowNonAI(const Expression &expr) {
 			}
 			// functions are infallible unless they declare otherwise (SetFallible)
 			if (fn.Function().GetErrorMode() == FunctionErrors::CAN_THROW_RUNTIME_ERROR &&
-			    !IsOverflowOnlyArithmetic(fn) && !IsConstantPatternRegex(fn)) {
+			    !IsOverflowOnlyArithmetic(fn) && !IsConstantPatternRegex(fn) &&
+			    !(constant_divisor_is_safe && IsDivisionByPlainConstant(fn))) {
 				return true;
 			}
 			if (fn.Function().HasBindLambdaCallback() && fn.BindInfo()) {
 				auto body = fn.BindInfo()->Cast<LambdaFunctionData>().GetLambdaExpression();
-				if (body && AIExpressionCanThrowNonAI(*body)) {
+				if (body && AIExpressionCanThrowNonAI(*body, constant_divisor_is_safe)) {
 					return true;
 				}
 			}
@@ -635,7 +652,7 @@ bool AIExpressionCanThrowNonAI(const Expression &expr) {
 	}
 	bool found = false;
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-		if (!found && AIExpressionCanThrowNonAI(child)) {
+		if (!found && AIExpressionCanThrowNonAI(child, constant_divisor_is_safe)) {
 			found = true;
 		}
 	});
